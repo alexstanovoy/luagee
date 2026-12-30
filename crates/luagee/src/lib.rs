@@ -114,11 +114,11 @@ pub use heap::HostFn;
 pub use lua::{HostFunction, Lua};
 #[cfg(feature = "fs")]
 pub use luagee_core::FolderLoader;
+pub(crate) use luagee_core::c_string_prefix;
 pub use luagee_core::{
     Error, Keys, Limit, Limits, LimitsError, Loader, MathMode, ModuleName, ModuleNameError,
     ModuleSource,
 };
-pub(crate) use luagee_core::{c_string_prefix, shown};
 pub use root::RootId;
 pub use value::{FuncId, StrId, TableId, ThreadId, UserdataId, Value};
 pub use vm::{

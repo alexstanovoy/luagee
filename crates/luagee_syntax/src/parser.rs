@@ -319,15 +319,12 @@ pub(crate) fn parse_recording<W: WorkSink>(
 
 fn push_string_events(events: &mut Vec<LimitEvent>, lexer: &mut Lexer<'_>) {
     for (len, line) in lexer.take_string_events() {
-        if let Some(LimitEvent::StringLen {
-            len: prev,
-            line: prev_line,
-        }) = events.last_mut()
-            && *prev_line == line
-        {
-            *prev = len;
-        } else {
-            events.push(LimitEvent::StringLen { len, line });
+        match events.last_mut() {
+            Some(LimitEvent::StringLen {
+                len: prev,
+                line: prev_line,
+            }) if *prev_line == line => *prev = len,
+            _ => events.push(LimitEvent::StringLen { len, line }),
         }
     }
 }
@@ -468,18 +465,15 @@ impl<W: WorkSink> Parser<'_, '_, W> {
             self.max_depth_seen = self.depth;
             if self.records {
                 let line = self.depth_line();
-                if let Some(LimitEvent::SyntaxDepth {
-                    depth: prev,
-                    line: prev_line,
-                }) = self.limit_events.last_mut()
-                    && *prev_line == line
-                {
-                    *prev = self.depth;
-                } else {
-                    self.limit_events.push(LimitEvent::SyntaxDepth {
+                match self.limit_events.last_mut() {
+                    Some(LimitEvent::SyntaxDepth {
+                        depth: prev,
+                        line: prev_line,
+                    }) if *prev_line == line => *prev = self.depth,
+                    _ => self.limit_events.push(LimitEvent::SyntaxDepth {
                         depth: self.depth,
                         line,
-                    });
+                    }),
                 }
             }
         }
@@ -489,10 +483,10 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                 message: "chunk has too many syntax levels".into(),
             }));
         }
-        if let Some((floor, below)) = self.stack_guard
-            && below(floor)
-        {
-            return Err(ParseError::StackOverflow);
+        if let Some((floor, below)) = self.stack_guard {
+            if below(floor) {
+                return Err(ParseError::StackOverflow);
+            }
         }
         Ok(())
     }

@@ -6,6 +6,8 @@ pub mod ast;
 pub mod check;
 pub mod fuel;
 pub mod lexer;
+#[doc(hidden)]
+pub mod lower;
 pub mod parser;
 pub mod scope;
 

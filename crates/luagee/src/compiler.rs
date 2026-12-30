@@ -1,18 +1,12 @@
-//! The syntax tree to register bytecode.
+//! The syntax tree to register bytecode, driven by `luagee_syntax::lower::Lower<BytecodeBackend>`.
 //!
-//! A local that a nested function captures lives in a heap cell from its declaration on (a resolver pass finds
-//! them first), so a closure shares the variable itself, each loop iteration gets a fresh one, and nothing needs
-//! closing when a scope ends. Long left-associative chains (`a + b + c ...`, `x or y or z ...`) compile in loops;
-//! other nesting is bounded by `Limits::syntax_depth`.
-//!
-//! Semantic validation, local/upvalue limits, and register-pressure checks in this module are mirrored by
-//! `crates/luagee_syntax/src/check.rs`; keep both in lockstep when changing compile-time checks or register
-//! allocation.
+//! All lexical scoping, local/upvalue/register/goto limits, expression linearization, and static fuel placement
+//! live in `luagee_syntax::lower::Lower`; this module supplies only the compact 4-byte bytecode emitter,
+//! `Heap` string interning, inline-cache site allocation, record table templates, and `Proto` construction.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use crate::Limit;
 use crate::heap::Heap;
@@ -34,29 +28,24 @@ use crate::proto::{
 };
 use crate::value::{LocalHandle, SlotKind, SlotVal};
 use crate::vm::LuaError;
-use crate::work::{self, Work, WorkRecorder};
-use luagee_syntax::fuel::{self as ast_fuel, BlockPlan, FuelAnalyzer};
-use luagee_syntax::{
-    BinOp, Block, CaptureMode, Expr, ExprKind, Field, FunctionBody, MAX_LOCALS, MAX_REGISTERS,
-    Name, ParseError, ParsedChunk, ScopeIndex, Statement, SyntaxError, UnOp,
+use crate::work::{self, Work, WorkSink};
+use luagee_syntax::fuel::FuelAnalyzer;
+use luagee_syntax::lower::{
+    Backend, CaptureSource, CmpKind, ConstValue, Inst, LoopBack, Lower, Operand, Var,
 };
+use luagee_syntax::{BinOp, Name, ParseError, ParsedChunk, SyntaxError, UnOp};
 
 type Compile<T> = Result<T, ParseError>;
 
 fn from_limit(error: LuaError) -> ParseError {
     match error {
         LuaError::Limit(limit) => ParseError::Limit(limit),
-        LuaError::Runtime(_) => {
-            unreachable!("limit-bounded compiler work only fails at a limit")
-        }
+        LuaError::Runtime(_) => unreachable!("limit-bounded compiler work only fails at a limit"),
     }
 }
 
-/// Values a table constructor stores per `SetList`.
-const FIELDS_PER_FLUSH: u32 = 50;
-/// The fuel a function pays for each upvalue it takes: the name is copied and indexed and the capture listed in it,
-/// and a name used deep inside nested functions is taken by each of them. The work is bounded by the limits (functions
-/// nested x upvalues), not by the size of the source, so it is paid for as it is done.
+/// The fuel a function pays for each upvalue it takes (re-exported for `work::tests`).
+#[cfg(test)]
 pub(super) const CAPTURE_FUEL: u64 = luagee_core::fuel::CAPTURE_FUEL;
 
 /// Compiles a chunk: a vararg function of no parameters, returning its root `Proto` and total `Proto` bytes charged.
@@ -68,69 +57,30 @@ pub(crate) fn compile(
     max_depth: u32,
     max_upvalues: u8,
 ) -> Compile<(Arc<Proto>, usize)> {
-    let fuel_analyzer = FuelAnalyzer::for_chunk(&parsed.block, &parsed.captured);
-    let mut compiler = Compiler {
+    let backend = BytecodeBackend {
         heap,
-        functions: Vec::new(),
-        scope: ScopeIndex::new(),
-        captured: parsed.captured,
-        declared: 0,
         chunk,
         source,
-        depth: 0,
-        max_depth,
-        max_upvalues: usize::from(max_upvalues),
+        fns: Vec::new(),
         charged_protos: 0,
-        fuel_analyzer,
+        fuel_analyzer: FuelAnalyzer::for_chunk(&parsed.block, &parsed.captured),
     };
-    match compiler.function_proto(&[], true, &parsed.block, 0, parsed.end_line) {
-        Ok(proto) => {
-            debug_assert_eq!(
-                compiler.declared,
-                compiler.captured.len(),
-                "capture tracker matched every declaration"
-            );
-            Ok((proto, compiler.charged_protos))
-        }
+    let mut lower = Lower::new(backend, &parsed.captured, max_depth, max_upvalues);
+    match lower.lower_chunk(&parsed.block, parsed.end_line) {
+        Ok(proto) => Ok((proto, lower.into_backend().charged_protos)),
         Err(error) => {
-            compiler.heap.memory = compiler.heap.memory.saturating_sub(compiler.charged_protos);
+            let backend = lower.into_backend();
+            backend.heap.memory = backend.heap.memory.saturating_sub(backend.charged_protos);
             Err(error)
         }
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The compiler.
+// Bytecode backend.
 
-struct LocalVar {
-    name: Name,
-    register: u8,
-    capture: CaptureMode,
-    /// Its entry in the function's debug list.
-    info: usize,
-}
-
-struct PendingGoto {
-    jump: usize,
-    active: usize,
-    line: u32,
-}
-
-struct BlockState {
-    /// Locals active when the block began.
-    active: usize,
-    /// The first free register when the block began.
-    free: u32,
-    is_loop: bool,
-    is_repeat: bool,
-    breaks: Vec<usize>,
-    /// Labels by name: where each is. Maps, so that many labels and gotos compile in n log n.
-    labels: BTreeMap<Name, usize>,
-    /// Gotos not resolved yet, by the label they want.
-    gotos: BTreeMap<Name, Vec<PendingGoto>>,
-}
-
-struct FunctionState {
+#[derive(Default)]
+struct FnCode {
     code: Vec<Op>,
     lines: Vec<u32>,
     constants: Vec<SlotVal>,
@@ -142,93 +92,18 @@ struct FunctionState {
     booleans: [Option<u32>; 2],
     protos: Vec<Arc<Proto>>,
     captures: Vec<Capture>,
-    /// The index and cell-ness of each upvalue by its name (the proto lists the names by index).
-    upvalue_indices: BTreeMap<Name, (u8, bool)>,
-    locals: Vec<LocalVar>,
     infos: Vec<LocalInfo>,
-    blocks: Vec<BlockState>,
-    free: u32,
-    registers: u32,
-    /// The line being compiled.
     line: u32,
-    /// The line the function begins on; 0 for the main chunk.
-    defined: u32,
-    vararg: bool,
 }
 
-impl FunctionState {
-    fn new(vararg: bool, line: u32) -> Self {
-        Self {
-            code: Vec::new(),
-            lines: Vec::new(),
-            constants: Vec::new(),
-            sites: Vec::new(),
-            templates: Vec::new(),
-            numbers: BTreeMap::new(),
-            strings: BTreeMap::new(),
-            nil: None,
-            booleans: [None; 2],
-            protos: Vec::new(),
-            captures: Vec::new(),
-            upvalue_indices: BTreeMap::new(),
-            locals: Vec::new(),
-            infos: Vec::new(),
-            blocks: Vec::new(),
-            free: 0,
-            registers: 2,
-            line,
-            defined: line,
-            vararg,
-        }
+#[inline(always)]
+fn to_rk(op: Operand<u16>) -> Rk {
+    match op {
+        Operand::Reg(r) => Rk(u16::from(r)),
+        Operand::Const(k) => Rk(Rk::CONSTANT + k),
     }
 }
 
-enum Var {
-    Local(u8, bool),
-    Upvalue(u8, bool),
-    Global(u32),
-}
-
-/// How many values a multi-valued expression should give.
-#[derive(Clone, Copy)]
-enum Want {
-    Fixed(u8),
-    All,
-}
-
-impl Want {
-    fn encode(self) -> u8 {
-        match self {
-            Want::Fixed(n) => {
-                debug_assert!(n < u8::MAX, "Want::Fixed must fit encoded in u8");
-                n + 1
-            }
-            Want::All => 0,
-        }
-    }
-}
-
-struct Compiler<'h> {
-    heap: &'h mut Heap,
-    functions: Vec<FunctionState>,
-    /// The active locals of all `functions`: the function that declared each (its index) and its place in that
-    /// function's `locals`.
-    scope: ScopeIndex<(usize, usize)>,
-    captured: Vec<CaptureMode>,
-    declared: usize,
-    chunk: Arc<str>,
-    source: LocalHandle,
-    depth: u32,
-    max_depth: u32,
-    /// `Limits::function_upvalues`: a function's captures may not outgrow it, so an upvalue's index fits its `u8`.
-    max_upvalues: usize,
-    /// Total `Proto` bytes charged against `heap.memory` during this compilation, refunded on failure.
-    charged_protos: usize,
-    /// Canonical AST-segment static fuel analyzer (shared with `luagee_aot`).
-    fuel_analyzer: FuelAnalyzer,
-}
-
-/// The names of a function's upvalues, by index.
 fn upvalue_names(indices: BTreeMap<Name, (u8, bool)>) -> Vec<Name> {
     let mut named: Vec<(u8, Name)> = indices
         .into_iter()
@@ -238,463 +113,349 @@ fn upvalue_names(indices: BTreeMap<Name, (u8, bool)>) -> Vec<Name> {
     named.into_iter().map(|(_, name)| name).collect()
 }
 
-fn is_arith(op: BinOp) -> Option<ArithOp> {
-    Some(match op {
-        BinOp::Add => ArithOp::Add,
-        BinOp::Sub => ArithOp::Sub,
-        BinOp::Mul => ArithOp::Mul,
-        BinOp::Div => ArithOp::Div,
-        BinOp::Mod => ArithOp::Mod,
-        BinOp::Pow => ArithOp::Pow,
-        _ => return None,
-    })
-}
-
-impl Compiler<'_> {
-    fn f(&mut self) -> &mut FunctionState {
-        self.functions
-            .last_mut()
-            .expect("a function being compiled")
-    }
-
-    fn syntax(&self, line: u32, message: impl Into<String>) -> ParseError {
-        ParseError::Syntax(SyntaxError {
-            line,
-            message: message.into(),
-        })
-    }
-
-    fn enter(&mut self) -> Compile<()> {
-        self.depth += 1;
-        if self.depth > self.max_depth.saturating_mul(2) {
-            return Err(ParseError::Syntax(SyntaxError {
-                line: self.depth_line(),
-                message: "chunk has too many syntax levels".into(),
-            }));
-        }
-        Ok(())
-    }
-
-    fn leave(&mut self) {
-        self.depth -= 1;
-    }
-
-    fn depth_line(&self) -> u32 {
-        self.functions.last().map_or(0, |f| f.line)
-    }
-
+impl FnCode {
+    #[inline(always)]
     fn emit(&mut self, op: Op) -> usize {
-        let f = self.f();
-        f.code.push(op);
-        let line = f.line;
-        f.lines.push(line);
-        f.code.len() - 1
+        self.code.push(op);
+        self.lines.push(self.line);
+        self.code.len() - 1
     }
 
+    #[inline(always)]
     fn emit_aux(&mut self, op: Op, aux: u32) -> usize {
-        let f = self.f();
-        let pc = f.code.len();
-        let line = f.line;
-        f.code.push(op);
-        f.lines.push(line);
-        f.code.push(Op::aux(aux));
-        f.lines.push(line | AUX_LINE_BIT);
+        let pc = self.code.len();
+        self.code.push(op);
+        self.lines.push(self.line);
+        self.code.push(Op::aux(aux));
+        self.lines.push(self.line | AUX_LINE_BIT);
         pc
     }
 
-    fn emit_fuel(&mut self, cost: u32) {
-        if cost == 0 {
-            return;
-        }
-        if cost <= 0x00ff_ffff {
-            self.emit(Op::fuel(cost));
+    #[inline(always)]
+    fn emit_ad_or_long(&mut self, short: u8, long: u8, a: u8, value: u32) {
+        if let Ok(d16) = u16::try_from(value) {
+            self.emit(Op::ad(short, a, d16));
         } else {
-            self.emit_aux(Op::a_only(OP_FUEL_LONG, 0), cost);
-        }
-    }
-
-    fn emit_load_k(&mut self, a: u8, k: u32) {
-        if let Ok(k16) = u16::try_from(k) {
-            self.emit(Op::ad(OP_LOADK, a, k16));
-        } else {
-            self.emit_aux(Op::a_only(OP_LOADK_LONG, a), k);
+            self.emit_aux(Op::a_only(long, a), value);
         }
     }
 
     fn alloc_site(&mut self, k: u32) -> Option<u16> {
         let _ = u16::try_from(k).ok()?;
-        let f = self.f();
-        let ks = f
+        let ks = self
             .constants
             .get(k as usize)
             .copied()
             .and_then(SlotVal::as_string)?;
-        let slot = u16::try_from(f.sites.len()).ok()?;
-        f.sites.push(ks);
+        let slot = u16::try_from(self.sites.len()).ok()?;
+        self.sites.push(ks);
         Some(slot)
     }
 
-    fn emit_field_site(&mut self, op_short: u8, op_long: u8, a: u8, b: u8, site: u16) {
-        if let Ok(s8) = u8::try_from(site) {
-            self.emit(Op::abc(op_short, a, b, s8));
+    #[inline(always)]
+    fn emit_u8_or_aux(&mut self, short: u8, long: u8, a: u8, b: u8, value: u32) {
+        if let Ok(c) = u8::try_from(value) {
+            self.emit(Op::abc(short, a, b, c));
         } else {
-            self.emit_aux(Op::ab(op_long, a, b), u32::from(site));
+            self.emit_aux(Op::ab(long, a, b), value);
         }
     }
 
-    fn emit_get_global(&mut self, a: u8, k: u32) {
+    fn try_emit_field_site(&mut self, short: u8, long: u8, a: u8, b: u8, k: u32) -> bool {
+        let Some(site) = self.alloc_site(k) else {
+            return false;
+        };
+        self.emit_u8_or_aux(short, long, a, b, u32::from(site));
+        true
+    }
+
+    fn emit_rk_aux(&mut self, op: Op, lhs: Operand<u16>, rhs: Operand<u16>) {
+        let aux = u32::from(to_rk(lhs).0) | (u32::from(to_rk(rhs).0) << 16);
+        self.emit_aux(op, aux);
+    }
+
+    fn emit_global(&mut self, short: u8, long: u8, reg: u8, k: u32) {
         if let Some(site) = self.alloc_site(k) {
-            self.emit(Op::ad(OP_GETGLOBAL, a, site));
+            self.emit(Op::ad(short, reg, site));
         } else {
-            self.emit_aux(Op::a_only(OP_GETGLOBAL_LONG, a), k);
+            self.emit_aux(Op::a_only(long, reg), k);
         }
     }
 
-    fn emit_set_global(&mut self, b: u8, k: u32) {
-        if let Some(site) = self.alloc_site(k) {
-            self.emit(Op::ad(OP_SETGLOBAL, b, site));
-        } else {
-            self.emit_aux(Op::a_only(OP_SETGLOBAL_LONG, b), k);
-        }
+    fn string_key_index(&self, key: Operand<u16>) -> Option<u32> {
+        let Operand::Const(k) = key else { return None };
+        self.constants
+            .get(usize::from(k))
+            .is_some_and(|v| v.is_string())
+            .then_some(u32::from(k))
     }
 
-    fn string_key_index(&mut self, key: Rk) -> Option<u32> {
-        if key.0 < Rk::CONSTANT {
-            return None;
+    fn constant(&mut self, value: SlotVal) -> Compile<u32> {
+        let existing = match value.decode() {
+            SlotKind::Number(n) => self.numbers.get(&n.to_bits()).copied(),
+            SlotKind::String(s) => self.strings.get(&s).copied(),
+            SlotKind::Nil => self.nil,
+            SlotKind::Boolean(b) => self.booleans[usize::from(b)],
+            _ => unreachable!("a constant is a number, string, boolean or nil"),
+        };
+        if let Some(k) = existing {
+            return Ok(k);
         }
-        let idx = usize::from(key.0 - Rk::CONSTANT);
-        if self.f().constants.get(idx).is_some_and(|v| v.is_string()) {
-            u32::try_from(idx).ok()
-        } else {
-            None
-        }
-    }
-
-    fn emit_get_table(&mut self, a: u8, table: u8, key: Rk) {
-        if let Some(k) = self.string_key_index(key) {
-            if let Some(site) = self.alloc_site(k) {
-                self.emit_field_site(OP_GETFIELD, OP_GETFIELD_LONG, a, table, site);
-                return;
+        let k =
+            u32::try_from(self.constants.len()).map_err(|_| ParseError::Limit(Limit::Memory))?;
+        self.constants.push(value);
+        match value.decode() {
+            SlotKind::Number(n) => {
+                self.numbers.insert(n.to_bits(), k);
             }
-        }
-        if key.0 < Rk::CONSTANT {
-            self.emit(Op::abc(OP_GETTABLE_R, a, table, key.0 as u8));
-        } else if let Ok(k8) = u8::try_from(key.0 - Rk::CONSTANT) {
-            self.emit(Op::abc(OP_GETTABLE_K, a, table, k8));
-        } else {
-            self.emit_aux(Op::ab(OP_GETTABLE_AUX, a, table), u32::from(key.0));
-        }
-    }
-
-    fn emit_set_table(&mut self, table: u8, key: Rk, value: Rk) {
-        if value.0 < Rk::CONSTANT {
-            if let Some(k) = self.string_key_index(key) {
-                if let Some(site) = self.alloc_site(k) {
-                    self.emit_field_site(OP_SETFIELD, OP_SETFIELD_LONG, table, value.0 as u8, site);
-                    return;
-                }
+            SlotKind::String(s) => {
+                self.strings.insert(s, k);
             }
+            SlotKind::Nil => self.nil = Some(k),
+            SlotKind::Boolean(b) => self.booleans[usize::from(b)] = Some(k),
+            _ => {}
         }
-        if key.0 < Rk::CONSTANT && value.0 < Rk::CONSTANT {
-            self.emit(Op::abc(OP_SETTABLE_RR, table, key.0 as u8, value.0 as u8));
-        } else if key.0 < Rk::CONSTANT
-            && let Ok(k8) = u8::try_from(value.0 - Rk::CONSTANT)
-        {
-            self.emit(Op::abc(OP_SETTABLE_RK, table, key.0 as u8, k8));
-        } else if value.0 < Rk::CONSTANT
-            && key.0 >= Rk::CONSTANT
-            && let Ok(k8) = u8::try_from(key.0 - Rk::CONSTANT)
-        {
-            self.emit(Op::abc(OP_SETTABLE_KR, table, k8, value.0 as u8));
-        } else {
-            let aux = u32::from(key.0) | (u32::from(value.0) << 16);
-            self.emit_aux(Op::a_only(OP_SETTABLE_AUX, table), aux);
-        }
-    }
-
-    fn pc(&mut self) -> usize {
-        self.f().code.len()
-    }
-
-    fn jump(&mut self) -> usize {
-        self.emit(Op::jump(0))
+        Ok(k)
     }
 
     fn loop_back_offset(here: usize, target: usize) -> Option<i32> {
-        let offset = target as i128 - (here as i128 + 2);
-        i32::try_from(offset).ok()
+        i32::try_from(target as i128 - (here as i128 + 2)).ok()
     }
 
-    /// Points the jump at `from` to `to`.
     fn patch(&mut self, from: usize, to: usize) -> Compile<()> {
-        let line = self.f().line;
-        let code = &mut self.f().code;
-        match code[from].op() {
+        let too_long = |line| {
+            ParseError::Syntax(SyntaxError {
+                line,
+                message: "control structure too long".into(),
+            })
+        };
+        match self.code[from].op() {
             OP_JUMP => {
                 let offset = to as i128 - from as i128 - 1;
                 if !(-(1i128 << 23)..(1i128 << 23)).contains(&offset) {
-                    return Err(self.syntax(line, "control structure too long"));
+                    return Err(too_long(self.line));
                 }
-                code[from] = Op::jump(offset as i32);
+                self.code[from] = Op::jump(offset as i32);
             }
             OP_FORPREP => {
-                let offset = to as i128 - from as i128 - 2;
-                let Ok(offset) = i32::try_from(offset) else {
-                    return Err(self.syntax(line, "control structure too long"));
+                let Ok(offset) = i32::try_from(to as i128 - from as i128 - 2) else {
+                    return Err(too_long(self.line));
                 };
-                code[from + 1] = Op::aux(offset as u32);
+                self.code[from + 1] = Op::aux(offset as u32);
             }
             other => unreachable!("patching opcode {other}"),
         }
         Ok(())
     }
 
-    fn emit_loop_back(&mut self, op_short: u8, op_long: u8, a: u8, target: usize) -> Compile<()> {
-        let here = self.pc();
-        let back = (here + 1) - target;
-        if let Ok(d) = u16::try_from(back) {
-            self.emit(Op::ad(op_short, a, d));
-        } else {
-            let line = self.f().line;
-            let Some(offset) = Self::loop_back_offset(here, target) else {
-                return Err(self.syntax(line, "control structure too long"));
-            };
-            self.emit_aux(Op::a_only(op_long, a), offset as u32);
-        }
-        Ok(())
-    }
-
-    fn patch_here(&mut self, jumps: Vec<usize>) -> Compile<()> {
-        let here = self.pc();
-        for jump in jumps {
-            self.patch(jump, here)?;
-        }
-        Ok(())
-    }
-
-    fn alloc(&mut self, count: u32) -> Compile<u8> {
-        let line = self.f().line;
-        let f = self.f();
-        let first = f.free;
-        f.free += count;
-        if f.free > MAX_REGISTERS {
-            return Err(self.syntax(line, "function or expression too complex"));
-        }
-        f.registers = f.registers.max(f.free);
-        Ok(first as u8)
-    }
-
-    fn free(&mut self) -> u32 {
-        self.f().free
-    }
-
-    fn set_free(&mut self, free: u32) {
-        self.f().free = free;
-    }
-
-    fn constant(&mut self, value: SlotVal) -> Compile<u32> {
-        let f = self.f();
-        let existing = match value.decode() {
-            SlotKind::Number(n) => f.numbers.get(&n.to_bits()).copied(),
-            SlotKind::String(s) => f.strings.get(&s).copied(),
-            SlotKind::Nil => f.nil,
-            SlotKind::Boolean(b) => f.booleans[usize::from(b)],
-            _ => unreachable!("a constant is a number, string, boolean or nil"),
+    fn emit_load_var(&mut self, dst: u8, var: Var<u32>) {
+        let op = match var {
+            Var::Local(r, false) if r != dst => Op::ab(OP_MOVE, dst, r),
+            Var::Local(_, false) => return,
+            Var::Local(r, true) => Op::ab(OP_GETCELL, dst, r),
+            Var::Upvalue(i, true) => Op::ab(OP_GETUPVAL, dst, i),
+            Var::Upvalue(i, false) => Op::ab(OP_GETUPVAL_VAL, dst, i),
+            Var::Global(k) => return self.emit_global(OP_GETGLOBAL, OP_GETGLOBAL_LONG, dst, k),
         };
-        if let Some(k) = existing {
-            return Ok(k);
-        }
-        let k = u32::try_from(f.constants.len()).map_err(|_| ParseError::Limit(Limit::Memory))?;
-        f.constants.push(value);
-        match value.decode() {
-            SlotKind::Number(n) => {
-                f.numbers.insert(n.to_bits(), k);
+        self.emit(op);
+    }
+
+    fn emit_store_var(&mut self, var: Var<u32>, src: u8) {
+        let op = match var {
+            Var::Local(r, false) => Op::ab(OP_MOVE, r, src),
+            Var::Local(r, true) => Op::ab(OP_SETCELL, r, src),
+            Var::Upvalue(i, is_cell) => {
+                debug_assert!(is_cell, "assigned upvalues are always cells");
+                Op::ab(OP_SETUPVAL, i, src)
             }
-            SlotKind::String(s) => {
-                f.strings.insert(s, k);
-            }
-            SlotKind::Nil => f.nil = Some(k),
-            SlotKind::Boolean(b) => f.booleans[usize::from(b)] = Some(k),
-            _ => {}
-        }
-        Ok(k)
-    }
-
-    fn intern_string(&mut self, bytes: &[u8]) -> Compile<LocalHandle> {
-        self.heap.intern(bytes).map_err(from_limit)
-    }
-
-    fn string_constant(&mut self, bytes: &[u8]) -> Compile<u32> {
-        let s = self.intern_string(bytes)?;
-        self.constant(SlotVal::string(s))
-    }
-
-    /// The constant an expression folds to, if it is one.
-    fn constant_of(&mut self, e: &Expr) -> Compile<Option<SlotVal>> {
-        Ok(Some(match &e.kind {
-            ExprKind::Nil => SlotVal::NIL,
-            ExprKind::True => SlotVal::TRUE,
-            ExprKind::False => SlotVal::FALSE,
-            ExprKind::Number(n) => SlotVal::canonical_number(*n),
-            ExprKind::String(s) => SlotVal::string(self.intern_string(s)?),
-            ExprKind::Unary(UnOp::Neg, inner) => match inner.kind {
-                ExprKind::Number(n) => SlotVal::canonical_number(crate::number::neg(n)),
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        }))
-    }
-
-    // --- variables -------------------------------------------------------------------------------------------
-
-    /// A function past one of LuaJIT's limits, as LuaJIT says it: on the line being compiled.
-    fn limit(&self, function: usize, limit: usize, what: &str) -> ParseError {
-        let line = self.functions.last().expect("a function").line;
-        let message = match self.functions[function].defined {
-            0 => format!("main function has more than {limit} {what}"),
-            defined => format!("function at line {defined} has more than {limit} {what}"),
+            Var::Global(k) => return self.emit_global(OP_SETGLOBAL, OP_SETGLOBAL_LONG, src, k),
         };
-        self.syntax(line, message)
+        self.emit(op);
     }
 
-    fn declare_local(&mut self, name: Name, register: u8) -> Compile<bool> {
-        let capture = self.captured[self.declared];
-        self.declared += 1;
-        if self.f().locals.len() >= MAX_LOCALS {
-            return Err(self.limit(self.functions.len() - 1, MAX_LOCALS, "local variables"));
-        }
-        let function = self.functions.len() - 1;
-        let f = self.f();
-        let info = f.infos.len();
-        f.infos.push(LocalInfo {
-            name: name.clone(),
-            register,
-            start: f.code.len(),
-            end: usize::MAX,
-        });
-        let position = f.locals.len();
-        f.locals.push(LocalVar {
-            name: name.clone(),
-            register,
-            capture,
-            info,
-        });
-        self.scope
-            .declare(&name, (function, position), &mut WorkRecorder);
-        let captured = capture != CaptureMode::None;
-        if captured {
-            self.emit(Op::a_only(OP_NEWCELL, register));
-        }
-        Ok(captured)
-    }
-
-    fn resolve(&mut self, name: &Name) -> Compile<Var> {
-        let current = self.functions.len() - 1;
-        work::visit(Work::Names, 1);
-        match self.scope.innermost(name).copied() {
-            Some((function, position)) if function == current => {
-                let local = &self.functions[current].locals[position];
-                Ok(Var::Local(
-                    local.register,
-                    local.capture != CaptureMode::None,
-                ))
+    fn emit_get_table(&mut self, dst: u8, table: u8, key: Operand<u16>) {
+        if let Some(k) = self.string_key_index(key) {
+            if self.try_emit_field_site(OP_GETFIELD, OP_GETFIELD_LONG, dst, table, k) {
+                return;
             }
-            // A local of an enclosing function: this function holds it as an upvalue, through the ones between.
-            Some((owner, _)) => {
-                let (idx, is_cell) = self.upvalue(current, owner, name)?;
-                Ok(Var::Upvalue(idx, is_cell))
+        }
+        match key {
+            Operand::Reg(r) => {
+                self.emit(Op::abc(OP_GETTABLE_R, dst, table, r));
             }
-            None => Ok(Var::Global(self.string_constant(name)?)),
+            Operand::Const(k) if k <= u16::from(u8::MAX) => {
+                self.emit(Op::abc(OP_GETTABLE_K, dst, table, k as u8));
+            }
+            _ => {
+                self.emit_aux(Op::ab(OP_GETTABLE_AUX, dst, table), u32::from(to_rk(key).0));
+            }
         }
     }
 
-    /// Spends fuel on work about to be done: the compile ends there when the call cannot pay for it.
-    fn pay(&mut self, fuel: u64) -> Compile<()> {
-        self.heap.fuel.spend(fuel).map_err(ParseError::Limit)
+    fn emit_set_table(&mut self, table: u8, key: Operand<u16>, value: Operand<u16>) {
+        if let Operand::Reg(vr) = value {
+            if let Some(k) = self.string_key_index(key) {
+                if self.try_emit_field_site(OP_SETFIELD, OP_SETFIELD_LONG, table, vr, k) {
+                    return;
+                }
+            }
+        }
+        match (key, value) {
+            (Operand::Reg(kr), Operand::Reg(vr)) => {
+                self.emit(Op::abc(OP_SETTABLE_RR, table, kr, vr));
+            }
+            (Operand::Reg(kr), Operand::Const(vk)) if vk <= u16::from(u8::MAX) => {
+                self.emit(Op::abc(OP_SETTABLE_RK, table, kr, vk as u8));
+            }
+            (Operand::Const(kk), Operand::Reg(vr)) if kk <= u16::from(u8::MAX) => {
+                self.emit(Op::abc(OP_SETTABLE_KR, table, kk as u8, vr));
+            }
+            _ => self.emit_rk_aux(Op::a_only(OP_SETTABLE_AUX, table), key, value),
+        }
     }
 
-    /// The index and cell-ness of `function`'s upvalue for `name`, a local of the function `owner` above it, made
-    /// (and made in the functions between) if it is the first use.
-    fn upvalue(&mut self, function: usize, owner: usize, name: &Name) -> Compile<(u8, bool)> {
-        assert!(
-            owner < function,
-            "an upvalue comes from an enclosing function"
-        );
-        if let Some(&entry) = self.functions[function].upvalue_indices.get(name) {
-            return Ok(entry);
-        }
-        let parent = function - 1;
-        let (capture, is_cell) = if owner == parent {
-            let (_, position) = *self
-                .scope
-                .innermost(name)
-                .expect("the owner's local is active");
-            let local = &self.functions[parent].locals[position];
-            assert_ne!(
-                local.capture,
-                CaptureMode::None,
-                "the resolver marks every local a nested function uses"
-            );
-            let is_cell = local.capture == CaptureMode::Cell;
-            let cap = if is_cell {
-                Capture::CellReg(local.register)
-            } else {
-                Capture::ValueReg(local.register)
-            };
-            (cap, is_cell)
-        } else {
-            let (parent_idx, is_cell) = self.upvalue(parent, owner, name)?;
-            let cap = if is_cell {
-                Capture::CellUpval(parent_idx)
-            } else {
-                Capture::ValueUpval(parent_idx)
-            };
-            (cap, is_cell)
+    fn emit_arith(&mut self, op: BinOp, dst: u8, lhs: Operand<u16>, rhs: Operand<u16>) {
+        let (arith, fast) = match op {
+            BinOp::Add => (ArithOp::Add, Some((OP_ADD_RR, OP_ADD_RK, Some(OP_ADD_KR)))),
+            BinOp::Sub => (ArithOp::Sub, Some((OP_SUB_RR, OP_SUB_RK, Some(OP_SUB_KR)))),
+            BinOp::Mul => (ArithOp::Mul, Some((OP_MUL_RR, OP_MUL_RK, Some(OP_MUL_KR)))),
+            BinOp::Div => (ArithOp::Div, Some((OP_DIV_RR, OP_DIV_RK, Some(OP_DIV_KR)))),
+            BinOp::Mod => (ArithOp::Mod, Some((OP_MOD_RR, OP_MOD_RK, None))),
+            _ => (ArithOp::Pow, None),
         };
-        if self.functions[function].captures.len() >= self.max_upvalues {
-            return Err(self.limit(function, self.max_upvalues, "upvalues"));
+        if let Some((rr, rk, kr)) = fast {
+            match (lhs, rhs) {
+                (Operand::Reg(b), Operand::Reg(c)) => {
+                    self.emit(Op::abc(rr, dst, b, c));
+                    return;
+                }
+                (Operand::Reg(b), Operand::Const(c)) if c <= u16::from(u8::MAX) => {
+                    self.emit(Op::abc(rk, dst, b, c as u8));
+                    return;
+                }
+                (Operand::Const(b), Operand::Reg(c)) if b <= u16::from(u8::MAX) => {
+                    if let Some(op_kr) = kr {
+                        self.emit(Op::abc(op_kr, dst, b as u8, c));
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
-        self.pay(CAPTURE_FUEL)?;
-        work::visit(Work::Steps, CAPTURE_FUEL as usize);
-        let f = &mut self.functions[function];
-        f.captures.push(capture);
-        let index = u8::try_from(f.captures.len() - 1)
-            .expect("the limit is a u8, so every index below it fits");
-        f.upvalue_indices.insert(name.clone(), (index, is_cell));
-        Ok((index, is_cell))
+        self.emit_rk_aux(Op::ab(OP_ARITH_AUX, dst, arith as u8), lhs, rhs);
     }
 
-    // --- functions and blocks --------------------------------------------------------------------------------
-
-    fn function_proto(
+    fn emit_cmp(
         &mut self,
-        params: &[Name],
+        kind: CmpKind,
+        expect: bool,
+        clear: u8,
+        lhs: Operand<u16>,
+        rhs: Operand<u16>,
+    ) {
+        let (cmp_kind, rr, rk) = match kind {
+            CmpKind::Eq => (CMP_EQ, OP_EQ_RR, OP_EQ_RK),
+            CmpKind::Lt => (CMP_LT, OP_LT_RR, OP_LT_RK),
+            CmpKind::Le => (CMP_LE, OP_LE_RR, OP_LE_RK),
+        };
+        match (lhs, rhs) {
+            (Operand::Reg(b), Operand::Reg(c)) => {
+                self.emit(Op::abc(rr, cmp_flags(expect, clear), b, c));
+            }
+            (Operand::Reg(b), Operand::Const(c)) if c <= u16::from(u8::MAX) => {
+                self.emit(Op::abc(rk, cmp_flags(expect, clear), b, c as u8));
+            }
+            (Operand::Const(b), Operand::Reg(c)) if b <= u16::from(u8::MAX) => {
+                if cmp_kind == CMP_EQ {
+                    let swapped = (clear >> 1) & 1;
+                    self.emit(Op::abc(OP_EQ_RK, cmp_flags(expect, swapped), c, b as u8));
+                } else {
+                    let opcode = if cmp_kind == CMP_LT {
+                        OP_LT_KR
+                    } else {
+                        OP_LE_KR
+                    };
+                    self.emit(Op::abc(opcode, cmp_flags(expect, clear), b as u8, c));
+                }
+            }
+            _ => self.emit_rk_aux(
+                Op::ab(OP_CMP_AUX, cmp_flags(expect, clear), cmp_kind),
+                lhs,
+                rhs,
+            ),
+        }
+    }
+
+    fn emit_new_table(&mut self, reg: u8, array: usize, hash: usize) {
+        let a16 = array.min(u16::MAX as usize) as u16;
+        let h16 = hash.min(u16::MAX as usize) as u16;
+        if let (Ok(a8), Ok(h8)) = (u8::try_from(a16), u8::try_from(h16)) {
+            self.emit(Op::abc(OP_NEWTABLE, reg, a8, h8));
+        } else {
+            self.emit_aux(
+                Op::a_only(OP_NEWTABLE_LONG, reg),
+                u32::from(a16) | (u32::from(h16) << 16),
+            );
+        }
+    }
+}
+
+struct BytecodeBackend<'h> {
+    heap: &'h mut Heap,
+    chunk: Arc<str>,
+    source: LocalHandle,
+    fns: Vec<FnCode>,
+    charged_protos: usize,
+    fuel_analyzer: FuelAnalyzer,
+}
+
+impl BytecodeBackend<'_> {
+    #[inline(always)]
+    fn cur(&mut self) -> &mut FnCode {
+        self.fns.last_mut().expect("active function")
+    }
+}
+
+impl WorkSink for BytecodeBackend<'_> {
+    #[inline(always)]
+    fn visit(&mut self, work: Work, units: usize) {
+        work::visit(work, units);
+    }
+}
+
+impl Backend for BytecodeBackend<'_> {
+    type CompiledFn = Arc<Proto>;
+    type Const = u32;
+    type RkConst = u16;
+    type LocalMeta = usize;
+    type Jump = usize;
+    type Label = usize;
+    type Template = u32;
+
+    const EMITS_FUEL: bool = true;
+
+    #[inline(always)]
+    fn spend_fuel(&mut self, amount: u64) -> Compile<()> {
+        self.heap.fuel.spend(amount).map_err(ParseError::Limit)
+    }
+
+    #[inline(always)]
+    fn begin_function(&mut self, line: u32) {
+        self.fns.push(FnCode {
+            line,
+            ..FnCode::default()
+        });
+    }
+
+    fn finish_function(
+        &mut self,
+        upvalues: BTreeMap<Name, (u8, bool)>,
+        registers: u32,
+        params: u8,
         vararg: bool,
-        body: &Block,
-        line: u32,
-        end_line: u32,
+        (line, end_line): (u32, u32),
     ) -> Compile<Arc<Proto>> {
-        self.enter()?;
-        self.functions.push(FunctionState::new(vararg, line));
-        if params.len() > MAX_LOCALS {
-            return Err(self.limit(self.functions.len() - 1, MAX_LOCALS, "local variables"));
-        }
-        let plan = self.fuel_analyzer.block_plan(body);
-        let entry_burn = ast_fuel::function_entry_burn(params.len(), plan.entry_weight);
-        self.emit_fuel(entry_burn);
-        let first = self.alloc(params.len() as u32)?;
-        for (i, param) in params.iter().enumerate() {
-            self.declare_local(param.clone(), first + i as u8)?;
-        }
-        self.block_with_plan(body, &plan, None, false, false)?;
-        self.f().line = if line == 0 { 0 } else { end_line };
-        self.emit(Op::ab(OP_RETURN, 0, 1));
-        // The parameters are in no block: they end with the function.
-        let f = self.functions.last().expect("the function being compiled");
-        for local in f.locals.iter().rev() {
-            self.scope.end(&local.name, &mut WorkRecorder);
-        }
-        let f = self.functions.pop().expect("the function being compiled");
+        let f = self.fns.pop().expect("active function");
         let proto = Proto {
             code: f.code,
             lines: f.lines.into_boxed_slice(),
@@ -706,16 +467,15 @@ impl Compiler<'_> {
                     key,
                     pic: AtomicU64::new(PIC_EMPTY),
                 })
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+                .collect(),
             templates: f.templates.into_boxed_slice(),
             protos: f.protos,
             captures: f.captures.into_boxed_slice(),
             locals: f.infos.into_boxed_slice(),
-            upvalue_names: upvalue_names(f.upvalue_indices).into_boxed_slice(),
-            params: params.len() as u8,
+            upvalue_names: upvalue_names(upvalues).into_boxed_slice(),
+            params,
             vararg,
-            registers: f.registers as u8,
+            registers: registers as u8,
             pool_id: AtomicU32::new(u32::MAX),
             chunk: self.chunk.clone(),
             source: self.source,
@@ -726,1353 +486,220 @@ impl Compiler<'_> {
         let bytes = proto.bytes();
         self.heap.charge(bytes).map_err(from_limit)?;
         self.charged_protos = self.charged_protos.saturating_add(bytes);
-        self.leave();
         Ok(Arc::new(proto))
     }
 
-    fn block_with_plan(
-        &mut self,
-        block: &Block,
-        plan: &BlockPlan,
-        entry_burn: Option<u32>,
-        is_loop: bool,
-        is_repeat: bool,
-    ) -> Compile<()> {
-        self.begin_block(is_loop, is_repeat);
-        self.statements_with_plan(block, plan, entry_burn)?;
-        self.end_block()
+    #[inline(always)]
+    fn set_line(&mut self, line: u32) {
+        self.cur().line = line;
     }
 
-    fn begin_block(&mut self, is_loop: bool, is_repeat: bool) {
-        let f = self.f();
-        let state = BlockState {
-            active: f.locals.len(),
-            free: f.free,
-            is_loop,
-            is_repeat,
-            breaks: Vec::new(),
-            labels: BTreeMap::new(),
-            gotos: BTreeMap::new(),
+    #[inline(always)]
+    fn pc(&self) -> usize {
+        self.fns.last().expect("active function").code.len()
+    }
+
+    #[inline(always)]
+    fn fuel_analyzer(&mut self) -> Option<&mut FuelAnalyzer> {
+        Some(&mut self.fuel_analyzer)
+    }
+
+    fn declare_local(&mut self, name: &Name, register: u8, captured: bool) -> usize {
+        let f = self.cur();
+        let info = f.infos.len();
+        f.infos.push(LocalInfo {
+            name: name.clone(),
+            register,
+            start: f.code.len(),
+            end: usize::MAX,
+        });
+        if captured {
+            f.emit(Op::a_only(OP_NEWCELL, register));
+        }
+        info
+    }
+
+    #[inline(always)]
+    fn end_local(&mut self, meta: usize, at: usize) {
+        let info = &mut self.cur().infos[meta];
+        info.end = info.end.min(at);
+    }
+
+    #[inline(always)]
+    fn record_capture(&mut self, function: usize, source: CaptureSource) {
+        self.fns[function].captures.push(match source {
+            CaptureSource::Local(r, true) => Capture::CellReg(r),
+            CaptureSource::Local(r, false) => Capture::ValueReg(r),
+            CaptureSource::Upvalue(i, true) => Capture::CellUpval(i),
+            CaptureSource::Upvalue(i, false) => Capture::ValueUpval(i),
+        });
+    }
+
+    fn constant(&mut self, value: ConstValue<'_>) -> Compile<u32> {
+        let slot = match value {
+            ConstValue::Nil => SlotVal::NIL,
+            ConstValue::Bool(true) => SlotVal::TRUE,
+            ConstValue::Bool(false) => SlotVal::FALSE,
+            ConstValue::Number(n) => SlotVal::canonical_number(n),
+            ConstValue::String(s) => SlotVal::string(self.heap.intern(s).map_err(from_limit)?),
         };
-        f.blocks.push(state);
+        self.cur().constant(slot)
     }
 
-    fn statements_with_plan(
-        &mut self,
-        block: &Block,
-        plan: &BlockPlan,
-        entry_burn: Option<u32>,
-    ) -> Compile<()> {
-        self.enter()?;
-        if let Some(burn) = entry_burn {
-            self.emit_fuel(burn);
+    #[inline(always)]
+    fn const_to_rk(&mut self, k: u32) -> Option<u16> {
+        (k <= Rk::MAX_CONSTANT).then_some(k as u16)
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, inst: Inst<u32, u16>) {
+        let f = self.cur();
+        match inst {
+            Inst::Fuel(cost) if cost <= 0x00ff_ffff => {
+                f.emit(Op::fuel(cost));
+            }
+            Inst::Fuel(cost) => {
+                f.emit_aux(Op::a_only(OP_FUEL_LONG, 0), cost);
+            }
+            Inst::Move(a, b) => {
+                f.emit(Op::ab(OP_MOVE, a, b));
+            }
+            Inst::LoadNil(a, n) => {
+                f.emit(Op::ab(OP_LOADNIL, a, n));
+            }
+            Inst::LoadBool(a, v, skip) => {
+                f.emit(Op::abc(OP_LOADBOOL, a, u8::from(v), u8::from(skip)));
+            }
+            Inst::LoadK(a, k) => f.emit_ad_or_long(OP_LOADK, OP_LOADK_LONG, a, k),
+            Inst::SetCell(a, b) => {
+                f.emit(Op::ab(OP_SETCELL, a, b));
+            }
+            Inst::LoadVar(dst, var) => f.emit_load_var(dst, var),
+            Inst::StoreVar(var, src) => f.emit_store_var(var, src),
+            Inst::GetTable(dst, t, k) => f.emit_get_table(dst, t, k),
+            Inst::SetTable(t, k, v) => f.emit_set_table(t, k, v),
+            Inst::SelfMethodAux(a, obj, key) => {
+                f.emit_aux(Op::ab(OP_SELFMETHOD_AUX, a, obj), u32::from(to_rk(key).0));
+            }
+            Inst::Unary(op, a, b) => {
+                let code = match op {
+                    UnOp::Neg => OP_NEG,
+                    UnOp::Not => OP_NOT,
+                    UnOp::Len => OP_LEN,
+                };
+                f.emit(Op::ab(code, a, b));
+            }
+            Inst::Arith(op, a, b, c) => f.emit_arith(op, a, b, c),
+            Inst::Concat(a, b, c) => {
+                f.emit(Op::abc(OP_CONCAT, a, b, c));
+            }
+            Inst::Cmp(k, exp, clr, b, c) => f.emit_cmp(k, exp, clr, b, c),
+            Inst::Test(a, exp, clr) => {
+                f.emit(Op::ab(OP_TEST, a, test_flags(exp, clr)));
+            }
+            Inst::Call(a, args, want) => {
+                f.emit(Op::abc(OP_CALL, a, args, want.encode()));
+            }
+            Inst::TailCall(a, args) => {
+                f.emit(Op::ab(OP_TAILCALL, a, args));
+            }
+            Inst::Return(a, n) => {
+                f.emit(Op::ab(OP_RETURN, a, n));
+            }
+            Inst::VarArg(a, want) => {
+                f.emit(Op::ab(OP_VARARG, a, want.encode()));
+            }
+            Inst::ForEachCall(a, n) => {
+                f.emit(Op::ab(OP_FOREACH_CALL, a, n));
+            }
+            Inst::NewTable(reg, array, hash) => f.emit_new_table(reg, array, hash),
+            Inst::SetList(table, count, start) => {
+                f.emit_u8_or_aux(OP_SETLIST, OP_SETLIST_LONG, table, count, start);
+            }
         }
-        // Where the labels that end the block begin; looked for once, since looking from each statement is quadratic
-        // in a block of labels.
-        let trailing_labels = block
-            .statements
-            .iter()
-            .rposition(|s| !matches!(s, Statement::Label { .. }))
-            .map_or(0, |last| last + 1);
-        work::visit(Work::Steps, block.statements.len() - trailing_labels + 1);
-        for (i, statement) in block.statements.iter().enumerate() {
-            self.emit_fuel(plan.before_stmt[i]);
-            let at_end = block.ret.is_none() && i + 1 >= trailing_labels;
-            self.statement(statement, at_end)?;
-            let block_free = self.f().blocks.last().expect("a block").free;
-            let free = self
-                .f()
-                .locals
-                .last()
-                .map_or(block_free, |l| u32::from(l.register) + 1);
-            self.set_free(free.max(block_free));
+    }
+
+    #[inline(always)]
+    fn emit_jump(&mut self) -> usize {
+        self.cur().emit(Op::jump(0))
+    }
+
+    #[inline(always)]
+    fn patch(&mut self, from: usize, to: usize) -> Compile<()> {
+        self.cur().patch(from, to)
+    }
+
+    #[inline(always)]
+    fn emit_for_prep(&mut self, base: u8) -> usize {
+        self.cur().emit_aux(Op::a_only(OP_FORPREP, base), 0)
+    }
+
+    fn emit_loop_back(&mut self, kind: LoopBack, a: u8, target: usize) -> Compile<()> {
+        let (op_short, op_long) = match kind {
+            LoopBack::For => (OP_FORLOOP, OP_FORLOOP_LONG),
+            LoopBack::For1 => (OP_FORLOOP1, OP_FORLOOP1_LONG),
+            LoopBack::ForEach => (OP_FOREACH_LOOP, OP_FOREACH_LOOP_LONG),
+        };
+        let f = self.cur();
+        let here = f.code.len();
+        if let Ok(d) = u16::try_from((here + 1) - target) {
+            f.emit(Op::ad(op_short, a, d));
+        } else {
+            let Some(offset) = FnCode::loop_back_offset(here, target) else {
+                return Err(ParseError::Syntax(SyntaxError {
+                    line: f.line,
+                    message: "control structure too long".into(),
+                }));
+            };
+            f.emit_aux(Op::a_only(op_long, a), offset as u32);
         }
-        if let Some((values, line)) = &block.ret {
-            self.f().line = *line;
-            self.emit_fuel(plan.before_ret);
-            self.ret(values)?;
-        }
-        self.leave();
         Ok(())
     }
 
-    fn end_block(&mut self) -> Compile<()> {
-        let block = self.f().blocks.pop().expect("a block");
-        let f = self
-            .functions
-            .last_mut()
-            .expect("a function being compiled");
-        let end = f.code.len();
-        for local in &f.locals[block.active..] {
-            let info = &mut f.infos[local.info];
-            info.end = info.end.min(end);
-        }
-        for local in f.locals[block.active..].iter().rev() {
-            self.scope.end(&local.name, &mut WorkRecorder);
-        }
-        f.locals.truncate(block.active);
-        f.free = block.free;
-        let breaks = block.breaks;
-        if block.is_loop {
-            self.patch_here(breaks)?;
-        } else if !breaks.is_empty() {
-            // A break inside a non-loop block belongs to the loop around it.
-            let outer = self
-                .f()
-                .blocks
-                .iter_mut()
-                .rev()
-                .find(|b| b.is_loop)
-                .expect("break was checked to be in a loop");
-            outer.breaks.extend(breaks);
-        }
-        let gotos = block.gotos;
-        if gotos.is_empty() {
-            return Ok(());
-        }
-        if !self.f().blocks.is_empty() {
-            return self.propagate_gotos(gotos, block.active);
-        }
-        // The first unresolved goto in the source is the one reported.
-        let (name, goto) = gotos
-            .iter()
-            .flat_map(|(name, list)| list.iter().map(move |goto| (name, goto)))
-            .min_by_key(|(_, goto)| goto.jump)
-            .expect("a pending goto");
-        Err(self.syntax(
-            goto.line,
-            format!("undefined label '{}'", crate::shown(name)),
+    fn emit_get_upval_field(&mut self, dst: u8, upvalue: u8, field: &[u8]) -> Compile<bool> {
+        let k = self.constant(ConstValue::String(field))?;
+        Ok(self.cur().try_emit_field_site(
+            OP_GETUPVAL_FIELD,
+            OP_GETUPVAL_FIELD_LONG,
+            dst,
+            upvalue,
+            k,
         ))
     }
 
-    fn propagate_gotos(
-        &mut self,
-        gotos: BTreeMap<Name, Vec<PendingGoto>>,
-        active: usize,
-    ) -> Compile<()> {
-        for (name, list) in gotos {
-            // A jump can cross many blocks. Its token pays for recording it, so each transfer pays separately.
-            let price = luagee_core::fuel::compile_goto_propagate(list.len(), name.len());
-            self.pay(price)?;
-            work::visit(Work::Steps, price as usize);
-            let parent = self.f().blocks.last_mut().expect("an enclosing block");
-            if let Some(&pc) = parent.labels.get(&name) {
-                for goto in list {
-                    self.patch(goto.jump, pc)?;
-                }
-                continue;
-            }
-            let moved = list.into_iter().map(|goto| PendingGoto {
-                active: goto.active.min(active),
-                ..goto
-            });
-            parent.gotos.entry(name).or_default().extend(moved);
-        }
-        Ok(())
+    #[inline(always)]
+    fn emit_self_field(&mut self, dst: u8, object: u8, k: u32) -> bool {
+        self.cur()
+            .try_emit_field_site(OP_SELFFIELD, OP_SELFFIELD_LONG, dst, object, k)
     }
 
-    fn statement(&mut self, statement: &Statement, at_end: bool) -> Compile<()> {
-        match statement {
-            Statement::Call(e) => {
-                self.f().line = e.line;
-                let base = self.free();
-                self.call(e, Want::Fixed(0))?;
-                self.set_free(base);
-                Ok(())
-            }
-            Statement::Local {
-                names,
-                values,
-                line,
-            } => {
-                self.f().line = *line;
-                let base = self.alloc(0)?;
-                self.expr_list(values, names.len())?;
-                for (i, name) in names.iter().enumerate() {
-                    self.declare_local(name.clone(), base + i as u8)?;
-                }
-                self.set_free(u32::from(base) + names.len() as u32);
-                Ok(())
-            }
-            Statement::Assign {
-                targets,
-                values,
-                line,
-            } => {
-                self.f().line = *line;
-                self.assign(targets, values)
-            }
-            Statement::Do(block) => {
-                let plan = self.fuel_analyzer.block_plan(block);
-                self.block_with_plan(block, &plan, Some(plan.entry_weight), false, false)
-            }
-            Statement::While { condition, body } => {
-                let start = self.pc();
-                self.f().line = condition.line;
-                self.emit_fuel(ast_fuel::while_header_burn(condition));
-                let exits = self.jump_if(condition, false)?;
-                self.begin_block(true, false);
-                let plan = self.fuel_analyzer.block_plan(body);
-                self.statements_with_plan(body, &plan, Some(plan.entry_weight))?;
-                let back = self.jump();
-                self.patch(back, start)?;
-                self.patch_here(exits)?;
-                self.end_block()
-            }
-            Statement::Repeat { body, condition } => {
-                let start = self.pc();
-                self.begin_block(true, true);
-                self.begin_block(false, true);
-                let plan = self.fuel_analyzer.block_plan(body);
-                self.statements_with_plan(
-                    body,
-                    &plan,
-                    Some(ast_fuel::repeat_body_burn(plan.entry_weight)),
-                )?;
-                self.f().line = condition.line;
-                self.emit_fuel(ast_fuel::expr_cost(condition));
-                let again = self.jump_if(condition, false)?;
-                for jump in again {
-                    self.patch(jump, start)?;
-                }
-                self.end_block()?;
-                self.end_block()
-            }
-            Statement::If { arms, otherwise } => {
-                let if_plan = self.fuel_analyzer.if_plan(arms, otherwise.as_ref());
-                let mut escapes = Vec::new();
-                for (i, (condition, block)) in arms.iter().enumerate() {
-                    let (then_diff, else_diff) = if_plan.arms[i];
-                    let skip = self.jump_if(condition, false)?;
-                    let plan = self.fuel_analyzer.block_plan(block);
-                    self.block_with_plan(block, &plan, Some(then_diff), false, false)?;
-                    if i + 1 < arms.len() || otherwise.is_some() || else_diff > 0 {
-                        escapes.push(self.jump());
-                    }
-                    self.patch_here(skip)?;
-                    if else_diff > 0 {
-                        self.emit_fuel(else_diff);
-                    }
-                }
-                if let Some(block) = otherwise {
-                    let plan = self.fuel_analyzer.block_plan(block);
-                    self.block_with_plan(block, &plan, None, false, false)?;
-                }
-                self.patch_here(escapes)?;
-                Ok(())
-            }
-            Statement::NumericFor {
-                var,
-                start,
-                limit,
-                step,
-                body,
-                line,
-            } => self.numeric_for(var, start, limit, step.as_ref(), body, *line),
-            Statement::GenericFor {
-                names,
-                values,
-                body,
-                line,
-                call_line,
-            } => self.generic_for(names, values, body, (*line, *call_line)),
-            Statement::LocalFunction { name, body } => {
-                self.f().line = body.line;
-                let register = self.alloc(1)?;
-                // A recursive function's cell must start empty even when this register held another local.
-                if self.captured[self.declared] != CaptureMode::None {
-                    self.emit(Op::ab(OP_LOADNIL, register, 0));
-                }
-                let captured = self.declare_local(name.clone(), register)?;
-                if captured {
-                    let temp = self.alloc(1)?;
-                    self.closure(body, temp)?;
-                    self.emit(Op::ab(OP_SETCELL, register, temp));
-                } else {
-                    self.closure(body, register)?;
-                }
-                Ok(())
-            }
-            Statement::Break { line } => {
-                self.f().line = *line;
-                if !self.f().blocks.iter().any(|b| b.is_loop) {
-                    return Err(self.syntax(*line, "no loop to break near 'break'"));
-                }
-                let jump = self.jump();
-                self.f()
-                    .blocks
-                    .last_mut()
-                    .expect("a block")
-                    .breaks
-                    .push(jump);
-                Ok(())
-            }
-            Statement::Goto { label, line } => self.goto(label, *line),
-            Statement::Label { name, line } => self.label(name, *line, at_end),
-        }
-    }
-
-    /// A goto jumps to the label of the innermost block that has one of its name, as LuaJIT resolves them: a label of
-    /// its own block seen already, else one later in its block or, when that block ends, in the enclosing ones.
-    fn goto(&mut self, name: &Name, line: u32) -> Compile<()> {
-        self.f().line = line;
-        let jump = self.jump();
-        let target = self
-            .f()
-            .blocks
-            .last()
-            .expect("a block")
-            .labels
-            .get(name)
-            .copied();
-        if let Some(pc) = target {
-            self.patch(jump, pc)?;
-            return Ok(());
-        }
-        let active = self.f().locals.len();
-        self.f()
-            .blocks
-            .last_mut()
-            .expect("a block")
-            .gotos
-            .entry(name.clone())
-            .or_default()
-            .push(PendingGoto { jump, active, line });
-        Ok(())
-    }
-
-    fn label(&mut self, name: &Name, line: u32, at_end: bool) -> Compile<()> {
-        if self
-            .f()
-            .blocks
-            .last()
-            .expect("a block")
-            .labels
-            .contains_key(name)
-        {
-            return Err(self.syntax(line, format!("duplicate label '{}'", crate::shown(name))));
-        }
-        let pc = self.pc();
-        let block = self.f().blocks.last().expect("a block");
-        // A label at the end of its block is outside the block's locals (not in a repeat, whose test sees them).
-        let active = if at_end && !block.is_repeat {
-            block.active
-        } else {
-            self.f().locals.len()
-        };
-        let pending = self
-            .f()
-            .blocks
-            .last_mut()
-            .expect("a block")
-            .gotos
-            .remove(name)
-            .unwrap_or_default();
-        for goto in pending {
-            if goto.active < active {
-                let local = &self.f().locals[goto.active].name;
-                let message = format!(
-                    "<goto {}> jumps into the scope of local '{}'",
-                    crate::shown(name),
-                    crate::shown(local)
-                );
-                return Err(self.syntax(goto.line, message));
-            }
-            self.patch(goto.jump, pc)?;
-        }
-        self.f()
-            .blocks
-            .last_mut()
-            .expect("a block")
-            .labels
-            .insert(name.clone(), pc);
-        Ok(())
-    }
-
-    fn numeric_for(
-        &mut self,
-        var: &Name,
-        start: &Expr,
-        limit: &Expr,
-        step: Option<&Expr>,
-        body: &Block,
-        line: u32,
-    ) -> Compile<()> {
-        self.f().line = line;
-        let base = self.alloc(0)?;
-        let r = self.alloc(1)?;
-        self.expr_to_reg(start, r)?;
-        let r = self.alloc(1)?;
-        self.expr_to_reg(limit, r)?;
-        let r = self.alloc(1)?;
-        match step {
-            Some(step) => self.expr_to_reg(step, r)?,
-            None => {
-                let k = self.constant(SlotVal::number(1.0))?;
-                self.emit_load_k(r, k);
-            }
-        }
-        self.f().line = line;
-        let prep = self.emit_aux(Op::a_only(OP_FORPREP, base), 0);
-        self.begin_block(true, false);
-        let body_start = self.pc();
-        let plan = self.fuel_analyzer.block_plan(body);
-        self.emit_fuel(ast_fuel::numeric_for_body_burn(plan.entry_weight));
-        let register = self.alloc(1)?;
-        self.declare_local(var.clone(), register)?;
-        self.block_with_plan(body, &plan, None, false, false)?;
-        self.f().line = line;
-        if step.is_none() {
-            self.emit_loop_back(OP_FORLOOP1, OP_FORLOOP1_LONG, base, body_start)?;
-        } else {
-            self.emit_loop_back(OP_FORLOOP, OP_FORLOOP_LONG, base, body_start)?;
-        }
-        let after_loop = self.pc();
-        self.patch(prep, after_loop)?;
-        self.end_block()?;
-        self.set_free(u32::from(base));
-        Ok(())
-    }
-
-    fn generic_for(
-        &mut self,
-        names: &[Name],
-        values: &[Expr],
-        body: &Block,
-        (line, call_line): (u32, u32),
-    ) -> Compile<()> {
-        self.f().line = line;
-        let base = self.alloc(0)?;
-        self.expr_list(values, 3)?;
-        self.set_free(u32::from(base) + 3);
-        let to_call = self.jump();
-        self.begin_block(true, false);
-        let body_start = self.pc();
-        let plan = self.fuel_analyzer.block_plan(body);
-        self.emit_fuel(plan.entry_weight);
-        let first = self.alloc(names.len() as u32)?;
-        for (i, name) in names.iter().enumerate() {
-            self.declare_local(name.clone(), first + i as u8)?;
-        }
-        self.block_with_plan(body, &plan, None, false, false)?;
-        let call = self.pc();
-        // The loop's names end with its body: the iterator call after it is not theirs.
-        let f = self.f();
-        for local in &f.locals[f.locals.len() - names.len()..] {
-            f.infos[local.info].end = call;
-        }
-        self.patch(to_call, call)?;
-        self.f().line = call_line;
-        self.emit_fuel(ast_fuel::GENERIC_FOR_STEP_COST);
-        let f = self.alloc(3)?;
-        self.set_free(u32::from(f));
-        self.emit(Op::ab(OP_FOREACH_CALL, base, names.len() as u8));
-        self.emit_loop_back(OP_FOREACH_LOOP, OP_FOREACH_LOOP_LONG, base, body_start)?;
-        self.end_block()?;
-        self.set_free(u32::from(base));
-        Ok(())
-    }
-
-    fn emit_store_var(&mut self, var: Var, source: u8) {
-        match var {
-            Var::Local(register, false) => {
-                self.emit(Op::ab(OP_MOVE, register, source));
-            }
-            Var::Local(register, true) => {
-                self.emit(Op::ab(OP_SETCELL, register, source));
-            }
-            Var::Upvalue(upvalue, is_cell) => {
-                debug_assert!(is_cell, "assigned upvalues are always cells");
-                self.emit(Op::ab(OP_SETUPVAL, upvalue, source));
-            }
-            Var::Global(k) => {
-                self.emit_set_global(source, k);
-            }
-        }
-    }
-
-    fn assign(&mut self, targets: &[Expr], values: &[Expr]) -> Compile<()> {
-        let base = self.free();
-        if let ([target], [value]) = (targets, values) {
-            match &target.kind {
-                ExprKind::Name(name) => match self.resolve(name)? {
-                    Var::Local(register, false) => self.expr_to_reg(value, register)?,
-                    var => {
-                        let v = self.expr_to_any(value)?;
-                        self.emit_store_var(var, v);
-                    }
-                },
-                ExprKind::Index(table, key) => {
-                    let table = self.expr_to_any(table)?;
-                    let key = self.expr_to_rk(key)?;
-                    let value = self.expr_to_rk(value)?;
-                    self.emit_set_table(table, key, value);
-                }
-                _ => unreachable!("the parser only builds names and indexes as targets"),
-            }
-            self.set_free(base);
-            return Ok(());
-        }
-        // Several targets: the targets' tables and keys first, then every value, then the stores right to left.
-        let mut places = Vec::with_capacity(targets.len());
-        for target in targets {
-            places.push(match &target.kind {
-                ExprKind::Name(name) => (self.resolve(name)?, None),
-                ExprKind::Index(table, key) => {
-                    let table = self.expr_to_next(table)?;
-                    let key = self.expr_to_rk(key)?;
-                    (Var::Local(table, false), Some(key))
-                }
-                _ => unreachable!("the parser only builds names and indexes as targets"),
-            });
-        }
-        // A right-hand target can overwrite a local used as a key by a store to its left.
-        // At most one copy of each affected key is needed before the stores.
-        let saved_key_start = self.alloc(0)?;
-        let mut overwritten = [false; MAX_REGISTERS as usize];
-        let mut saved_keys = [None; MAX_REGISTERS as usize];
-        for (var, key) in places.iter_mut().rev() {
-            match (var, key) {
-                (Var::Local(register, false), None) => overwritten[usize::from(*register)] = true,
-                (_, Some(key)) if key.0 < Rk::CONSTANT && overwritten[usize::from(key.0)] => {
-                    let register = key.0 as u8;
-                    let saved = &mut saved_keys[usize::from(register)];
-                    let copy = if let Some(copy) = *saved {
-                        copy
-                    } else {
-                        let copy = self.alloc(1)?;
-                        self.emit(Op::ab(OP_MOVE, copy, register));
-                        *saved = Some(copy);
-                        copy
-                    };
-                    *key = Rk(u16::from(copy));
-                }
-                _ => {}
-            }
-        }
-        let first = self.alloc(0)?;
-        self.expr_list(values, targets.len())?;
-        for (i, (var, key)) in places.into_iter().enumerate().rev() {
-            let source = first + i as u8;
-            match (var, key) {
-                (Var::Local(table, _), Some(key)) => {
-                    self.emit_set_table(table, key, Rk(u16::from(source)));
-                }
-                (var, _) => self.emit_store_var(var, source),
-            }
-        }
-        // The frame is scanned for GC roots even after the compiler reclaims these slots.
-        if saved_key_start < first {
-            self.emit(Op::ab(
-                OP_LOADNIL,
-                saved_key_start,
-                first - saved_key_start - 1,
-            ));
-        }
-        self.set_free(base);
-        Ok(())
-    }
-
-    fn ret(&mut self, values: &[Expr]) -> Compile<()> {
-        if let [single] = values {
-            if matches!(single.kind, ExprKind::Call(..) | ExprKind::Method(..)) {
-                let base = self.alloc(0)?;
-                let args = self.call_setup(single)?;
-                self.emit(Op::ab(OP_TAILCALL, base, args));
-                self.emit(Op::ab(OP_RETURN, base, 0));
-                return Ok(());
-            }
-            if let ExprKind::Name(name) = &single.kind {
-                if let Var::Local(register, false) = self.resolve(name)? {
-                    self.emit(Op::ab(OP_RETURN, register, 2));
-                    return Ok(());
-                }
-            }
-        }
-        let base = self.alloc(0)?;
-        let open = values.last().is_some_and(Expr::is_multi);
-        if open {
-            self.expr_list_open(values)?;
-            self.emit(Op::ab(OP_RETURN, base, 0));
-        } else {
-            self.expr_list(values, values.len())?;
-            self.emit(Op::ab(OP_RETURN, base, values.len() as u8 + 1));
-        }
-        Ok(())
-    }
-
-    // --- expression lists ------------------------------------------------------------------------------------
-
-    /// Evaluates `values` into `count` consecutive new registers (padding with nil, dropping extras).
-    fn expr_list(&mut self, values: &[Expr], count: usize) -> Compile<()> {
-        let base = self.free();
-        for (i, value) in values.iter().enumerate() {
-            let last = i + 1 == values.len();
-            if last && value.is_multi() && i < count {
-                let wanted = count - i;
-                let end = u32::try_from(count).ok().and_then(|c| base.checked_add(c));
-                if wanted >= usize::from(u8::MAX) || end.is_none_or(|end| end > MAX_REGISTERS) {
-                    let line = self.f().line;
-                    return Err(self.syntax(line, "function or expression too complex"));
-                }
-                self.multi(value, Want::Fixed(wanted as u8))?;
-                self.set_free(base + count as u32);
-                self.alloc(0)?;
-                return Ok(());
-            }
-            self.expr_to_next(value)?;
-        }
-        let given = values.len();
-        if given < count {
-            let first = self.alloc((count - given) as u32)?;
-            self.emit(Op::ab(OP_LOADNIL, first, (count - given - 1) as u8));
-        }
-        self.set_free(base + count as u32);
-        Ok(())
-    }
-
-    /// Evaluates `values` into consecutive new registers, the last giving all its values (setting the top).
-    fn expr_list_open(&mut self, values: &[Expr]) -> Compile<()> {
-        let (last, rest) = values.split_last().expect("an open list has a last value");
-        for value in rest {
-            self.expr_to_next(value)?;
-        }
-        self.multi(last, Want::All)
-    }
-
-    // --- calls -----------------------------------------------------------------------------------------------
-
-    /// Puts the function and its arguments in new registers from the current free one; returns the `args` field.
-    fn call_setup(&mut self, e: &Expr) -> Compile<u8> {
-        let base = self.free();
-        let args = match &e.kind {
-            ExprKind::Call(function, args) => {
-                let r = self.alloc(1)?;
-                self.expr_to_reg(function, r)?;
-                args
-            }
-            ExprKind::Method(object, name, args) => {
-                let object = self.expr_to_any(object)?;
-                self.method_setup(base, object, name)?;
-                args
-            }
-            _ => unreachable!("a call"),
-        };
-        self.call_arguments(base, args, e.line)
-    }
-
-    fn method_setup(&mut self, base: u32, object: u8, name: &[u8]) -> Compile<()> {
-        self.set_free(base);
-        let a = self.alloc(2)?;
-        let k = self.string_constant(name)?;
-        if let Some(site) = self.alloc_site(k) {
-            self.emit_field_site(OP_SELFFIELD, OP_SELFFIELD_LONG, a, object, site);
-        } else {
-            let key = self.rk_constant(k)?;
-            self.emit_aux(Op::ab(OP_SELFMETHOD_AUX, a, object), u32::from(key.0));
-        }
-        self.set_free(base + 2);
-        Ok(())
-    }
-
-    fn call_arguments(&mut self, base: u32, args: &[Expr], line: u32) -> Compile<u8> {
-        self.f().line = line;
-        let open = args.last().is_some_and(Expr::is_multi);
-        let field = if open {
-            self.expr_list_open(args)?;
-            0
-        } else {
-            for arg in args {
-                self.expr_to_next(arg)?;
-            }
-            (self.free() - base) as u8
-        };
-        self.f().line = line;
-        Ok(field)
-    }
-
-    /// Calls `e` with results from the current free register.
-    fn call(&mut self, e: &Expr, want: Want) -> Compile<()> {
-        let base = self.alloc(0)?;
-        let args = self.call_setup(e)?;
-        self.emit(Op::abc(OP_CALL, base, args, want.encode()));
-        self.set_free(u32::from(base));
-        Ok(())
-    }
-
-    /// A call or `...` giving `want` values from the current free register (`All` sets the top).
-    fn multi(&mut self, e: &Expr, want: Want) -> Compile<()> {
-        let base = self.free();
-        match e.kind {
-            ExprKind::Dots => {
-                if !self.vararg() {
-                    return Err(self.syntax(
-                        e.line,
-                        "cannot use '...' outside a vararg function near '...'",
-                    ));
-                }
-                let a = self.alloc(0)?;
-                self.emit(Op::ab(OP_VARARG, a, want.encode()));
-            }
-            _ => self.call(e, want)?,
-        }
-        if let Want::Fixed(n) = want {
-            self.set_free(base);
-            self.alloc(u32::from(n))?;
-        }
-        Ok(())
-    }
-
-    fn vararg(&self) -> bool {
-        self.functions
-            .last()
-            .expect("a function being compiled")
-            .vararg
-    }
-
-    // --- single expressions ----------------------------------------------------------------------------------
-
-    fn expr_to_next(&mut self, e: &Expr) -> Compile<u8> {
-        let r = self.alloc(1)?;
-        self.expr_to_reg(e, r)?;
-        Ok(r)
-    }
-
-    /// A register holding `e`'s value: a plain local's own register, or a new one.
-    fn expr_to_any(&mut self, e: &Expr) -> Compile<u8> {
-        if let ExprKind::Name(name) = &e.kind {
-            if let Var::Local(register, false) = self.resolve(name)? {
-                return Ok(register);
-            }
-        }
-        self.expr_to_next(e)
-    }
-
-    fn rk_constant(&mut self, k: u32) -> Compile<Rk> {
-        if k <= Rk::MAX_CONSTANT {
-            return Ok(Rk(Rk::CONSTANT + k as u16));
-        }
-        let r = self.alloc(1)?;
-        self.emit_load_k(r, k);
-        Ok(Rk(u16::from(r)))
-    }
-
-    fn expr_to_rk(&mut self, e: &Expr) -> Compile<Rk> {
-        if let Some(value) = self.constant_of(e)? {
-            let k = self.constant(value)?;
-            return self.rk_constant(k);
-        }
-        Ok(Rk(u16::from(self.expr_to_any(e)?)))
-    }
-
-    /// Whether an expression that needs the registers above its target, or writes it before reading every operand,
-    /// must go through a new register: unless the target is the newest register and no local's.
-    fn needs_temp(&mut self, register: u8) -> bool {
-        if u32::from(register) + 1 != self.free() {
-            return true;
-        }
-        // Locals sit in the registers in the order they were declared, so a binary search finds the register's owner
-        // (a scan of up to 200 locals for each expression would be most of the compile of one-line statements).
-        let locals = &self.f().locals;
-        debug_assert!(
-            locals
-                .windows(2)
-                .all(|pair| pair[0].register < pair[1].register),
-            "active locals have rising registers"
-        );
-        let at = locals.partition_point(|l| l.register < register);
-        locals.get(at).is_some_and(|l| l.register == register)
-    }
-
-    fn expr_to_reg(&mut self, e: &Expr, reg: u8) -> Compile<()> {
-        self.enter()?;
-        let saved = self.free();
-        self.f().line = e.line;
-        if let Some(value) = self.constant_of(e)? {
-            match value.decode() {
-                SlotKind::Nil => {
-                    self.emit(Op::ab(OP_LOADNIL, reg, 0));
-                }
-                SlotKind::Boolean(b) => {
-                    self.emit(Op::abc(OP_LOADBOOL, reg, u8::from(b), 0));
-                }
-                _ => {
-                    let k = self.constant(value)?;
-                    self.emit_load_k(reg, k);
-                }
-            }
-            self.set_free(saved);
-            self.leave();
-            return Ok(());
-        }
-        if e.suffix_receiver()
-            .is_some_and(|receiver| receiver.suffix_receiver().is_some())
-        {
-            self.suffix_chain_to_reg(e, reg)?;
-            self.set_free(saved);
-            self.leave();
-            return Ok(());
-        }
-        match &e.kind {
-            ExprKind::Dots | ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Table(_)
-                if self.needs_temp(reg) =>
-            {
-                let temp = self.alloc(1)?;
-                self.expr_to_reg(e, temp)?;
-                self.emit(Op::ab(OP_MOVE, reg, temp));
-            }
-            ExprKind::Dots => {
-                self.set_free(u32::from(reg));
-                self.multi(e, Want::Fixed(1))?;
-            }
-            ExprKind::Call(..) | ExprKind::Method(..) => {
-                self.set_free(u32::from(reg));
-                self.multi(e, Want::Fixed(1))?;
-            }
-            ExprKind::Table(fields) => self.table(fields, reg)?,
-            ExprKind::Function(body) => self.closure(body, reg)?,
-            ExprKind::Name(name) => match self.resolve(name)? {
-                Var::Local(register, false) => {
-                    if register != reg {
-                        self.emit(Op::ab(OP_MOVE, reg, register));
-                    }
-                }
-                Var::Local(register, true) => {
-                    self.emit(Op::ab(OP_GETCELL, reg, register));
-                }
-                Var::Upvalue(upvalue, true) => {
-                    self.emit(Op::ab(OP_GETUPVAL, reg, upvalue));
-                }
-                Var::Upvalue(upvalue, false) => {
-                    self.emit(Op::ab(OP_GETUPVAL_VAL, reg, upvalue));
-                }
-                Var::Global(k) => {
-                    self.emit_get_global(reg, k);
-                }
-            },
-            ExprKind::Index(table, key) => {
-                if let (ExprKind::Name(obj), ExprKind::String(field)) = (&table.kind, &key.kind) {
-                    if let Var::Upvalue(upvalue, false) = self.resolve(obj)? {
-                        let k = self.string_constant(field)?;
-                        if let Some(site) = self.alloc_site(k) {
-                            self.f().line = e.line;
-                            self.emit_field_site(
-                                OP_GETUPVAL_FIELD,
-                                OP_GETUPVAL_FIELD_LONG,
-                                reg,
-                                upvalue,
-                                site,
-                            );
-                            self.set_free(saved);
-                            self.leave();
-                            return Ok(());
-                        }
-                    }
-                }
-                let table = self.expr_to_any(table)?;
-                let key = self.expr_to_rk(key)?;
-                self.f().line = e.line;
-                self.emit_get_table(reg, table, key);
-            }
-            ExprKind::Paren(inner) => self.expr_to_reg(inner, reg)?,
-            ExprKind::Unary(op, inner) => {
-                let b = self.expr_to_any(inner)?;
-                self.f().line = e.line;
-                self.emit(match op {
-                    UnOp::Neg => Op::ab(OP_NEG, reg, b),
-                    UnOp::Not => Op::ab(OP_NOT, reg, b),
-                    UnOp::Len => Op::ab(OP_LEN, reg, b),
-                });
-            }
-            ExprKind::Binary(op, _, _) => match op {
-                BinOp::And | BinOp::Or => self.logical_to_reg(e, *op, reg)?,
-                BinOp::Concat => self.concat_to_reg(e, reg)?,
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    let jumps = self.jump_if(e, true)?;
-                    self.emit(Op::abc(OP_LOADBOOL, reg, 0, 1));
-                    self.patch_here(jumps)?;
-                    self.emit(Op::abc(OP_LOADBOOL, reg, 1, 0));
-                }
-                _ => self.arith_to_reg(e, reg)?,
-            },
-            ExprKind::Nil
-            | ExprKind::True
-            | ExprKind::False
-            | ExprKind::Number(_)
-            | ExprKind::String(_) => unreachable!("folded above"),
-        }
-        self.set_free(saved);
-        self.leave();
-        Ok(())
-    }
-
-    /// Compiles a flat chain in source order with one register for the successive results. Each suffix owns only
-    /// the scratch space for its own key or arguments. The caller handles open results of a final call separately.
-    fn suffix_chain_to_reg(&mut self, e: &Expr, reg: u8) -> Compile<()> {
-        let mut suffixes = Vec::new();
-        let mut first = e;
-        while let Some(prefix) = first
-            .suffix_receiver()
-            .filter(|prefix| prefix.suffix_receiver().is_some())
-        {
-            suffixes.push(first);
-            first = prefix;
-        }
-        let result = if self.needs_temp(reg) {
-            self.alloc(1)?
-        } else {
-            reg
-        };
-        self.expr_to_reg(first, result)?;
-        let base = u32::from(result);
-        let mut written = result;
-        let last = suffixes.len() - 1;
-        for (index, suffix) in suffixes.into_iter().rev().enumerate() {
-            self.f().line = suffix.line;
-            match &suffix.kind {
-                ExprKind::Index(_, key) => {
-                    let key = self.expr_to_rk(key)?;
-                    self.f().line = suffix.line;
-                    let target = if index == last { reg } else { result };
-                    self.emit_get_table(target, result, key);
-                    written = target;
-                }
-                ExprKind::Call(_, args) | ExprKind::Method(_, _, args) => {
-                    if let ExprKind::Method(_, name, _) = &suffix.kind {
-                        self.method_setup(base, result, name)?;
-                    }
-                    let args = self.call_arguments(base, args, suffix.line)?;
-                    self.emit(Op::abc(OP_CALL, result, args, Want::Fixed(1).encode()));
-                    written = result;
-                }
-                _ => unreachable!("a suffix"),
-            }
-            self.set_free(base + 1);
-        }
-        if written != reg {
-            self.emit(Op::ab(OP_MOVE, reg, written));
-        }
-        Ok(())
-    }
-
-    /// `a op b op c ...` for the arithmetic operators, as a loop down the left spine.
-    fn arith_to_reg(&mut self, e: &Expr, reg: u8) -> Compile<()> {
-        let mut spine = Vec::new();
-        let mut node = e;
-        while let ExprKind::Binary(op, left, right) = &node.kind {
-            let Some(arith) = is_arith(*op) else { break };
-            spine.push((arith, right.as_ref(), node.line));
-            node = left;
-        }
-        let saved = self.free();
-        let mut accumulator = self.expr_to_rk(node)?;
-        let temp = if spine.len() > 1 {
-            Some(self.alloc(1)?)
-        } else {
-            None
-        };
-        let steps = spine.len();
-        for (i, (op, right, line)) in spine.into_iter().rev().enumerate() {
-            let c = self.expr_to_rk(right)?;
-            self.f().line = line;
-            let a = if i + 1 == steps {
-                reg
-            } else {
-                temp.expect("a temporary for a chain")
-            };
-            let b_reg = accumulator.0 < Rk::CONSTANT;
-            let c_reg = c.0 < Rk::CONSTANT;
-            let b_k8 = if !b_reg {
-                u8::try_from(accumulator.0 - Rk::CONSTANT).ok()
-            } else {
-                None
-            };
-            let c_k8 = if !c_reg {
-                u8::try_from(c.0 - Rk::CONSTANT).ok()
-            } else {
-                None
-            };
-            match (op, b_reg, c_reg, b_k8, c_k8) {
-                (ArithOp::Add, true, true, _, _) => {
-                    self.emit(Op::abc(OP_ADD_RR, a, accumulator.0 as u8, c.0 as u8));
-                }
-                (ArithOp::Add, true, false, _, Some(k8)) => {
-                    self.emit(Op::abc(OP_ADD_RK, a, accumulator.0 as u8, k8));
-                }
-                (ArithOp::Add, false, true, Some(k8), _) => {
-                    self.emit(Op::abc(OP_ADD_KR, a, k8, c.0 as u8));
-                }
-                (ArithOp::Sub, true, true, _, _) => {
-                    self.emit(Op::abc(OP_SUB_RR, a, accumulator.0 as u8, c.0 as u8));
-                }
-                (ArithOp::Sub, true, false, _, Some(k8)) => {
-                    self.emit(Op::abc(OP_SUB_RK, a, accumulator.0 as u8, k8));
-                }
-                (ArithOp::Sub, false, true, Some(k8), _) => {
-                    self.emit(Op::abc(OP_SUB_KR, a, k8, c.0 as u8));
-                }
-                (ArithOp::Mul, true, true, _, _) => {
-                    self.emit(Op::abc(OP_MUL_RR, a, accumulator.0 as u8, c.0 as u8));
-                }
-                (ArithOp::Mul, true, false, _, Some(k8)) => {
-                    self.emit(Op::abc(OP_MUL_RK, a, accumulator.0 as u8, k8));
-                }
-                (ArithOp::Mul, false, true, Some(k8), _) => {
-                    self.emit(Op::abc(OP_MUL_KR, a, k8, c.0 as u8));
-                }
-                (ArithOp::Div, true, true, _, _) => {
-                    self.emit(Op::abc(OP_DIV_RR, a, accumulator.0 as u8, c.0 as u8));
-                }
-                (ArithOp::Div, true, false, _, Some(k8)) => {
-                    self.emit(Op::abc(OP_DIV_RK, a, accumulator.0 as u8, k8));
-                }
-                (ArithOp::Div, false, true, Some(k8), _) => {
-                    self.emit(Op::abc(OP_DIV_KR, a, k8, c.0 as u8));
-                }
-                (ArithOp::Mod, true, true, _, _) => {
-                    self.emit(Op::abc(OP_MOD_RR, a, accumulator.0 as u8, c.0 as u8));
-                }
-                (ArithOp::Mod, true, false, _, Some(k8)) => {
-                    self.emit(Op::abc(OP_MOD_RK, a, accumulator.0 as u8, k8));
-                }
-                _ => {
-                    let aux = u32::from(accumulator.0) | (u32::from(c.0) << 16);
-                    self.emit_aux(Op::ab(OP_ARITH_AUX, a, op as u8), aux);
-                }
-            }
-            accumulator = Rk(u16::from(a));
-            let keep = temp.map_or(saved, |t| u32::from(t) + 1);
-            self.set_free(keep);
-        }
-        self.set_free(saved);
-        Ok(())
-    }
-
-    /// `a .. b .. c ...` (right-associative): every operand in consecutive registers, one `Concat`.
-    fn concat_to_reg(&mut self, e: &Expr, reg: u8) -> Compile<()> {
-        let mut operands = Vec::new();
-        let mut node = e;
-        while let ExprKind::Binary(BinOp::Concat, left, right) = &node.kind {
-            operands.push(left.as_ref());
-            node = right;
-        }
-        operands.push(node);
-        let first = self.free() as u8;
-        for operand in &operands {
-            self.expr_to_next(operand)?;
-        }
-        let last = first + (operands.len() - 1) as u8;
-        self.f().line = e.line;
-        self.emit(Op::abc(OP_CONCAT, reg, first, last));
-        Ok(())
-    }
-
-    fn logical_spine(mut node: &Expr, op: BinOp) -> (&Expr, Vec<&Expr>) {
-        let mut rights = Vec::new();
-        while let ExprKind::Binary(o, left, right) = &node.kind {
-            if *o != op {
-                break;
-            }
-            rights.push(right.as_ref());
-            node = left;
-        }
-        rights.reverse();
-        (node, rights)
-    }
-
-    /// `a and b and ...` or `a or b or ...` into `reg`, as a loop down the left spine.
-    fn logical_to_reg(&mut self, e: &Expr, op: BinOp, reg: u8) -> Compile<()> {
-        let (first, rights) = Self::logical_spine(e, op);
-        let target = if self.needs_temp(reg) {
-            self.alloc(1)?
-        } else {
-            reg
-        };
-        self.expr_to_reg(first, target)?;
-        let mut ends = Vec::new();
-        for right in rights {
-            // `and` stops at the first false value, `or` at the first true one.
-            self.emit(Op::ab(OP_TEST, target, test_flags(op == BinOp::Or, false)));
-            ends.push(self.jump());
-            self.f().line = right.line;
-            self.emit_fuel(ast_fuel::expr_cost(right));
-            self.expr_to_reg(right, target)?;
-        }
-        self.patch_here(ends)?;
-        if target != reg {
-            self.emit(Op::ab(OP_MOVE, reg, target));
-        }
-        Ok(())
-    }
-
-    /// Code that jumps (to the returned jumps, patched by the caller) exactly when `e`'s truth is `when`, and
-    /// falls through otherwise.
-    fn jump_if(&mut self, e: &Expr, when: bool) -> Compile<Vec<usize>> {
-        self.enter()?;
-        let saved = self.free();
-        self.f().line = e.line;
-        let jumps = match &e.kind {
-            ExprKind::Nil | ExprKind::False => {
-                if when {
-                    Vec::new()
-                } else {
-                    vec![self.jump()]
-                }
-            }
-            ExprKind::True | ExprKind::Number(_) | ExprKind::String(_) => {
-                if when {
-                    vec![self.jump()]
-                } else {
-                    Vec::new()
-                }
-            }
-            ExprKind::Unary(UnOp::Not, inner) => self.jump_if(inner, !when)?,
-            ExprKind::Paren(inner) => self.jump_if(inner, when)?,
-            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), _, _) => {
-                let (first, rights) = Self::logical_spine(e, *op);
-                // `or` jumps out when an operand is true; `and` when one is false.
-                let decisive = *op == BinOp::Or;
-                let (last, mid) = rights.split_last().expect("two operands at least");
-                let mut out = Vec::new();
-                let mut past = Vec::new();
-                let jumps = self.jump_if(first, decisive)?;
-                if decisive == when {
-                    out.extend(jumps);
-                } else {
-                    past.extend(jumps);
-                }
-                for &operand in mid {
-                    self.f().line = operand.line;
-                    self.emit_fuel(ast_fuel::expr_cost(operand));
-                    let jumps = self.jump_if(operand, decisive)?;
-                    if decisive == when {
-                        out.extend(jumps);
-                    } else {
-                        past.extend(jumps);
-                    }
-                }
-                self.f().line = last.line;
-                self.emit_fuel(ast_fuel::expr_cost(last));
-                out.extend(self.jump_if(last, when)?);
-                self.patch_here(past)?;
-                out
-            }
-            ExprKind::Binary(
-                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
-                left,
-                right,
-            ) => {
-                let (kind, swap, negate) = match op {
-                    BinOp::Eq => (CMP_EQ, false, false),
-                    BinOp::Ne => (CMP_EQ, false, true),
-                    BinOp::Lt => (CMP_LT, false, false),
-                    BinOp::Le => (CMP_LE, false, false),
-                    BinOp::Gt => (CMP_LT, true, false),
-                    _ => (CMP_LE, true, false),
-                };
-                let b = self.expr_to_rk(left)?;
-                let c = self.expr_to_rk(right)?;
-                let (b, c) = if swap { (c, b) } else { (b, c) };
-                let clear = u8::from(b.0 < Rk::CONSTANT && u32::from(b.0) >= saved)
-                    | (u8::from(c.0 < Rk::CONSTANT && u32::from(c.0) >= saved) << 1);
-                self.f().line = e.line;
-                let expect = when != negate;
-                if b.0 < Rk::CONSTANT && c.0 < Rk::CONSTANT {
-                    let opcode = match kind {
-                        CMP_EQ => OP_EQ_RR,
-                        CMP_LT => OP_LT_RR,
-                        _ => OP_LE_RR,
-                    };
-                    self.emit(Op::abc(
-                        opcode,
-                        cmp_flags(expect, clear),
-                        b.0 as u8,
-                        c.0 as u8,
-                    ));
-                } else if b.0 < Rk::CONSTANT
-                    && let Ok(k8) = u8::try_from(c.0 - Rk::CONSTANT)
-                {
-                    let opcode = match kind {
-                        CMP_EQ => OP_EQ_RK,
-                        CMP_LT => OP_LT_RK,
-                        _ => OP_LE_RK,
-                    };
-                    self.emit(Op::abc(opcode, cmp_flags(expect, clear), b.0 as u8, k8));
-                } else if c.0 < Rk::CONSTANT
-                    && b.0 >= Rk::CONSTANT
-                    && let Ok(k8) = u8::try_from(b.0 - Rk::CONSTANT)
-                {
-                    if kind == CMP_EQ {
-                        // Constants are never tables/userdata, so `K == R` never triggers `__eq` and is symmetric.
-                        let swapped_clear = (clear >> 1) & 1;
-                        self.emit(Op::abc(
-                            OP_EQ_RK,
-                            cmp_flags(expect, swapped_clear),
-                            c.0 as u8,
-                            k8,
-                        ));
-                    } else {
-                        let opcode = if kind == CMP_LT { OP_LT_KR } else { OP_LE_KR };
-                        self.emit(Op::abc(opcode, cmp_flags(expect, clear), k8, c.0 as u8));
-                    }
-                } else {
-                    let aux = u32::from(b.0) | (u32::from(c.0) << 16);
-                    self.emit_aux(Op::ab(OP_CMP_AUX, cmp_flags(expect, clear), kind), aux);
-                }
-                vec![self.jump()]
-            }
-            _ => {
-                let a = self.expr_to_any(e)?;
-                let clear = u32::from(a) >= saved;
-                self.emit(Op::ab(OP_TEST, a, test_flags(when, clear)));
-                vec![self.jump()]
-            }
-        };
-        self.set_free(saved);
-        self.leave();
-        Ok(jumps)
-    }
-
-    fn emit_set_list(&mut self, table: u8, count: u8, start: u32) {
-        if let Ok(s8) = u8::try_from(start) {
-            self.emit(Op::abc(OP_SETLIST, table, count, s8));
-        } else {
-            self.emit_aux(Op::ab(OP_SETLIST_LONG, table, count), start);
-        }
-    }
-
-    fn flush_list(&mut self, table: u8, pending: &mut u32, stored: &mut u32) {
-        if *pending > 0 {
-            self.emit_set_list(table, *pending as u8 + 1, *stored + 1);
-            *stored += *pending;
-            *pending = 0;
-            self.set_free(u32::from(table) + 1);
-        }
-    }
-
-    fn try_dup_table(&mut self, fields: &[Field], reg: u8) -> Compile<bool> {
-        let len = fields.len();
-        if len == 0
-            || len > 16
-            || self.free() != u32::from(reg) + 1
-            || u32::from(reg) + 1 + len as u32 > MAX_REGISTERS
-        {
-            return Ok(false);
-        }
-        // Check eligibility before interning anything: all fields must be distinct string literal keys
-        // (excluding "__mode" and "__gc" which need full raw_set_budgeted metatable hooks).
-        let mut raw_keys: Vec<&[u8]> = Vec::with_capacity(len);
-        for field in fields {
-            let Field::Keyed(key_expr, _) = field else {
-                return Ok(false);
-            };
-            let ExprKind::String(bytes) = &key_expr.kind else {
-                return Ok(false);
-            };
-            let bytes: &[u8] = bytes.as_ref();
-            if bytes == b"__mode" || bytes == b"__gc" {
-                return Ok(false);
-            }
-            if raw_keys.contains(&bytes) {
-                return Ok(false);
-            }
-            raw_keys.push(bytes);
-        }
-        let mut keys = Vec::with_capacity(len);
-        for bytes in raw_keys {
+    fn register_table_template(&mut self, raw_keys: &[&[u8]]) -> Compile<u32> {
+        let mut keys = Vec::with_capacity(raw_keys.len());
+        for &bytes in raw_keys {
             let ks = self.heap.intern(bytes).map_err(from_limit)?;
-            // Root every template key in `Proto::constants` so GC traces it automatically.
-            let _ = self.constant(SlotVal::string(ks))?;
+            let _ = self.cur().constant(SlotVal::string(ks))?;
             keys.push(ks);
         }
-        let template = self.f().templates.len() as u32;
-        self.f().templates.push(TableTemplate {
+        let f = self.cur();
+        let template = f.templates.len() as u32;
+        f.templates.push(TableTemplate {
             keys: keys.into_boxed_slice(),
         });
-        for field in fields {
-            let Field::Keyed(_, value) = field else {
-                unreachable!("checked above")
-            };
-            self.expr_to_next(value)?;
-        }
-        if let Ok(t16) = u16::try_from(template) {
-            self.emit(Op::ad(OP_DUPTABLE, reg, t16));
-        } else {
-            self.emit_aux(Op::a_only(OP_DUPTABLE_LONG, reg), template);
-        }
-        self.set_free(u32::from(reg) + 1);
-        Ok(true)
+        Ok(template)
     }
 
-    fn table(&mut self, fields: &[Field], reg: u8) -> Compile<()> {
-        if self.try_dup_table(fields, reg)? {
-            return Ok(());
-        }
-        let array = fields
-            .iter()
-            .filter(|f| matches!(f, Field::Positional(_)))
-            .count();
-        let hash = fields.len() - array;
-        let a16 = array.min(u16::MAX as usize) as u16;
-        let h16 = hash.min(u16::MAX as usize) as u16;
-        if let (Ok(a8), Ok(h8)) = (u8::try_from(a16), u8::try_from(h16)) {
-            self.emit(Op::abc(OP_NEWTABLE, reg, a8, h8));
-        } else {
-            let aux = u32::from(a16) | (u32::from(h16) << 16);
-            self.emit_aux(Op::a_only(OP_NEWTABLE_LONG, reg), aux);
-        }
-        let mut pending = 0u32;
-        let mut stored = 0u32;
-        for (i, field) in fields.iter().enumerate() {
-            match field {
-                Field::Positional(value) => {
-                    let last = i + 1 == fields.len();
-                    if last && value.is_multi() {
-                        self.multi(value, Want::All)?;
-                        self.emit_set_list(reg, 0, stored + 1);
-                        self.set_free(u32::from(reg) + 1);
-                        return Ok(());
-                    }
-                    self.expr_to_next(value)?;
-                    pending += 1;
-                    if pending == FIELDS_PER_FLUSH {
-                        self.flush_list(reg, &mut pending, &mut stored);
-                    }
-                }
-                Field::Keyed(key, value) => {
-                    // Store in source order, as LuaJIT's constructors do: positional items first.
-                    self.flush_list(reg, &mut pending, &mut stored);
-                    let saved = self.free();
-                    let key = self.expr_to_rk(key)?;
-                    let value = self.expr_to_rk(value)?;
-                    self.emit_set_table(reg, key, value);
-                    self.set_free(saved);
-                }
-            }
-        }
-        self.flush_list(reg, &mut pending, &mut stored);
-        self.set_free(u32::from(reg) + 1);
-        Ok(())
+    #[inline(always)]
+    fn emit_dup_table(&mut self, reg: u8, template: u32) {
+        self.cur()
+            .emit_ad_or_long(OP_DUPTABLE, OP_DUPTABLE_LONG, reg, template);
     }
 
-    fn closure(&mut self, body: &FunctionBody, reg: u8) -> Compile<()> {
-        let proto = self.function_proto(
-            &body.params,
-            body.vararg,
-            &body.body,
-            body.line,
-            body.end_line,
-        )?;
-        let f = self.f();
+    #[inline(always)]
+    fn emit_closure(&mut self, reg: u8, compiled: Arc<Proto>) {
+        let f = self.cur();
         let index = f.protos.len() as u32;
-        f.protos.push(proto);
-        f.line = body.line;
-        if let Ok(p16) = u16::try_from(index) {
-            self.emit(Op::ad(OP_CLOSURE, reg, p16));
-        } else {
-            self.emit_aux(Op::a_only(OP_CLOSURE_LONG, reg), index);
-        }
-        Ok(())
+        f.protos.push(compiled);
+        f.emit_ad_or_long(OP_CLOSURE, OP_CLOSURE_LONG, reg, index);
     }
 }
 
@@ -2084,55 +711,47 @@ mod tests {
     fn constants_beyond_u16_do_not_reserve_inline_caches() {
         let mut heap = Heap::new(1 << 24, [17, 19], 1);
         let source = heap.intern(b"test").unwrap();
-        let mut compiler = Compiler {
+        let mut backend = BytecodeBackend {
             heap: &mut heap,
-            functions: vec![FunctionState::new(false, 1)],
-            scope: ScopeIndex::new(),
-            captured: Vec::new(),
-            declared: 0,
             chunk: "test".into(),
             source,
-            depth: 0,
-            max_depth: 100,
-            max_upvalues: 60,
+            fns: vec![FnCode {
+                line: 1,
+                ..FnCode::default()
+            }],
             charged_protos: 0,
             fuel_analyzer: FuelAnalyzer::new(),
         };
         let last_cached = u32::from(u16::MAX);
         let long = last_cached + 1;
-        compiler.f().constants.resize(long as usize, SlotVal::ZERO);
-        compiler.f().constants[last_cached as usize] = SlotVal::string(source);
-        compiler.emit_get_global(0, last_cached);
-        compiler.emit_get_global(0, long);
-        compiler.emit_set_global(0, long);
-        assert!(compiler.method_setup(0, 0, b"method").is_ok());
-        assert_eq!(compiler.f().sites.len(), 1);
+        backend.cur().constants.resize(long as usize, SlotVal::ZERO);
+        backend.cur().constants[last_cached as usize] = SlotVal::string(source);
+        backend
+            .cur()
+            .emit_global(OP_GETGLOBAL, OP_GETGLOBAL_LONG, 0, last_cached);
+        backend
+            .cur()
+            .emit_global(OP_GETGLOBAL, OP_GETGLOBAL_LONG, 0, long);
+        backend
+            .cur()
+            .emit_global(OP_SETGLOBAL, OP_SETGLOBAL_LONG, 0, long);
+        let k = backend.constant(ConstValue::String(b"method")).unwrap();
+        assert!(!backend.emit_self_field(0, 0, k));
+        assert_eq!(backend.cur().sites.len(), 1);
     }
 
     #[test]
     fn jump_and_forprep_offset_overflow_returns_syntax_error_instead_of_panicking() {
-        let mut heap = Heap::new(1 << 24, [17, 19], 1);
-        let source = heap.intern(b"test").unwrap();
-        let mut compiler = Compiler {
-            heap: &mut heap,
-            functions: vec![FunctionState::new(false, 1)],
-            scope: ScopeIndex::new(),
-            captured: Vec::new(),
-            declared: 0,
-            chunk: "test".into(),
-            source,
-            depth: 0,
-            max_depth: 100,
-            max_upvalues: 60,
-            charged_protos: 0,
-            fuel_analyzer: FuelAnalyzer::new(),
+        let mut f = FnCode {
+            line: 1,
+            ..FnCode::default()
         };
 
         // OP_JUMP: exact 24-bit signed maximum succeeds; one past it returns syntax error and leaves code unchanged.
-        let j = compiler.jump();
-        assert!(compiler.patch(j, j + (1 << 23)).is_ok());
-        assert_eq!(compiler.f().code[j].sbx24(), (1 << 23) - 1);
-        let err = compiler
+        let j = f.emit(Op::jump(0));
+        assert!(f.patch(j, j + (1 << 23)).is_ok());
+        assert_eq!(f.code[j].sbx24(), (1 << 23) - 1);
+        let err = f
             .patch(j, j + 1 + (1 << 23))
             .expect_err("24-bit positive jump overflow must fail cleanly");
         assert!(
@@ -2142,13 +761,13 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
-        assert_eq!(compiler.f().code[j].sbx24(), (1 << 23) - 1);
+        assert_eq!(f.code[j].sbx24(), (1 << 23) - 1);
 
         // OP_FORPREP: exact 32-bit signed maximum succeeds; one past it returns syntax error.
-        let prep = compiler.emit_aux(Op::a_only(OP_FORPREP, 0), 0);
-        assert!(compiler.patch(prep, prep + 2 + i32::MAX as usize).is_ok());
-        assert_eq!(compiler.f().code[prep + 1].0 as i32, i32::MAX);
-        let err = compiler
+        let prep = f.emit_aux(Op::a_only(OP_FORPREP, 0), 0);
+        assert!(f.patch(prep, prep + 2 + i32::MAX as usize).is_ok());
+        assert_eq!(f.code[prep + 1].0 as i32, i32::MAX);
+        let err = f
             .patch(prep, prep + 2 + i32::MAX as usize + 1)
             .expect_err("32-bit OP_FORPREP overflow must fail cleanly");
         assert!(
@@ -2162,10 +781,10 @@ mod tests {
         // OP_JUMP: exact 24-bit signed minimum (-(1 << 23)) succeeds; one further back fails and leaves code unchanged.
         let min_from = (1 << 23) - 1;
         let underflow_from = 1 << 23;
-        compiler.f().code.resize(underflow_from + 1, Op::jump(0));
-        assert!(compiler.patch(min_from, 0).is_ok());
-        assert_eq!(compiler.f().code[min_from].sbx24(), -(1 << 23));
-        let err = compiler
+        f.code.resize(underflow_from + 1, Op::jump(0));
+        assert!(f.patch(min_from, 0).is_ok());
+        assert_eq!(f.code[min_from].sbx24(), -(1 << 23));
+        let err = f
             .patch(underflow_from, 0)
             .expect_err("24-bit negative jump overflow must fail cleanly");
         assert!(
@@ -2175,14 +794,14 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
-        assert_eq!(compiler.f().code[underflow_from].sbx24(), 0);
+        assert_eq!(f.code[underflow_from].sbx24(), 0);
 
         // Long loop-back offset: i32::MIN succeeds; one further back is rejected instead of wrapping.
         assert_eq!(
-            Compiler::loop_back_offset((i32::MAX as usize) - 1, 0),
+            FnCode::loop_back_offset((i32::MAX as usize) - 1, 0),
             Some(i32::MIN)
         );
-        assert_eq!(Compiler::loop_back_offset(i32::MAX as usize, 0), None);
+        assert_eq!(FnCode::loop_back_offset(i32::MAX as usize, 0), None);
     }
 
     #[test]
@@ -2705,6 +1324,461 @@ mod tests {
         assert!(
             rejected_depth > 10,
             "expected syntax-depth rejections, got {rejected_depth}"
+        );
+    }
+
+    fn run_metered_load(
+        src: &str,
+        limits: crate::Limits,
+        keys: crate::Keys,
+    ) -> (Result<Vec<crate::Value>, crate::Error>, u64) {
+        let mut lua = crate::Lua::new(limits, keys).expect("lua");
+        let driver = format!("local s = [====[\n{src}]====] return load(s)");
+        let res = lua.exec("load_fuel", driver.as_bytes());
+        (res, lua.tick_fuel_left())
+    }
+
+    fn load_driver_overhead(limits: crate::Limits, keys: crate::Keys) -> u64 {
+        let mut empty_fuel = luagee_core::Fuel {
+            left: limits.fuel_per_call,
+            limit: crate::Limit::FuelPerCall,
+        };
+        luagee_syntax::parse_and_check(b"", &limits, &mut empty_fuel).expect("empty parses");
+        let empty_check = limits.fuel_per_call - empty_fuel.left;
+        let (empty_res, empty_left) = run_metered_load("", limits, keys);
+        assert!(matches!(
+            empty_res.expect("empty load succeeds").as_slice(),
+            [crate::Value::Function(_)]
+        ));
+        (limits.fuel_per_tick - empty_left)
+            .checked_sub(luagee_core::fuel::base_load_source(0) + empty_check)
+            .expect("driver overhead")
+    }
+
+    fn assert_compile_fuel_parity(src: &str, limits: crate::Limits, keys: crate::Keys) {
+        let driver_overhead = load_driver_overhead(limits, keys);
+        let mut fuel = luagee_core::Fuel {
+            left: limits.fuel_per_call,
+            limit: crate::Limit::FuelPerCall,
+        };
+        luagee_syntax::parse_and_check(src.as_bytes(), &limits, &mut fuel)
+            .expect("parse_and_check succeeds");
+        let check_fuel = limits.fuel_per_call - fuel.left;
+        let expected_load_fuel =
+            driver_overhead + luagee_core::fuel::base_load_source(src.len()) + check_fuel;
+
+        let (res, tick_left) = run_metered_load(src, limits, keys);
+        assert!(matches!(
+            res.expect("metered load succeeds").as_slice(),
+            [crate::Value::Function(_)]
+        ));
+        let actual_load_fuel = limits.fuel_per_tick - tick_left;
+        assert_eq!(
+            actual_load_fuel, expected_load_fuel,
+            "metered load(s) fuel diverged from parse_and_check"
+        );
+
+        let mut exact_check = luagee_core::Fuel {
+            left: check_fuel,
+            limit: crate::Limit::FuelPerCall,
+        };
+        luagee_syntax::parse_and_check(src.as_bytes(), &limits, &mut exact_check)
+            .expect("parse_and_check must succeed at exact fuel");
+        assert_eq!(exact_check.left, 0);
+
+        let mut tight_check = luagee_core::Fuel {
+            left: check_fuel - 1,
+            limit: crate::Limit::FuelPerCall,
+        };
+        assert_eq!(
+            luagee_syntax::parse_and_check(src.as_bytes(), &limits, &mut tight_check).err(),
+            Some(luagee_syntax::CheckError::Limit(crate::Limit::FuelPerCall))
+        );
+
+        let exact_limits = limits
+            .with_fuel_per_call(expected_load_fuel)
+            .with_fuel_per_tick(expected_load_fuel);
+        let (exact_res, exact_left) = run_metered_load(src, exact_limits, keys);
+        assert!(matches!(
+            exact_res
+                .expect("metered load must succeed at exact fuel")
+                .as_slice(),
+            [crate::Value::Function(_)]
+        ));
+        assert_eq!(exact_left, 0);
+
+        let tight_limits = limits
+            .with_fuel_per_call(expected_load_fuel - 1)
+            .with_fuel_per_tick(expected_load_fuel);
+        let (tight_res, _) = run_metered_load(src, tight_limits, keys);
+        assert_eq!(
+            tight_res.err(),
+            Some(crate::Error::Limit(crate::Limit::FuelPerCall))
+        );
+    }
+
+    #[test]
+    fn compile_fuel_matches_parse_and_check_exactly_across_captures_and_gotos() {
+        let keys = crate::Keys {
+            hash: [7, 11],
+            random: 13,
+        };
+        let budget = 1u64 << 40;
+        let limits = crate::Limits::DEFAULT
+            .with_fuel_per_call(budget)
+            .with_fuel_per_tick(budget)
+            .with_memory(16 << 20);
+
+        let cap_names: Vec<String> = (1..=15).map(|i| format!("u{i}")).collect();
+        let cap_uses: Vec<String> = (1..=15).map(|i| format!("_ = u{i}")).collect();
+        let nested_captures = format!(
+            "local {} = 1\n{}{}\n{}",
+            cap_names.join(","),
+            "local function f() ".repeat(25),
+            cap_uses.join("; "),
+            "end ".repeat(25)
+        );
+        let nested_gotos = format!(
+            "{}{}{} ::done:: return 1",
+            "do ".repeat(35),
+            "goto done; ".repeat(60),
+            "end ".repeat(35)
+        );
+        let mixed = concat!(
+            "local t = { a = 1, b = 2, c = 3 }\n",
+            "local function rec(n)\n",
+            "  if n <= 0 then return t.a elseif n == 1 then return t.b else return rec(n - 1) end\n",
+            "end\n",
+            "local s = 0\n",
+            "for i = 1, 5 do s = s + i end\n",
+            "repeat s = s - 1 until s <= 0\n",
+            "return rec(3), (t.a and t.b or t.c)\n",
+        )
+        .to_owned();
+
+        for src in [nested_captures, nested_gotos, mixed] {
+            assert_compile_fuel_parity(&src, limits, keys);
+        }
+    }
+
+    #[test]
+    fn const_pool_retry_restores_fuel_and_matches_metered_load_exactly() {
+        let keys = crate::Keys {
+            hash: [19, 23],
+            random: 29,
+        };
+        let make_retry_src = |stmt: &str, count: usize| {
+            let mut src = String::with_capacity(count * stmt.len() + 256);
+            src.push_str(concat!(
+                "local x, y = 1, 2\n",
+                "local function f1() return x end\n",
+                "do do do goto g1 end end end\n",
+                "::g1::\n",
+            ));
+            for _ in 0..count {
+                src.push_str(stmt);
+            }
+            src.push_str(concat!(
+                "local function f2() return y end\n",
+                "do do do goto g2 end end end\n",
+                "::g2::\n",
+                "return f1() + f2()\n",
+            ));
+            src
+        };
+
+        // 13,100 `b.c""` calls record 5 constant refs each (65,500 > 65,280), triggering the
+        // exact ConstPool retry inside unmodified Limits::DEFAULT (including fuel_per_call = 500,000).
+        let default_retry = make_retry_src("b.c\"\"\n", 13_100);
+        assert_compile_fuel_parity(&default_retry, crate::Limits::DEFAULT, keys);
+
+        // 21,800 `a = b` statements record 3 constant refs each (65,400 > 65,280), triggering the
+        // exact ConstPool retry within default module_size/memory/fuel_per_tick.
+        let assign_retry = make_retry_src("a = b\n", 21_800);
+        let assign_limits =
+            crate::Limits::DEFAULT.with_fuel_per_call(crate::Limits::DEFAULT.fuel_per_tick);
+        assert_compile_fuel_parity(&assign_retry, assign_limits, keys);
+    }
+
+    #[test]
+    fn limit_frontier_matches_tightened_interpreter_and_checker_errors() {
+        let keys = crate::Keys {
+            hash: [3, 5],
+            random: 7,
+        };
+        let src = concat!(
+            "local a, b, c, d = 1, 2, 3, 4\n",
+            "local s1 = '0123456789abcdef0123'\n",
+            "local s2 = [[\n",
+            "0123456789abcdef0123456789abcdef\n",
+            "]]\n",
+            "local function f()\n",
+            "  local x = ((((((a + b) + c) + d))))\n",
+            "  return x, s1, s2\n",
+            "end\n",
+            "return f()\n",
+        );
+        let generous = crate::Limits::DEFAULT;
+        let mut fuel = luagee_core::Fuel {
+            left: u64::MAX,
+            limit: crate::Limit::FuelPerCall,
+        };
+        let parsed = luagee_syntax::parse_and_check(src.as_bytes(), &generous, &mut fuel)
+            .expect("generous parse_and_check succeeds");
+        assert!(
+            !parsed.limit_events.is_empty(),
+            "expected non-empty limit frontier"
+        );
+
+        for event in parsed.limit_events {
+            let tighter = match event {
+                luagee_syntax::LimitEvent::StringLen { len, .. } if len > 16 => {
+                    generous.with_string_length(len - 1)
+                }
+                luagee_syntax::LimitEvent::SyntaxDepth { depth, .. } if depth > 1 => {
+                    generous.with_syntax_depth(depth - 1)
+                }
+                luagee_syntax::LimitEvent::Upvalues { count, .. } if count > 1 => {
+                    generous.with_function_upvalues(count - 1)
+                }
+                _ => continue,
+            };
+            let mut lua = crate::Lua::new(tighter, keys).expect("lua");
+            let err =
+                check_lockstep(src, tighter, &mut lua).expect_err("tightened limit must reject");
+            match event {
+                luagee_syntax::LimitEvent::StringLen { .. } => {
+                    assert!(err.contains("string too long"), "unexpected: {err}");
+                }
+                luagee_syntax::LimitEvent::SyntaxDepth { .. } => {
+                    assert!(err.contains("syntax levels"), "unexpected: {err}");
+                }
+                luagee_syntax::LimitEvent::Upvalues { defined, .. } => {
+                    assert!(
+                        err.contains(&format!("function at line {defined} has more than")),
+                        "unexpected: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn site_exhaustion_and_large_constant_pool_match_between_checker_and_compiler() {
+        let keys = crate::Keys {
+            hash: [13, 17],
+            random: 19,
+        };
+        let big_limits = crate::Limits::DEFAULT
+            .with_memory(128 << 20)
+            .with_module_size(8 << 20)
+            .with_scripts_size(32 << 20)
+            .with_fuel_per_call(1 << 40)
+            .with_fuel_per_tick(1 << 40);
+        let mut lua = crate::Lua::new(big_limits, keys).expect("lua");
+
+        // 1. Exhaust the 65,536-entry inline-cache site table in a single function, then access an
+        // immutable upvalue's field at register 249. Before exhaustion OP_GETUPVAL_FIELD fits in 250
+        // registers; once sites are full, falling back to loading the upvalue needs register 251.
+        let locals: Vec<String> = (1..=180).map(|i| format!("l{i}")).collect();
+        let concats = "'a'..".repeat(68);
+        let make_site_src = |sites: usize| {
+            let mut s = String::with_capacity(sites * 6 + 1024);
+            s.push_str("local t = { x = 'z' }\nlocal function f()\nlocal ");
+            s.push_str(&locals.join(","));
+            s.push('\n');
+            for _ in 0..sites {
+                s.push_str("g = 1\n");
+            }
+            s.push_str("return ");
+            s.push_str(&concats);
+            s.push_str("t.x\nend\nreturn #f()\n");
+            s
+        };
+        let fits_sites = make_site_src(65_535);
+        assert!(check_lockstep(&fits_sites, big_limits, &mut lua).is_ok());
+        let over_sites = make_site_src(65_536);
+        let err = check_lockstep(&over_sites, big_limits, &mut lua)
+            .expect_err("65,536 prior sites must exhaust OP_GETUPVAL_FIELD and overflow 250 regs");
+        assert!(err.contains("too complex"), "unexpected error: {err}");
+
+        // 2. Exceed 65,280 distinct constants so constant #65,281 spills out of inline RK into a temp
+        // register at the exact 250-register boundary.
+        let make_const_src = |distinct: usize| {
+            let mut s = String::with_capacity(distinct * 12 + 1024);
+            s.push_str("local function f()\nlocal ");
+            s.push_str(&locals.join(","));
+            s.push('\n');
+            for i in 1..=distinct {
+                s.push_str(&format!("l1 = {i}\n"));
+            }
+            // 180 locals + 1 callee + 68 args + 1 arg `l1 + <new const>`: inline RK fits in 250 regs,
+            // while spilling `<new const>` past 65,280 needs 251 regs.
+            s.push_str("return g(");
+            for _ in 0..68 {
+                s.push_str("l1,");
+            }
+            s.push_str(&format!("l1 + {})\nend\nreturn f\n", distinct + 1));
+            s
+        };
+        // 1..=65278 (65,278 constants) + global "g" (index 65,278) leaves index 65,279 = MAX_RK_CONSTANT
+        // for `65279`; one more constant pushes `65280` to index 65,280 > MAX_RK_CONSTANT, spilling a temp reg.
+        let fits_consts = make_const_src(65_278);
+        assert!(check_lockstep(&fits_consts, big_limits, &mut lua).is_ok());
+        let spill_consts = make_const_src(65_279);
+        let err = check_lockstep(&spill_consts, big_limits, &mut lua)
+            .expect_err("constant past 65,280 must spill to a temp register and overflow 250 regs");
+        assert!(err.contains("too complex"), "unexpected error: {err}");
+    }
+
+    fn assert_lowering_only_depth_failure(
+        src: &str,
+        expected_line: u32,
+        depth_limit: u32,
+        keys: crate::Keys,
+    ) {
+        let tight = crate::Limits::DEFAULT.with_syntax_depth(depth_limit);
+        let unlimited = || luagee_core::Fuel {
+            left: u64::MAX,
+            limit: crate::Limit::FuelPerCall,
+        };
+        let parsed_only = luagee_syntax::parser::parse(
+            src.as_bytes(),
+            tight.syntax_depth,
+            tight.string_length,
+            tight.memory,
+            &mut unlimited(),
+        )
+        .expect("parser::parse must accept source so only lowering rejects it");
+        assert!(parsed_only.max_depth <= depth_limit);
+
+        let expected_msg = format!("depth_pin:{expected_line}: chunk has too many syntax levels");
+        let check_err = luagee_syntax::parse_and_check(src.as_bytes(), &tight, &mut unlimited())
+            .expect_err("parse_and_check must reject via lowering depth limit");
+        assert_eq!(
+            check_err.format_for_chunk("depth_pin"),
+            Some((expected_line, expected_msg.clone()))
+        );
+
+        let mut lua = crate::Lua::new(tight, keys).expect("lua");
+        let load_err = lua
+            .load("depth_pin", src.as_bytes())
+            .expect_err("Lua::load must reject via lowering depth limit");
+        assert!(
+            matches!(
+                load_err,
+                crate::Error::Syntax { line, ref message, .. }
+                    if line == expected_line && *message == expected_msg
+            ),
+            "unexpected Lua::load error for {src:?}: {load_err:?}"
+        );
+
+        let checked = luagee_syntax::parse_and_check(
+            src.as_bytes(),
+            &crate::Limits::DEFAULT,
+            &mut unlimited(),
+        )
+        .expect("generous parse_and_check succeeds");
+        let replayed = checked.limit_events.iter().find_map(|&event| match event {
+            luagee_syntax::LimitEvent::SyntaxDepth { depth, line }
+                if depth > tight.syntax_depth =>
+            {
+                Some((
+                    line,
+                    format!("depth_pin:{line}: chunk has too many syntax levels"),
+                ))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            replayed,
+            Some((expected_line, expected_msg)),
+            "recorded LimitEvent frontier must reproduce lowering depth failure for {src:?}: {:?}",
+            checked.limit_events
+        );
+    }
+
+    #[test]
+    fn lowering_syntax_depth_and_frontier_replay_reject_parser_accepted_sources() {
+        let keys = crate::Keys {
+            hash: [23, 29],
+            random: 31,
+        };
+        for (src, expected_line, depth_limit) in [
+            ("return f.a.a", 1u32, 2u32),
+            ("local _ = 1\nreturn f.a.a", 2u32, 2u32),
+            ("local _ = 1\nwhile f.a.a do end", 2u32, 2u32),
+        ] {
+            assert_lowering_only_depth_failure(src, expected_line, depth_limit, keys);
+        }
+    }
+
+    #[test]
+    fn e2e_lowering_semantics_match_checker_and_runtime() {
+        let keys = crate::Keys {
+            hash: [23, 29],
+            random: 31,
+        };
+        // E2E Lua semantics across multi-assign key clobbering, recursive local functions,
+        // DUPTABLE boundaries (16 vs 17 keys, __mode, duplicate keys), numeric/generic for, and gotos.
+        let mut lua = crate::Lua::new(crate::Limits::DEFAULT, keys).expect("lua");
+        let e2e = br#"
+            -- Overwritten local keys in multi-target assignment.
+            local t = {}
+            local i, j = 1, 2
+            t[i], i, t[j], j = 10, 99, 20, 88
+            assert(t[1] == 10 and t[2] == 20 and i == 99 and j == 88)
+
+            -- Recursive local function.
+            local function fact(n)
+                if n <= 1 then return 1 end
+                return n * fact(n - 1)
+            end
+            local rec_res = fact(6)
+            assert(rec_res == 720)
+
+            -- DUPTABLE (16 keys) vs NEWTABLE (17 keys, duplicate keys, __mode).
+            local r16 = {
+                k1=1,k2=2,k3=3,k4=4,k5=5,k6=6,k7=7,k8=8,
+                k9=9,k10=10,k11=11,k12=12,k13=13,k14=14,k15=15,k16=16
+            }
+            local r17 = {
+                k1=1,k2=2,k3=3,k4=4,k5=5,k6=6,k7=7,k8=8,
+                k9=9,k10=10,k11=11,k12=12,k13=13,k14=14,k15=15,k16=16,k17=17
+            }
+            local dup = { a = 1, a = 2 }
+            local weak = setmetatable({}, { __mode = "v" })
+            assert(r16.k16 == 16 and r17.k17 == 17 and dup.a == 2 and type(weak) == "table")
+
+            -- Numeric for (default +1 and explicit step), generic for, goto/label, and varargs.
+            local sum = 0
+            for k = 1, 10 do sum = sum + k end
+            for k = 10, 1, -2 do sum = sum + k end
+            for idx, val in ipairs({ 10, 20, 30 }) do
+                if idx == 2 then goto skip end
+                sum = sum + val
+                ::skip::
+            end
+            local function vsum(...)
+                local a, b, c = ...
+                return (a or 0) + (b or 0) + (c or 0)
+            end
+            return rec_res, sum, vsum(3, 4)
+        "#;
+        let mut fuel = luagee_core::Fuel {
+            left: u64::MAX,
+            limit: crate::Limit::FuelPerCall,
+        };
+        luagee_syntax::parse_and_check(e2e, &crate::Limits::DEFAULT, &mut fuel)
+            .expect("parse_and_check accepts e2e");
+        let vals = lua.exec("e2e_lower", e2e).expect("e2e runs cleanly");
+        assert_eq!(
+            vals,
+            vec![
+                crate::Value::Number(720.0),
+                crate::Value::Number(125.0),
+                crate::Value::Number(7.0),
+            ]
         );
     }
 }

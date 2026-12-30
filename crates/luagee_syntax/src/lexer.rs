@@ -154,12 +154,9 @@ impl<'a> Lexer<'a> {
                 return;
             }
             let line = self.line;
-            if let Some(last) = self.string_events.last_mut()
-                && last.1 == line
-            {
-                last.0 = len;
-            } else {
-                self.string_events.push((len, line));
+            match self.string_events.last_mut() {
+                Some(last) if last.1 == line => last.0 = len,
+                _ => self.string_events.push((len, line)),
             }
         }
     }

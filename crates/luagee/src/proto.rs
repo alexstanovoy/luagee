@@ -14,6 +14,11 @@ impl Rk {
     pub(crate) const MAX_CONSTANT: u32 = (u16::MAX - Rk::CONSTANT) as u32;
 }
 
+const _: () = assert!(
+    Rk::MAX_CONSTANT == luagee_syntax::lower::MAX_RK_CONSTANT,
+    "Rk::MAX_CONSTANT must match luagee_syntax::lower::MAX_RK_CONSTANT",
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArithOp {
     Add = 0,
