@@ -1876,3 +1876,103 @@ fn observe_missing_reads_reports_missing_keys_with_exact_parity() {
         assert!(seen.lock().expect("seen").is_empty());
     });
 }
+
+#[test]
+fn top_level_vm_call_is_refused_with_exact_parity() {
+    with(|world| {
+        let double = world.lua.global("Double").expect("Double");
+        world.lua.begin_tick();
+        let before = world.lua.tick_fuel_left();
+        assert!(world.lua.vm().call(double, &[Value::Number(3.0)]).is_err());
+        assert_eq!(world.lua.tick_fuel_left(), before);
+        let (res, _) = world
+            .lua
+            .with_budget(10_000, Limit::FuelPerCall, |vm| {
+                vm.call(double, &[Value::Number(3.0)])
+            });
+        assert_eq!(
+            message(res),
+            "Vm::call requires an active host callback; use Lua::call at top level"
+        );
+        assert_eq!(
+            world.lua.call(double, &[Value::Number(3.0)]),
+            Ok(vec![Value::Number(6.0)])
+        );
+    });
+}
+
+#[cfg(not(feature = "interpreter"))]
+#[test]
+fn caught_host_callback_panic_restores_hosting_and_vm_fuel() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    with(|world| {
+        world
+            .lua
+            .set_limits(limits().with_fuel_per_call(1_000).with_fuel_per_tick(50_000))
+            .expect("limits");
+        let ok_fn = world
+            .lua
+            .function("ok_fn", Arc::new(|vm, _| vm.results(&[Value::Number(42.0)])))
+            .expect("ok_fn");
+        let boom = world
+            .lua
+            .function(
+                "boom",
+                Arc::new(|vm, _| {
+                    vm.charge_fuel(950)?;
+                    panic!("host callback boom");
+                }),
+            )
+            .expect("boom");
+        let nested_boom = world
+            .lua
+            .function(
+                "nested_boom",
+                Arc::new(move |vm, _| {
+                    let out = vm.call(boom, &[])?;
+                    vm.results(&out)
+                }),
+            )
+            .expect("nested_boom");
+        world.lua.pin(ok_fn).expect("pin ok_fn");
+        world.lua.pin(boom).expect("pin boom");
+        world.lua.pin(nested_boom).expect("pin nested_boom");
+
+        let assert_recovered = |lua: &mut Lua| {
+            #[cfg(feature = "counts")]
+            assert_eq!(lua.vm().fuel_left(), 1_000);
+            assert!(lua.global("math").is_ok());
+            assert_eq!(lua.vm().call(ok_fn, &[]), Err(LuaError::Runtime));
+            assert_eq!(lua.call(ok_fn, &[]), Ok(vec![Value::Number(42.0)]));
+        };
+
+        // 1. Direct host callback panic caught with `catch_unwind`.
+        assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(boom, &[]))).is_err());
+        assert_recovered(&mut world.lua);
+
+        // 2. Nested callback (`nested_boom` -> `vm.call(boom)`) panic caught with `catch_unwind`.
+        assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(nested_boom, &[]))).is_err());
+        assert_recovered(&mut world.lua);
+
+        // 3. Panic inside `with_budget` restores fuel and hosting cleanly.
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                world
+                    .lua
+                    .with_budget(200, Limit::FuelPerCall, |vm| -> Result<(), LuaError> {
+                        vm.charge_fuel(150)?;
+                        panic!("with_budget boom");
+                    })
+            }))
+            .is_err()
+        );
+        assert_recovered(&mut world.lua);
+
+        // 4. Repeated caught panics (> MAX_C_DEPTH = 200) must not leak c_depth, hosting, or stack floor.
+        for _ in 0..205 {
+            assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(nested_boom, &[]))).is_err());
+        }
+        assert_recovered(&mut world.lua);
+    });
+}

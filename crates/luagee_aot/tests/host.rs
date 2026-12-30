@@ -2534,34 +2534,8 @@ mod open_prog;
 
 const HASH: [u64; 2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
 
-const SANDBOX_SRC: &str = r#"
-count = 0
-local step = 1
-function Bump(n)
-  local delta = step
-  if n == 2 then
-    delta = 2
-  elseif n == 5 then
-    delta = 5
-  end
-  count = count + delta
-  return count
-end
-"#;
-
-const BOT_SRC: &str = r#"
-ticks = 0
-local total = 0
-function Think(n)
-  ticks = ticks + 1
-  local acc = 0
-  for i = 1, n do
-    acc = acc + math.floor(i * 3 / 2) + BONUS
-  end
-  total = total + acc
-  return ticks, total
-end
-"#;
+const SANDBOX_SRC: &str = include_str!("scripts/sandbox.lua");
+const BOT_SRC: &str = include_str!("scripts/bot.lua");
 
 #[derive(Debug, PartialEq)]
 struct RunRecord {
@@ -2736,10 +2710,16 @@ fn hosted_open_own_globals_zero_deopt_and_exact_fuel_parity() {
         .join("aot")
         .join("host_own_globals_parity");
     let own = Path::new(env!("CARGO_MANIFEST_DIR"));
-    std::fs::create_dir_all(folder.join("src")).expect("create own_globals parity dir");
-    let main_path = folder.join("src/main.rs");
-    if std::fs::read_to_string(&main_path).ok().as_deref() != Some(OWN_GLOBALS_PARITY_RUNNER) {
-        std::fs::write(&main_path, OWN_GLOBALS_PARITY_RUNNER).expect("write runner");
+    std::fs::create_dir_all(folder.join("src/scripts")).expect("create own_globals parity dir");
+    for (file, content) in [
+        ("src/scripts/sandbox.lua", OWN_GLOBALS_SANDBOX_SCRIPT),
+        ("src/scripts/bot.lua", OWN_GLOBALS_BOT_SCRIPT),
+        ("src/main.rs", OWN_GLOBALS_PARITY_RUNNER),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write test source");
+        }
     }
 
     let host = Host {

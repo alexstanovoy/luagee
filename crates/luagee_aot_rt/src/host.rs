@@ -170,6 +170,71 @@ pub struct Vm<'a> {
     base: usize,
 }
 
+struct HostScope<'a> {
+    vm: &'a mut rt::Vm,
+    depth: u32,
+    stack_depth: u32,
+    prev_here: rt::Site,
+}
+
+impl Drop for HostScope<'_> {
+    fn drop(&mut self) {
+        self.vm.x.hosting = self.vm.x.hosting.saturating_sub(1);
+        self.vm.depth = self.depth;
+        self.vm.stack_depth = self.stack_depth;
+        self.vm.restore_here(self.prev_here);
+        self.vm.leave_c();
+    }
+}
+
+struct NestedCallScope<'a> {
+    vm: &'a mut rt::Vm,
+    prev_floor: rt::StackGuard,
+    prev_here: rt::Site,
+    top: usize,
+}
+
+impl Drop for NestedCallScope<'_> {
+    fn drop(&mut self) {
+        self.vm.restore_stack_floor(self.prev_floor);
+        self.vm.restore_here(self.prev_here);
+        self.vm.top = self.top;
+    }
+}
+
+struct FloorScope<'a> {
+    vm: &'a mut rt::Vm,
+    prev_floor: rt::StackGuard,
+}
+
+impl Drop for FloorScope<'_> {
+    fn drop(&mut self) {
+        self.vm.restore_stack_floor(self.prev_floor);
+    }
+}
+
+struct BudgetScope<'a> {
+    vm: &'a mut rt::Vm,
+    prev_floor: rt::StackGuard,
+    top: usize,
+    completed: bool,
+}
+
+impl Drop for BudgetScope<'_> {
+    fn drop(&mut self) {
+        self.vm.restore_stack_floor(self.prev_floor);
+        self.vm.top = self.top;
+        self.vm.x.c_depth = 0;
+        if !self.completed {
+            self.vm.x.hosting = 0;
+            self.vm.x.in_flight_misses.clear();
+            self.vm.forget_error();
+            self.vm.trace_end();
+            self.vm.fuel.fill(rt::ENDLESS);
+        }
+    }
+}
+
 /// The code of every host function: which one it is, its first captured value says.
 fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     let at = vm.funcs[me.at()].up[0].f() as usize;
@@ -187,18 +252,21 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     let prev_here = vm.save_here();
     vm.x.hosting += 1;
     let calls = vm.trace_depth();
-    let n = function(
-        &mut Vm {
-            vm: &mut *vm,
-            base: a.base,
-        },
-        a,
-    );
-    vm.x.hosting -= 1;
-    vm.depth = depth;
-    vm.stack_depth = stack_depth;
-    vm.restore_here(prev_here);
-    vm.leave_c();
+    let n = {
+        let scope = HostScope {
+            vm,
+            depth,
+            stack_depth,
+            prev_here,
+        };
+        function(
+            &mut Vm {
+                vm: scope.vm,
+                base: a.base,
+            },
+            a,
+        )
+    };
     match n {
         Ok(_) => {
             // An error in what it called may have ended with it.
@@ -574,10 +642,19 @@ impl Vm<'_> {
     /// Calls a function from a host function, under what is left of its fuel. An error of an earlier call that the host
     /// still has can be passed on afterwards.
     ///
+    /// Only callable inside an active host callback; top-level callers must use [`Lua::call`] for tick accounting.
+    ///
     /// # Errors
     ///
-    /// What the function raised.
+    /// What the function raised, or a runtime error if called at top level outside an active host callback.
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
+        let paid = self.vm.pay(0_u64);
+        self.spent(paid)?;
+        if self.vm.x.hosting == 0 {
+            return Err(
+                self.error("Vm::call requires an active host callback; use Lua::call at top level")
+            );
+        }
         let f = function.into();
         self.check_call(f, args)?;
         let entry_fuel = luagee_core::fuel::host_call_entry(args.len());
@@ -597,10 +674,15 @@ impl Vm<'_> {
         let call_site = self.vm.traced_at().unnamed();
         let prev_here = self.vm.save_here();
         let prev_floor = self.vm.ensure_host_stack_floor();
-        let called = self.vm.native_nested(f, a);
-        self.vm.restore_stack_floor(prev_floor);
-        self.vm.restore_here(prev_here);
-        self.vm.top = top;
+        let called = {
+            let scope = NestedCallScope {
+                vm: self.vm,
+                prev_floor,
+                prev_here,
+                top,
+            };
+            scope.vm.native_nested(f, a)
+        };
         let called = called.map_err(|e| {
             let e = self.vm.locate_host_call(e, &call_site);
             self.vm.clear_err_depth();
@@ -910,8 +992,8 @@ impl Lua {
     }
 
     /// A trusted top-level setup borrow with fresh per-call fuel, independent of the last script call.
-    /// Setup never spends tick fuel; host callbacks receive their active VM directly and share the
-    /// executing call's budget.
+    /// Setup never spends tick fuel and cannot execute Lua through [`Vm::call`]; use [`Lua::call`] for execution.
+    /// Host callbacks receive their active VM directly and share the executing call's budget.
     pub fn vm(&mut self) -> Vm<'_> {
         let base = self.vm.top;
         if self.vm.x.hosting == 0 {
@@ -1080,12 +1162,23 @@ impl Lua {
         if let Some(loading) = program.loading {
             let name = format!("@{chunk}");
             let prev_floor = self.vm.ensure_host_stack_floor();
-            let loaded = self.gives(|vm| {
-                let name = vm.new_string(name.as_bytes())?;
-                let loaded = (loading.load)(vm.vm, source, name.into());
-                vm.spent(loaded)
-            });
-            self.vm.restore_stack_floor(prev_floor);
+            let loaded = {
+                let scope = FloorScope {
+                    vm: &mut self.vm,
+                    prev_floor,
+                };
+                if scope.vm.x.hosting == 0 {
+                    scope.vm.forget_error();
+                    scope.vm.fuel.fill(rt::ENDLESS);
+                }
+                let base = scope.vm.top;
+                let mut vm = Vm { vm: scope.vm, base };
+                vm.new_string(name.as_bytes()).and_then(|name| {
+                    let loaded = (loading.load)(vm.vm, source, name.into());
+                    vm.spent(loaded)
+                })
+            };
+            let loaded = loaded.map_err(|error| self.taken(error, Limit::FuelPerCall));
             return match loaded? {
                 Ok(function) => Ok(function.into()),
                 Err(fault) => Err(Error::Syntax {
@@ -1244,10 +1337,21 @@ impl Lua {
         self.vm.x.c_depth = 0;
         let top = self.vm.top;
         let prev_floor = self.vm.set_host_stack_floor(&self.limits);
-        let result = f(&mut self.unarmed_vm());
-        self.vm.restore_stack_floor(prev_floor);
-        self.vm.top = top;
-        self.vm.x.c_depth = 0;
+        let result = {
+            let mut scope = BudgetScope {
+                vm: &mut self.vm,
+                prev_floor,
+                top,
+                completed: false,
+            };
+            let mut vm = Vm {
+                vm: scope.vm,
+                base: top,
+            };
+            let res = f(&mut vm);
+            scope.completed = true;
+            res
+        };
         let result = result.map_err(|error| self.taken_metered(error, limit));
         let spent = if self.vm.x.program.counts {
             budget - self.vm.fuel.left().max(0)
@@ -1936,7 +2040,7 @@ mod tests {
 
     #[cfg(feature = "fuel")]
     #[test]
-    fn lua_vm_arms_per_call_fuel_and_restores_on_drop() {
+    fn lua_vm_arms_per_call_fuel_and_resets_on_next_op() {
         static COUNTED: Program = rt::empty_program(true);
         let keys = Keys {
             hash: [1, 2],
@@ -1956,7 +2060,7 @@ mod tests {
             lua.vm().new_table(),
             Err(LuaError::Limit(Limit::FuelPerCall))
         );
-        // Top-level setup borrow never spends tick fuel and restores ENDLESS on drop.
+        // Top-level setup borrow never spends tick fuel; top-level Lua operations reset fuel to ENDLESS.
         assert_eq!(lua.tick_fuel_left(), 500);
         assert!(lua.global("math").is_ok());
 
@@ -2071,5 +2175,63 @@ mod tests {
             lua.vm().observe_missing_reads(&[dead], None).is_err(),
             "collected table handle must be rejected"
         );
+    }
+
+    #[cfg(feature = "fuel")]
+    #[test]
+    fn top_level_vm_call_refused_and_charges_no_tick_fuel() {
+        static COUNTED: Program = rt::empty_program(true);
+        let keys = Keys {
+            hash: [29, 31],
+            random: 37,
+        };
+        let limits = Limits::DEFAULT
+            .with_fuel_per_call(20_000)
+            .with_fuel_per_tick(50_000);
+        let mut lua = Lua::open(&COUNTED, limits, keys);
+        let noop = lua
+            .function("noop", Arc::new(|vm, _| vm.results(&[Value::Number(7.0)])))
+            .expect("noop");
+        let caller = lua
+            .function(
+                "caller",
+                Arc::new(move |vm, _| {
+                    let out = vm.call(noop, &[])?;
+                    vm.results(&out)
+                }),
+            )
+            .expect("caller");
+        lua.pin(noop).expect("pin noop");
+        lua.pin(caller).expect("pin caller");
+
+        // Top-level `Vm::call` is refused and spends zero tick fuel.
+        assert_eq!(lua.vm().call(noop, &[]), Err(LuaError::Runtime));
+        assert_eq!(lua.tick_fuel_left(), 50_000);
+
+        // Exact error message matches `luagee`.
+        let (res, _) = lua.with_budget(1_000, Limit::FuelPerCall, |vm| vm.call(noop, &[]));
+        assert!(
+            matches!(
+                res,
+                Err(Error::Runtime { ref message, .. })
+                    if message == "Vm::call requires an active host callback; use Lua::call at top level"
+            ),
+            "unexpected top-level Vm::call error: {res:?}"
+        );
+
+        // Even with fuel_per_call == 0, `Vm::call` refuses with Runtime (matching `luagee`).
+        lua.set_limits(
+            Limits::DEFAULT
+                .with_fuel_per_call(0)
+                .with_fuel_per_tick(50_000),
+        )
+        .expect("limits");
+        assert_eq!(lua.vm().call(noop, &[]), Err(LuaError::Runtime));
+        assert_eq!(lua.tick_fuel_left(), 50_000);
+
+        // Inside an active host callback, `Vm::call` succeeds normally.
+        lua.set_limits(limits).expect("restore limits");
+        assert_eq!(lua.call(caller, &[]), Ok(vec![Value::Number(7.0)]));
+        assert!(lua.tick_fuel_left() < 50_000);
     }
 }
