@@ -22,7 +22,7 @@ use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
 use super::builtins::gives_code;
 use super::host::Given;
 use super::order::Order;
-use super::{ClassId, Flow, GLOBALS, LocId, Many};
+use super::{Age, ClassId, Flow, GLOBALS, LocId, Many};
 use crate::rt::lib;
 
 pub struct Strangers {
@@ -53,7 +53,8 @@ pub struct Strangers {
     wide: HashSet<LocId>,
     /// The places the program's author says anybody may change, and those they are likely to.
     varies: Vec<Name>,
-    pub varying: BTreeSet<LocId>,
+    /// The oldest first.
+    pub(super) varying: BTreeSet<(Age, LocId)>,
     /// The call being walked asks for something only a run can tell.
     asks: bool,
     /// The call being walked is one of `require` that a protected call makes itself.
@@ -77,6 +78,13 @@ fn anything(class: ClassId) -> Ty {
     Ty::tags(NIL | ty::BOOL | NUM | STR | ty::USER | ty::THREAD)
         .or(&Ty::obj(class as Obj))
         .or(&Ty::obj(HOST))
+}
+
+impl Strangers {
+    /// A place is no more; its number may be given to another.
+    pub(super) fn forget_place(&mut self, loc: LocId) {
+        self.wide.remove(&loc);
+    }
 }
 
 impl Flow<'_> {
@@ -143,10 +151,14 @@ impl Flow<'_> {
         if let Some(environment) = self.strangers.as_ref().map(|s| s.environment) {
             self.join(environment, &Ty::obj(GLOBALS as Obj));
         }
-        let varying = self.strangers.iter().flat_map(|s| s.varying.clone());
-        for loc in varying.collect::<Vec<_>>() {
+        for loc in self.varying_places() {
             self.join(loc, &any);
         }
+    }
+
+    fn varying_places(&self) -> Vec<LocId> {
+        let varying = self.strangers.iter().flat_map(|s| &s.varying);
+        varying.map(|(_, loc)| *loc).collect()
     }
 
     /// The type of what a stranger gives.
@@ -738,7 +750,8 @@ impl Flow<'_> {
                     let rest: Vec<&[u8]> = [part].into_iter().chain(parts.by_ref()).collect();
                     let name = Name::from(rest.join(&b'.'));
                     for table in [lib::LOADED, lib::PRELOAD] {
-                        found.insert(self.field(table.at(), &name));
+                        let loc = self.field(table.at(), &name);
+                        found.insert((self.locs[loc].age, loc));
                     }
                     break;
                 }
@@ -746,7 +759,7 @@ impl Flow<'_> {
                     let loc = self.field(c, &Name::from(part));
                     held.join(&self.locs[loc].ty);
                     if parts.peek().is_none() {
-                        found.insert(loc);
+                        found.insert((self.locs[loc].age, loc));
                     }
                 }
                 let known = self.familiar(&held);
@@ -762,15 +775,15 @@ impl Flow<'_> {
         for name in called {
             let loc = self.field(GLOBALS, &name);
             if self.locs[loc].ty.is_bottom() {
-                found.insert(loc);
+                found.insert((self.locs[loc].age, loc));
             }
         }
         let Some(strangers) = &mut self.strangers else {
             return;
         };
-        found.retain(|loc| !strangers.varying.contains(loc));
+        found.retain(|place| !strangers.varying.contains(place));
         strangers.varying.extend(&found);
-        for loc in found {
+        for (_, loc) in found {
             self.join(loc, &any);
         }
     }
@@ -800,8 +813,7 @@ impl Flow<'_> {
                 }
             }
         }
-        let varying = self.strangers.iter().flat_map(|s| s.varying.clone());
-        for loc in varying.collect::<Vec<_>>() {
+        for loc in self.varying_places() {
             for f in self.read(loc).each_function().take_while(|f| *f < BUILTIN) {
                 self.call_from_outside((f - FUNCTION) as FuncId, &any);
             }

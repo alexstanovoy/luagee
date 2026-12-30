@@ -55,3 +55,58 @@ fn calls_that_may_reach_hundreds_of_functions_reach_the_right_one() {
         .map(|(name, count)| program(&format!("functions_{name}"), many_functions(count)));
     check_all_modes("analysis_functions", &programs);
 }
+
+/// Functions that each fill a table with what `makers` constructors make, records and a few objects, ask all of them for
+/// the fields of each, and change some.
+fn many_constructors(functions: usize, makers: usize) -> String {
+    let mut lua = "local total, kept = 0, {}\n".to_owned();
+    for f in 0..functions {
+        writeln!(lua, "kept[{}] = function(all)", f + 1).expect("text");
+        for m in 0..makers {
+            let own = f * makers + m;
+            let method = match m % 9 {
+                0 => format!(", run = function(self, x) return self.kind * x + {own} end"),
+                1 => ", name = 'x', next = {}".to_owned(),
+                _ => String::new(),
+            };
+            let field = m % 5;
+            writeln!(
+                lua,
+                "  all[#all + 1] = {{ kind = {m}, f{f}_{field} = {own}{method} }}"
+            )
+            .expect("text");
+        }
+        writeln!(
+            lua,
+            "  for i, o in ipairs(all) do
+    total = total + o.kind + (o.f{f}_0 or 1) + (o.f{f}_1 or 2) + (o.f{f}_2 or 3) + (o.f{f}_3 or 4) + (o.f{f}_4 or 5)
+    if o.run then total = total + o:run(i) end
+    if o.next then o.next.last = o.name .. i end
+    if i % 4 == 0 then o.kind, o.late_{f} = o.kind + 0.5, i end
+  end
+  return all
+end"
+        )
+        .expect("text");
+    }
+    lua + "for round = 1, 3 do
+  for i, fill in ipairs(kept) do
+    local all = fill({})
+    for _, o in ipairs(all) do
+      total = total + o.kind
+      if o.next then total = total + #o.next.last end
+    end
+    print(round, i, #all, total)
+  end
+end
+"
+}
+
+#[test]
+fn tables_of_more_constructors_than_are_kept_apart_keep_their_own_fields() {
+    let programs = [("some", 1, 40), ("many", 2, 80)].map(|(name, functions, makers)| {
+        let text = many_constructors(functions, makers);
+        program(&format!("constructors_{name}"), text)
+    });
+    check_all_modes("analysis_constructors", &programs);
+}

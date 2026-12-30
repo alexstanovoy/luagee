@@ -15,6 +15,8 @@ pub mod host;
 mod order;
 mod rounds;
 mod strangers;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Add, Div, Mul, Sub};
@@ -57,10 +59,17 @@ const FEW: usize = 4;
 const JOINED: usize = 8;
 const NESTED: u32 = 8;
 
+/// The places [`Flow::new`] makes first. They outlive every class.
+const LASTING: [LocId; 4] = [0, 1, 2, 3];
+
+/// When a place was made. The numbers of places are given out again, so nothing goes by their order.
+type Age = u32;
+
 /// A place values are stored.
 #[derive(Default)]
 pub struct Loc {
     pub ty: Ty,
+    age: Age,
     readers: Vec<FuncId>,
     /// The walk that read it last: its function is among the readers.
     read_in: usize,
@@ -70,12 +79,33 @@ pub struct Loc {
     pub write: usize,
     /// Whether this field has been recorded in its owning class's `write_order`.
     in_write_order: bool,
+    /// Nothing has this place: it is among [`Spare::free`].
+    is_free: bool,
 }
 
 impl Loc {
     pub fn is_unread(&self) -> bool {
         self.readers.is_empty()
     }
+
+    /// Whether nobody has stored anything there or asked for it.
+    fn is_blank(&self) -> bool {
+        self.ty.is_bottom() && self.is_unread() && self.writes == 0
+    }
+}
+
+/// Places that nothing is stored in any more: those of classes that were united with others.
+#[derive(Default)]
+struct Spare {
+    /// The walk under way may still know these.
+    retired: Vec<LocId>,
+    /// Nobody does these: [`Flow::new_loc`] gives them out again.
+    free: Vec<LocId>,
+    /// How many places were ever made.
+    made: Age,
+    /// For tests: no place is ever freed.
+    #[cfg(test)]
+    hoards: bool,
 }
 
 /// What can have a metatable: tables of a class, strings, userdata.
@@ -385,8 +415,9 @@ pub struct Flow<'a> {
     descending: bool,
     pub order: order::Order,
     queue: VecDeque<FuncId>,
-    /// Places with too many classes.
-    crowded: BTreeSet<LocId>,
+    /// Places with too many classes, the oldest first.
+    crowded: BTreeSet<(Age, LocId)>,
+    spare: Spare,
     /// What sets of objects are now that some classes were united.
     renamed: HashMap<u32, Set>,
     united: bool,
@@ -473,6 +504,7 @@ impl<'a> Flow<'a> {
             order: order::Order::default(),
             queue: VecDeque::new(),
             crowded: BTreeSet::new(),
+            spare: Spare::default(),
             renamed: HashMap::default(),
             united: false,
             queued: Vec::new(),
@@ -502,16 +534,21 @@ impl<'a> Flow<'a> {
             out: 0,
             running: 0,
         };
-        for place in [0, 1, 2, 3] {
-            let loc = flow.new_loc();
+        flow.make_first();
+        flow
+    }
+
+    /// Makes what is there whatever the program is.
+    fn make_first(&mut self) {
+        for place in LASTING {
+            let loc = self.new_loc();
             debug_assert_eq!(loc, place);
         }
-        (flow.into, flow.out, flow.running) = (1, 2, 3);
-        flow.join(flow.thrown, &Ty::STR);
-        flow.open_library();
-        (flow.anyone, flow.anything) = flow.hir.add_caller();
-        flow.adopt();
-        flow
+        [self.thrown, self.into, self.out, self.running] = LASTING;
+        self.join(self.thrown, &Ty::STR);
+        self.open_library();
+        (self.anyone, self.anything) = self.hir.add_caller();
+        self.adopt();
     }
 
     /// Walks the program until nothing changes, then a few times more to take back what widening gave away.
@@ -734,9 +771,11 @@ impl<'a> Flow<'a> {
 
     fn drain(&mut self) {
         loop {
+            self.reclaim();
             while let Some(f) = self.queue.pop_front() {
                 self.queued[f] = false;
                 self.walk(f);
+                self.reclaim();
                 assert!(
                     self.walks < WALKS * (WALKS + self.infos.len()),
                     "types settle"
@@ -746,9 +785,18 @@ impl<'a> Flow<'a> {
             if crowded.is_empty() {
                 break;
             }
-            crowded.into_iter().for_each(|loc| self.thin(loc));
-            for loc in 0..self.locs.len() {
-                self.locs[loc].ty = self.current(&self.locs[loc].ty.clone());
+            crowded.into_iter().for_each(|(_, loc)| self.thin(loc));
+            self.rename_all();
+        }
+    }
+
+    /// Has every place name the classes that are left.
+    fn rename_all(&mut self) {
+        for loc in 0..self.locs.len() {
+            let ty = &self.locs[loc].ty;
+            // Neither do places that are free hold any.
+            if ty.classes().len() > 0 {
+                self.locs[loc].ty = self.current(&ty.clone());
             }
         }
     }
@@ -855,11 +903,48 @@ impl<'a> Flow<'a> {
     // --- places ---------------------------------------------------------------------------------------------
 
     fn new_loc(&mut self) -> LocId {
-        self.locs.push(Loc::default());
+        let age = self.spare.made;
+        self.spare.made = age.checked_add(1).expect("places can be numbered");
+        if let Some(loc) = self.spare.free.pop() {
+            let place = &mut self.locs[loc];
+            debug_assert!(place.is_blank());
+            (place.age, place.is_free) = (age, false);
+            return loc;
+        }
+        self.locs.push(Loc {
+            age,
+            ..Loc::default()
+        });
         if self.descending {
             self.old.push(Ty::BOTTOM);
         }
         self.locs.len() - 1
+    }
+
+    /// Frees the places that classes left behind when they were united. Only between walks: a walk may unite the very
+    /// classes whose places it is about to write to.
+    fn reclaim(&mut self) {
+        #[cfg(test)]
+        if self.spare.hoards {
+            return;
+        }
+        for loc in std::mem::take(&mut self.spare.retired) {
+            assert!(!self.locs[loc].is_free, "a place is freed once");
+            let varies = |s: &strangers::Strangers| s.varying.contains(&(self.locs[loc].age, loc));
+            // What was still written there, or may be, is kept as if the class were there: passes go by it.
+            if !self.locs[loc].ty.is_bottom() || self.strangers.as_ref().is_some_and(varies) {
+                continue;
+            }
+            self.crowded.remove(&(self.locs[loc].age, loc));
+            if let Some(strangers) = &mut self.strangers {
+                strangers.forget_place(loc);
+            }
+            self.locs[loc] = Loc {
+                is_free: true,
+                ..Loc::default()
+            };
+            self.spare.free.push(loc);
+        }
     }
 
     fn enqueue(&mut self, f: FuncId) {
@@ -905,7 +990,7 @@ impl<'a> Flow<'a> {
         }
         let count = place.ty.classes().len();
         if count > CLASSES && !self.descending {
-            self.crowded.insert(loc);
+            self.crowded.insert((place.age, loc));
             if count > CROWD {
                 self.thin(loc);
             }
@@ -1162,7 +1247,18 @@ impl<'a> Flow<'a> {
     }
 
     fn move_loc(&mut self, from: LocId, to: LocId) {
-        let old = std::mem::take(&mut self.locs[from]);
+        let age = self.locs[from].age;
+        let old = std::mem::replace(
+            &mut self.locs[from],
+            Loc {
+                age,
+                ..Loc::default()
+            },
+        );
+        // A class that was united before has no places of its own, and names the first of all.
+        if !LASTING.contains(&from) {
+            self.spare.retired.push(from);
+        }
         self.locs[to].writes = 2;
         self.join(to, &old.ty);
         if !old.readers.is_empty() {
