@@ -145,8 +145,21 @@ impl Order {
         }
     }
 
-    /// Whether a place was written before `site` in `f` reads it.
+    /// Whether a place was written before `site` in `f` reads it, which goes by that from now on.
     pub fn is_set(&self, f: FuncId, site: usize, loc: LocId) -> bool {
+        let is_set = self.is_written(f, site, loc);
+        if is_set {
+            self.rely_on(loc);
+        }
+        is_set
+    }
+
+    pub(super) fn rely_on(&self, loc: LocId) {
+        self.relied.borrow_mut().insert(loc);
+    }
+
+    /// The same for one that only asks.
+    pub(super) fn is_written(&self, f: FuncId, site: usize, loc: LocId) -> bool {
         let written = self.set.get(loc).copied().unwrap_or(NEVER);
         if written == NEVER {
             return false;
@@ -155,11 +168,7 @@ impl Order {
             Some(true) => self.times.get(&site).map(|(time, _)| *time),
             _ => self.first.get(f).copied(),
         };
-        let is_set = read.is_some_and(|read| read > written);
-        if is_set {
-            self.relied.borrow_mut().insert(loc);
-        }
-        is_set
+        read.is_some_and(|read| read > written)
     }
 
     /// Whether some code goes by the time a place is set at.

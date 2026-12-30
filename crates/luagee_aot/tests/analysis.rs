@@ -110,3 +110,83 @@ fn tables_of_more_constructors_than_are_kept_apart_keep_their_own_fields() {
     });
     check_all_modes("analysis_constructors", &programs);
 }
+
+/// Programs in which much seems possible that is not, which turns out in one function after another.
+const NARROWED: [(&str, &str); 5] = [
+    (
+        "chain",
+        "local s = { v = 0 }
+local function a() s.a = math.min(s.v + 1, 10) end
+local function b() s.b = s.a + 1 end
+local function c() s.c = s.b * 2 end
+local function d() s.d = s.c + s.b end
+local function e() s.e = s.d % 7 end
+s.a, s.b, s.c, s.d, s.e = 0, 0, 0, 0, 0
+for i = 1, 40 do
+  e() d() c() b() a() e()
+  s.v = s.e
+  if i % 10 == 0 then print(s.a, s.b, s.c, s.d, s.e, s.v) end
+end
+",
+    ),
+    (
+        "cleared",
+        "local clear = require('table.clear')
+local function make(x) return { a = x, b = { c = x } } end
+local function wipe(t) clear(t) end
+local kept = make(1)
+print(kept.a, kept.b.c)
+wipe(kept)
+print(kept.a, kept.b)
+for i = 1, 4 do
+  local o = make(i)
+  if i % 2 == 0 then wipe(o) end
+  print(o.a, o.b and o.b.c, kept.a)
+end
+",
+    ),
+    (
+        "listed",
+        "local t = {}
+local function list() local n, k = 0, 0 for name, v in pairs(t) do n, k = n + #name, k + 1 end return n, k end
+local function first() t.one = 1 end
+local function second() if t.one then t.second = 'x' end end
+local function third() if t.second then t.thirdly = {} end end
+print(list()) first() print(list()) second() print(list()) third() print(list())
+t.one = nil
+second() print(list())
+",
+    ),
+    (
+        "dressed",
+        "local class = {}
+class.__index = class
+local function bare() return { n = 1 } end
+local function dress(o) return setmetatable(o, class) end
+local o = bare()
+print(o.get, dress(o).get)
+function class.get(self) return self.n end
+print(o:get(), dress(bare()):get())
+local other = bare()
+print(other.get, pcall(function() return other:get() end) == false)
+",
+    ),
+    (
+        "kinds",
+        "local function kinds(x)
+  local kind = type(x)
+  return function() if kind == 'number' then return x + 1 end return x end
+end
+local co = coroutine.wrap(function(a) while true do a = coroutine.yield(kinds(a)()) end end)
+print(co(1), co('two'), co(3.5))
+for word in ('a bc d'):gmatch('%a+') do print(word) end
+for a, b in ('a=1 b=2'):gmatch('(%a)=(%d)') do print(a, b + 1) end
+",
+    ),
+];
+
+#[test]
+fn programs_that_turn_out_narrower_than_they_seemed_do_the_same() {
+    let programs = NARROWED.map(|(name, text)| program(&format!("narrowed_{name}"), text.into()));
+    check_all_modes("analysis_narrowed", &programs);
+}

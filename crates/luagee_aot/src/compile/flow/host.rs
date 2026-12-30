@@ -18,6 +18,7 @@ use super::super::hir::{FuncId, Name};
 use super::super::set::Set;
 use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, HOST, NIL, NUM, Num, Obj, STR, TABLE, Ty};
 use super::builtins::{builtin, is_level, is_loader};
+use super::replay::Mark;
 use super::{ClassId, Flow, GLOBALS, LocId, Many};
 use crate::rt::{Value, lib};
 
@@ -532,12 +533,9 @@ impl Flow<'_> {
                 if c == 0 {
                     continue;
                 }
-                self.classes[c].listed = true;
-                (
-                    self.classes[c].dynamic,
-                    self.classes[c].computed,
-                    self.classes[c].bare,
-                ) = (true, true, true);
+                for mark in [Mark::Listed, Mark::Dynamic, Mark::Computed, Mark::Bare] {
+                    self.mark(c, mark);
+                }
                 for loc in [
                     self.classes[c].elem,
                     self.classes[c].named,
@@ -565,7 +563,7 @@ impl Flow<'_> {
         }
         for c in self.classes_of(&all.keep(TABLE | FUNC)) {
             if c != class && c != string_class && c != string_meta_class {
-                self.classes[c].listed = true;
+                self.mark(c, Mark::Listed);
                 for loc in [
                     self.classes[c].elem,
                     self.classes[c].all,
@@ -575,11 +573,9 @@ impl Flow<'_> {
                     self.join(held, &ty);
                 }
                 if !self.classes[c].fixed {
-                    (
-                        self.classes[c].dynamic,
-                        self.classes[c].computed,
-                        self.classes[c].bare,
-                    ) = (true, true, true);
+                    for mark in [Mark::Dynamic, Mark::Computed, Mark::Bare] {
+                        self.mark(c, mark);
+                    }
                     for loc in [
                         self.classes[c].elem,
                         self.classes[c].named,

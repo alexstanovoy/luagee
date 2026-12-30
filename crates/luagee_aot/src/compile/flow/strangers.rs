@@ -22,6 +22,7 @@ use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
 use super::builtins::gives_code;
 use super::host::Given;
 use super::order::Order;
+use super::replay::{Deed, Visit, short};
 use super::{Age, ClassId, Flow, GLOBALS, LocId, Many};
 use crate::rt::lib;
 
@@ -208,42 +209,70 @@ impl Flow<'_> {
 
     /// Notes that strangers may run at an expression.
     pub(super) fn touch(&mut self, site: usize) {
-        if let Some(strangers) = &mut self.strangers {
-            strangers.meetings.insert(site);
+        if self.strangers.is_some() {
+            self.visit(Visit::Meeting, site);
             // They may wait there for another coroutine.
             self.yields.insert(site);
-            self.disturb(site);
+            self.collects.insert(site);
         }
     }
 
     /// Notes that strangers may have run after an expression, whoever called them, and left garbage.
     pub(super) fn disturb(&mut self, site: usize) {
-        if let Some(strangers) = &mut self.strangers {
-            strangers.sites.insert(site);
+        if self.strangers.is_some() {
+            self.visit(Visit::Site, site);
             self.collects.insert(site);
+        }
+    }
+
+    /// Notes what an expression does.
+    pub(super) fn visit(&mut self, visit: Visit, site: usize) {
+        self.record(|_| Deed::Visit(short(site), visit));
+        self.add_visit(visit, site);
+    }
+
+    pub(super) fn add_visit(&mut self, visit: Visit, site: usize) {
+        if matches!(visit, Visit::HostCall | Visit::Site | Visit::Meeting) {
             self.host_calls.insert(site);
         }
+        let Some(strangers) = &mut self.strangers else {
+            return;
+        };
+        if matches!(visit, Visit::Site | Visit::Meeting) {
+            strangers.sites.insert(site);
+        }
+        match visit {
+            Visit::HostCall | Visit::Site => false,
+            Visit::Meeting => strangers.meetings.insert(site),
+            Visit::Pause => strangers.pauses.insert(site),
+            Visit::Creation => strangers.creations.insert(site),
+            Visit::Store => strangers.stores.insert(site),
+            Visit::Untold => strangers.untold.insert(site),
+        };
     }
 
     /// Notes that a coroutine waits at an expression.
     pub(super) fn wait(&mut self, site: usize) {
         self.yields.insert(site);
         self.disturb(site);
-        if let Some(strangers) = &mut self.strangers {
-            strangers.pauses.insert(site);
-        }
+        self.visit(Visit::Pause, site);
     }
 
     /// Notes a call that makes a coroutine of some functions.
     pub(super) fn create(&mut self, site: usize) {
-        if let Some(strangers) = &mut self.strangers {
-            strangers.creations.insert(site);
-        }
+        self.visit(Visit::Creation, site);
     }
 
     /// Notes that strangers have some values from here on.
     pub(super) fn hand_over(&mut self, ty: &Ty) {
-        if let (Some(strangers), Some(objs)) = (&mut self.strangers, &ty.objs)
+        if let (Some(_), Some(objs)) = (&self.strangers, &ty.objs) {
+            self.record(|_| Deed::HandOver(objs.clone()));
+            self.add_handed(objs);
+        }
+    }
+
+    pub(super) fn add_handed(&mut self, objs: &Set) {
+        if let Some(strangers) = &mut self.strangers
             && strangers.handed_sets.insert(objs.id())
         {
             strangers.handed = Some(match &strangers.handed {
@@ -505,15 +534,13 @@ impl Flow<'_> {
         if !asks {
             return given;
         }
-        if let Some(strangers) = &mut self.strangers {
-            strangers.untold.insert(site);
-        }
+        self.visit(Visit::Untold, site);
         // To have a text made a function runs none of it. A function that reads one may be anybody's.
         let loads = function.is_some_and(gives_code) && !args.get(0).has(ty::FUNC);
         let mut any = match loads {
             true => {
                 self.collects.insert(site);
-                self.host_calls.insert(site);
+                self.visit(Visit::HostCall, site);
                 Many {
                     vals: vec![Ty::obj(HOST).or(&Ty::NIL), Ty::STR],
                     min: 1,

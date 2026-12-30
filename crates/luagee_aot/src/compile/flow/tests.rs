@@ -8,6 +8,15 @@ use super::super::emit::{self, Options};
 use super::super::plan::Plan;
 use super::*;
 
+/// How an analysis is tried.
+#[derive(Default)]
+pub(super) struct Trial {
+    /// Every function is walked in every pass.
+    pub walks_all: bool,
+    /// How many were not.
+    pub repeated: usize,
+}
+
 /// The Rust made of a program, or why there is none.
 fn printed(flow: &Flow<'_>, open: bool) -> String {
     if !flow.failures.is_empty() {
@@ -81,6 +90,75 @@ end"
     lua + "for i, all in ipairs(shared) do total = total + #all end\nprint(total)\n"
 }
 
+/// Programs whose functions go by more of each other's work than the types of places.
+const ENTANGLED: [&str; 8] = [
+    // Which fields a constructor sets counts until some function clears the table.
+    "local clear = require('table.clear')
+     local function make(x) return { a = x, b = { c = x } } end
+     local function wipe(t) clear(t) end
+     local kept = make(1)
+     wipe(kept)
+     for i = 1, 3 do
+       local o = make(i)
+       if i == 2 then wipe(o) end
+       print(o.a, o.b and o.b.c, kept.a)
+     end",
+    // What is narrower than it seemed becomes known in one function after another.
+    "local s = { v = 0 }
+     local function a() s.a = math.min(s.v + 1, 10) end
+     local function b() s.b = s.a + 1 end
+     local function c() s.c = s.b * 2 end
+     local function d() s.d = s.c + s.b end
+     local function e() s.e = s.d % 7 end
+     local function other() return s.v end
+     for i = 1, 20 do e() d() c() b() a() e() s.v = s.e or 0 print(other()) end",
+    // Fields that are listed before and after others are made.
+    "local t = {}
+     local function list() local n = 0 for k, v in pairs(t) do n = n + #k end return n end
+     local function first() t.one = 1 end
+     local function second() if t.one then t.two = 'x' end end
+     local function third() if t.two then t.three = {} end end
+     print(list()) first() print(list()) second() print(list()) third() print(list())",
+    // The function that asks for its caller's globals.
+    "local function ask() return getfenv(2) end
+     local function one() return ask() end
+     local function two() setfenv(1, { x = 1 }) return ask() end
+     print(one() == _G, two().x)",
+    // Modules under names that are only known in part.
+    "package.preload['part.a'] = function(...) return { name = ... } end
+     package.preload['part.b'] = function(...) return { name = ..., more = true } end
+     for _, last in ipairs({ 'a', 'b', 'c' }) do
+       local ok, m = pcall(require, 'part.' .. last)
+       print(ok, ok and m.name, ok and m.more)
+     end",
+    // Metatables that are set late, and one with a finalizer.
+    "local class = {}
+     class.__index = class
+     local function bare() return { n = 1 } end
+     local function dress(o) return setmetatable(o, class) end
+     local o = bare()
+     print(o.get, dress(o).get)
+     function class.get(self) return self.n end
+     local proxy = newproxy(true)
+     getmetatable(proxy).__gc = function() end
+     print(o:get(), dress(bare()):get())",
+    // One function calls whatever it is given.
+    "local function call(f, ...) return pcall(f, ...) end
+     local t = { x = 1 }
+     for _, f in ipairs({ next, rawget, type, tostring, select, unpack, call, table.insert, string.rep }) do
+       print(call(f, t, 'x'))
+     end
+     for word in ('a b c'):gmatch('%a') do print(word) end
+     for a, b in ('a=1 b=2'):gmatch('(%a)=(%d)') do print(a, b) end",
+    // A coroutine, and a variable that keeps what `type` said of another.
+    "local function kinds(x)
+       local kind = type(x)
+       return function() if kind == 'number' then return x + 1 end return x end
+     end
+     local co = coroutine.wrap(function(a) while true do a = coroutine.yield(kinds(a)()) end end)
+     print(co(1), co('two'), co(3))",
+];
+
 /// The programs of the repository that are compiled without any others.
 fn programs() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -104,12 +182,13 @@ fn programs() -> Vec<PathBuf> {
 fn check_the_same(prepare: impl Fn(&mut Flow<'_>)) {
     let here = Path::new("");
     let made = [crowds(3, 30, 3), crowds(4, 80, 2), crowds(4, 80, 20)];
+    let made = made.into_iter().chain(ENTANGLED.map(str::to_owned));
     let made = made.map(|text| (here.to_owned(), text.into_bytes()));
     let read = programs().into_iter().map(|path| {
         let text = std::fs::read(&path).expect("a program");
         (path.parent().unwrap_or(here).to_owned(), text)
     });
-    for (folder, text) in made.into_iter().chain(read) {
+    for (folder, text) in made.chain(read) {
         for open in [false, true] {
             let shown = |flow: &Flow<'_>| printed(flow, open);
             let usual = analysed((&folder, &text), open, |_| {}, shown);
@@ -187,4 +266,30 @@ fn a_free_place_holds_nothing_and_no_two_things_share_one() {
 #[test]
 fn programs_come_out_the_same_when_no_place_is_given_out_again() {
     check_the_same(|flow| flow.spare.hoards = true);
+}
+
+#[test]
+fn programs_come_out_the_same_when_every_function_is_walked_in_every_pass() {
+    check_the_same(|flow| flow.trial.walks_all = true);
+}
+
+#[test]
+fn a_pass_repeats_the_walks_of_functions_that_nothing_changed_for() {
+    let others =
+        (0..50).map(|i| format!("local function f{i}(x) return x + {i} end print(f{i}({i}))\n"));
+    let text: String = others.chain([ENTANGLED[1].to_owned()]).collect();
+    for open in [false, true] {
+        let program = (Path::new(""), text.as_bytes());
+        let (walks, repeated) = analysed(
+            program,
+            open,
+            |_| {},
+            |flow| (flow.walks, flow.trial.repeated),
+        );
+        // As many as there are functions, over all passes but the first.
+        assert!(
+            repeated > 50,
+            "{repeated} besides {walks} walks, open={open}"
+        );
+    }
 }

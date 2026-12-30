@@ -4,10 +4,13 @@ use super::super::hir::{Expr, FuncId, Kind, Name};
 use super::super::ty::{
     self, BUILTIN, FALSE, FUNC, FUNCTION, HOST, LISTED, NIL, NUM, Num, Obj, STR, TABLE, TRUE, Ty,
 };
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use super::super::Source;
+use super::super::map::HashSet;
 use super::host;
+use super::replay::{Deed, Mark, Question, Rewrite, Visit, short};
 use super::{Class, Failure, Flow, GLOBALS, Given, Many};
 use crate::rt::{Value, lib};
 use luagee_core::number;
@@ -100,7 +103,9 @@ impl Flow<'_> {
         let loc = self.field(c, &name);
         self.join(loc, ty);
         self.join(self.classes[c].all, ty);
-        self.classes[c].born.insert(name.clone());
+        if !self.classes[c].born.contains(&name) {
+            Rc::make_mut(&mut self.classes[c].born).insert(name.clone());
+        }
         let known = self.classes[c].given.get(&name).map(|given| given.stored);
         let stored = known.unwrap_or_else(|| self.new_loc());
         self.classes[c].given.insert(
@@ -237,8 +242,15 @@ impl Flow<'_> {
             return;
         }
         // What reaches `anyone` is reported where it comes from.
-        if self.cur != self.anyone && !self.failures.contains(&failure) {
-            self.failures.push(failure);
+        if self.cur != self.anyone {
+            self.record(|_| Deed::Fail(Box::new(failure.clone())));
+            self.add_failure(&failure);
+        }
+    }
+
+    pub(super) fn add_failure(&mut self, failure: &Failure) {
+        if !self.failures.contains(failure) {
+            self.failures.push(failure.clone());
         }
     }
 
@@ -287,6 +299,7 @@ impl Flow<'_> {
             self.fail(e.id, &format!("{what} of a level other than 0, 1 and 2"));
             return Vec::new();
         }
+        self.go_unrecorded();
         let descending = self.descending;
         let info = &mut self.infos[self.cur];
         if !std::mem::replace(&mut info.asks_caller, true) {
@@ -379,9 +392,9 @@ impl Flow<'_> {
     fn known_modules_starting_with(&mut self, stem: &[u8], out: &mut Vec<Name>) {
         let mut collect_table = |flow: &mut Self, c: usize| {
             flow.read(flow.classes[c].all);
-            for (name, loc) in &flow.classes[c].fields {
-                if !flow.locs[*loc].ty.is_bottom() && name.starts_with(stem) {
-                    out.push(name.clone());
+            for (name, loc) in flow.classes[c].fields.clone() {
+                if name.starts_with(stem) && flow.ask(Question::Filled(short(loc))) {
+                    out.push(name);
                 }
             }
         };
@@ -501,15 +514,13 @@ impl Flow<'_> {
             let source = self.resolver.module(&String::from_utf8_lossy(name))?;
             let f = self.chunk(site, &source)?;
             self.modules.insert(name.clone(), f);
+            self.turn();
             Some(f)
         }) {
             self.note_loading(name);
-            self.infos[f].repeats |= self.files.values().flatten().any(|(_, file)| *file == f);
-            self.infos[f].repeats |= self
-                .modules
-                .iter()
-                .any(|(other, g)| other != name && *g == f);
-            self.infos[f].once &= !self.infos[f].repeats;
+            let mut others = self.modules.iter().filter(|(other, _)| *other != name);
+            let is_file = self.files.values().flatten().any(|(_, file)| *file == f);
+            self.note_repeats(f, is_file || others.any(|(_, module)| *module == f));
             // A host may give it the name in a form of its own.
             let hosted = self.is_hosted();
             let own = if hosted { Ty::STR } else { Ty::string(name) };
@@ -526,10 +537,23 @@ impl Flow<'_> {
         }
         if result.is_bottom() {
             // A program may try a module it can do without: that is an error at run time.
-            self.modules.remove(name);
+            if self.modules.remove(name).is_some() {
+                self.turn();
+            }
             return Ty::BOTTOM;
         }
         result
+    }
+
+    /// Notes that a chunk runs more than once, if it does.
+    fn note_repeats(&mut self, f: FuncId, repeats: bool) {
+        let info = &mut self.infos[f];
+        let before = (info.repeats, info.once);
+        info.repeats |= repeats;
+        info.once &= !info.repeats;
+        if before != (info.repeats, info.once) {
+            self.turn();
+        }
     }
 
     /// Notes that `load_module` stores the private `LOADING` sentinel in `package.loaded[name]` while loading.
@@ -542,17 +566,15 @@ impl Flow<'_> {
         if let Some(stored) = self.classes[loaded].given.get(name).map(|g| g.stored) {
             self.join(stored, &loading);
         }
-        if self.locs[loc].writes == 1 {
-            self.locs[loc].writes = 2;
-        }
+        self.rewrite(loc, Rewrite::Written);
     }
 
     /// Models a call to one of the built-in lazy `package.preload` loaders (`string.buffer` or `table.*`).
     fn preload_loader(&mut self, name: &str, site: usize, sure: bool) -> Many {
         if name == "string.buffer" {
             let c = self.fresh(site);
-            self.classes[c].once = false;
-            self.classes[c].bare = true;
+            self.set_once(c, false);
+            self.mark(c, Mark::Bare);
             for &(field, _) in &super::lib::buffer::FUNCTIONS[..3] {
                 let f = Ty::obj(builtin("string.buffer", field));
                 self.set_own(c, &Ty::string(&Name::from(field.as_bytes())), &f, site);
@@ -569,9 +591,7 @@ impl Flow<'_> {
                 self.set_own(table, &Ty::string(&ext), &f, site);
             } else {
                 let loc = self.field(table, &ext);
-                if self.locs[loc].writes == 1 && self.locs[loc].write == site {
-                    self.locs[loc].writes = 2;
-                }
+                self.rewrite(loc, Rewrite::WrittenAt(short(site)));
                 self.join(loc, &f);
                 self.join(self.classes[table].all, &f);
                 if let Some(stored) = self.classes[table].given.get(&ext).map(|g| g.stored) {
@@ -611,6 +631,8 @@ impl Flow<'_> {
     /// Whether `require(name)` is guaranteed to succeed without raising a Lua error (including preload/loaded
     /// mutations and C-stack overflow), allowing `pcall(require, name)` to keep `ok = true`.
     fn require_cannot_fail(&mut self, name: &Name, site: usize) -> bool {
+        // It looks at everything there is.
+        self.go_unrecorded();
         if self.strangers.is_some()
             || self.may_find_otherwise()
             || self.is_hosted()
@@ -798,10 +820,11 @@ impl Flow<'_> {
             let files = self.files.entry(site).or_default();
             if !files.contains(&(name.clone(), f)) {
                 files.push((name.clone(), f));
+                self.turn();
             }
             // The module `require` gives for the same file may run besides.
-            self.infos[f].repeats |= self.modules.values().any(|module| *module == f);
-            self.infos[f].once &= !self.infos[f].repeats;
+            let repeats = self.modules.values().any(|module| *module == f);
+            self.note_repeats(f, repeats);
             let given = match what {
                 "loadfile" => Some(Many::one(Ty::obj(FUNCTION + f as Obj))),
                 _ => self.call_function(
@@ -850,7 +873,9 @@ impl Flow<'_> {
                     (_, Some(made)) => self.class(*made),
                     _ => self.new_class(None),
                 };
-                self.packages.insert((parent, part.clone()), made);
+                if self.packages.insert((parent, part.clone()), made) != Some(made) {
+                    self.turn();
+                }
                 let found = self
                     .read_field(parent, &part)
                     .keep(TABLE)
@@ -876,7 +901,7 @@ impl Flow<'_> {
             );
         }
         for class in self.classes_of(&table) {
-            self.classes[class].dynamic = true;
+            self.mark(class, Mark::Dynamic);
         }
         self.join(self.infos[self.cur].env, &table);
         for option in given.vals.iter().skip(1) {
@@ -904,9 +929,7 @@ impl Flow<'_> {
                 self.disturb(site);
             }
             ("table", "move") | ("table.*", "clear") => {
-                if let Some(strangers) = &mut self.strangers {
-                    strangers.stores.insert(site);
-                }
+                self.visit(Visit::Store, site);
             }
             _ => {}
         }
@@ -961,7 +984,7 @@ impl Flow<'_> {
                     );
                 }
                 self.set_own(c, &Ty::string(&Name::from(&b"func"[..])), &func, site);
-                self.classes[c].listed = true;
+                self.mark(c, Mark::Listed);
                 Many::one(Ty::obj(c as Obj).or(&Ty::NIL))
             }
             "debug" => {
@@ -1000,7 +1023,7 @@ impl Flow<'_> {
                     }
                 };
                 for c in self.classes_of(&args.get(0)) {
-                    self.classes[c].bare = true;
+                    self.mark(c, Mark::Bare);
                     let metas = self.read(self.classes[c].meta);
                     for meta in self.classes_of(&metas) {
                         self.set_own(meta, &index, &globals, site);
@@ -1104,12 +1127,14 @@ impl Flow<'_> {
                         continue;
                     }
                     let direct = born || self.is_made_here(c, site);
-                    self.classes[c].bare |= !direct || meta.has(NIL);
+                    if !direct || meta.has(NIL) {
+                        self.mark(c, Mark::Bare);
+                    }
                     let place = self.classes[c].meta;
                     self.write(place, &meta.keep(TABLE), site);
                     if meta.has(NIL) {
                         // Taking it away is a write as well.
-                        self.locs[place].writes = 2;
+                        self.rewrite(place, Rewrite::Any);
                     }
                 }
                 Many::one(first.keep(TABLE))
@@ -1117,7 +1142,7 @@ impl Flow<'_> {
             "newproxy" => {
                 let meta = self.fresh(site);
                 self.join(self.classes[0].meta, &Ty::obj(meta as Obj));
-                self.classes[meta].once = false;
+                self.set_once(meta, false);
                 // From here on the collector may call the finalizer at any time.
                 let user = Ty::tags(ty::USER);
                 let finalizer = self.own_field(meta, &Name::from(&b"__gc"[..]), site);
@@ -1507,10 +1532,7 @@ impl Flow<'_> {
                     .and_then(|p| captures(p, false))
                     .map(|all| (all.len().max(1), all.contains(&true)));
                 self.join(self.classes[0].keys, &Ty::STR);
-                let known = self.matches.entry(site).or_insert(one);
-                if *known != one {
-                    *known = None;
-                }
+                self.note_matches(site, one);
                 Many::one(Ty::obj(builtin("", "gmatch_aux")))
             }
             "gsub" => {
@@ -1545,6 +1567,16 @@ impl Flow<'_> {
                 Many::one(Ty::STR)
             }
             _ => Many::one(Ty::STR),
+        }
+    }
+
+    /// Notes what a `gmatch` finds: not known, if it is not always the same.
+    fn note_matches(&mut self, site: usize, found: Option<(usize, bool)>) {
+        let before = self.matches.get(&site).copied();
+        let known = found.filter(|_| before.is_none_or(|before| before == found));
+        if before != Some(known) {
+            self.matches.insert(site, known);
+            self.turn();
         }
     }
 
@@ -1665,7 +1697,7 @@ impl Flow<'_> {
             }
             "clone" => {
                 let copy = self.fresh(site);
-                self.classes[copy].dynamic = true;
+                self.mark(copy, Mark::Dynamic);
                 let (keys, values) = self.list(&t);
                 if !keys.is_bottom() {
                     self.set_own(copy, &keys, &values, site);
@@ -1677,13 +1709,13 @@ impl Flow<'_> {
                     if self.is_strange(c) {
                         continue;
                     }
-                    self.classes[c].listed = true;
-                    self.classes[c].born.clear();
+                    self.mark(c, Mark::Listed);
+                    self.bear(c, HashSet::default());
                     // A field made later must bring this function back: reading `all` does.
                     self.read(self.classes[c].all);
                     for (_, loc) in self.classes[c].fields.clone() {
                         self.write(loc, &Ty::NIL, site);
-                        self.locs[loc].writes = 2;
+                        self.rewrite(loc, Rewrite::Any);
                     }
                 }
                 Many::none()
@@ -1828,8 +1860,9 @@ impl Flow<'_> {
                 // Whatever was encoded: a table of a class of its own, with anything in it.
                 let c = self.fresh(site);
                 let ty = Ty::tags(NIL | ty::BOOL | NUM | STR).or(&Ty::obj(c as Obj));
-                (self.classes[c].dynamic, self.classes[c].listed) = (true, true);
-                self.classes[c].bare = true;
+                for mark in [Mark::Dynamic, Mark::Listed, Mark::Bare] {
+                    self.mark(c, mark);
+                }
                 let key = Ty::tags(NUM | STR | ty::BOOL).or(&Ty::obj(c as Obj));
                 self.set_own(c, &key, &ty.without(NIL), site);
                 let metas = self.read(self.classes[0].other);
@@ -1878,7 +1911,7 @@ impl Flow<'_> {
     /// A serialized value's tables are listed, all the way down.
     fn encoded(&mut self, ty: &Ty) {
         let mut next = self.classes_of(ty);
-        let mut seen = super::super::map::HashSet::default();
+        let mut seen = HashSet::default();
         while let Some(c) = next.pop() {
             if seen.insert(c) {
                 let (keys, values) = self.list(&Ty::obj(c as Obj));

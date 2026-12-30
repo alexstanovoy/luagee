@@ -6,13 +6,15 @@
 //! thrown away: where a type is a union, the code for each part is there.
 //!
 //! The ascending pass widens growing ranges to reach a fixpoint; descending passes then recompute every place from the
-//! types found, with what the first pass learned about the order in which run-once code executes.
+//! types found, with what the first pass learned about the order in which run-once code executes. Later ones only walk the
+//! functions that something changed for; see [`replay`].
 
 mod builtins;
 pub(crate) use builtins::hir_is_frame_blind;
 pub use builtins::source_texts;
 pub mod host;
 mod order;
+mod replay;
 mod rounds;
 mod strangers;
 #[cfg(test)]
@@ -20,6 +22,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Add, Div, Mul, Sub};
+use std::rc::Rc;
 
 use super::Resolver;
 use super::hir::{BinOp, Block, Expr, Field, FuncId, Hir, Kind, Name, Stat, VarId};
@@ -27,6 +30,7 @@ use super::map::{HashMap, HashSet};
 use super::set::Set;
 use super::ty::{self, BUILTIN, FUNC, FUNCTION, HOST, NIL, NUM, Num, Obj, STR, TABLE, Ty};
 use crate::rt::lib;
+use replay::{Deed, Mark, Question, Replay, Rewrite, Visit, short};
 
 pub type LocId = usize;
 pub type ClassId = usize;
@@ -71,7 +75,7 @@ pub struct Loc {
     pub ty: Ty,
     age: Age,
     readers: Vec<FuncId>,
-    /// The walk that read it last: its function is among the readers.
+    /// The walk that read it last: its function is among the readers, or a descending pass has it in the walk's record.
     read_in: usize,
     growths: u8,
     /// Where it is written, by expression number; `writes` counts the different places, up to 2.
@@ -163,7 +167,7 @@ pub struct Class {
     /// Its fields are read or written under computed names, known or not.
     pub computed: bool,
     /// Fields its constructor sets.
-    pub born: HashSet<Name>,
+    pub born: Rc<HashSet<Name>>,
     /// Fields in first-write order (used to seed canonical open-mode slot insertion order).
     pub write_order: Vec<Name>,
     /// Initial hash capacity (`0` if empty or differing across constructors) matching `Table::with_capacity(0, nrec)`.
@@ -180,6 +184,8 @@ pub struct Class {
     shared: bool,
     pub ctor: Option<usize>,
     merged: Option<ClassId>,
+    /// The descending walk that last went by what is known of it: that is in its record.
+    read_in: usize,
 }
 
 /// A field a table has before the program runs.
@@ -357,7 +363,7 @@ struct Listing {
 }
 
 /// What cannot be compiled ahead of time.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
     /// In which function, and which expression of it.
     pub f: FuncId,
@@ -413,11 +419,14 @@ pub struct Flow<'a> {
     /// The types places had when this pass began: what a descending pass reads.
     old: Vec<Ty>,
     descending: bool,
+    replay: Replay,
     pub order: order::Order,
     queue: VecDeque<FuncId>,
     /// Places with too many classes, the oldest first.
     crowded: BTreeSet<(Age, LocId)>,
     spare: Spare,
+    #[cfg(test)]
+    trial: tests::Trial,
     /// What sets of objects are now that some classes were united.
     renamed: HashMap<u32, Set>,
     united: bool,
@@ -501,10 +510,13 @@ impl<'a> Flow<'a> {
             strangers: None,
             old: Vec::new(),
             descending: false,
+            replay: Replay::default(),
             order: order::Order::default(),
             queue: VecDeque::new(),
             crowded: BTreeSet::new(),
             spare: Spare::default(),
+            #[cfg(test)]
+            trial: tests::Trial::default(),
             renamed: HashMap::default(),
             united: false,
             queued: Vec::new(),
@@ -594,6 +606,7 @@ impl<'a> Flow<'a> {
         // What is refused gives nothing, so the code after it seems not to run, which may be what makes the next pass
         // refuse nothing. Such a program is only taken in a state that another pass leaves as it is.
         let mut refused = std::mem::take(&mut self.failures);
+        self.forget_walks();
         let (mut passes, mut settled, mut holds) = (0, false, true);
         while !settled
             && passes
@@ -628,6 +641,7 @@ impl<'a> Flow<'a> {
                 refused.clone_from(&self.failures);
             }
         }
+        self.forget_walks();
         if !settled && self.failures.is_empty() {
             self.failures = refused;
         }
@@ -803,6 +817,7 @@ impl<'a> Flow<'a> {
 
     /// Recomputes every place from the types found so far.
     fn descend(&mut self) {
+        self.find_changed();
         self.old = self.locs.iter().map(|loc| loc.ty.clone()).collect();
         self.descending = true;
         for loc in &mut self.locs {
@@ -845,10 +860,11 @@ impl<'a> Flow<'a> {
                 if self.infos[f].reached && !std::mem::replace(&mut walked[f], true) {
                     let env = self.old[self.infos[f].env].clone();
                     self.join(self.infos[f].env, &env);
-                    self.walk(f);
+                    self.walk_or_repeat(f);
                 }
             }
         }
+        self.keep_records(&walked);
         self.widen_again();
         self.descending = false;
         self.find_reached();
@@ -903,6 +919,7 @@ impl<'a> Flow<'a> {
     // --- places ---------------------------------------------------------------------------------------------
 
     fn new_loc(&mut self) -> LocId {
+        self.turn();
         let age = self.spare.made;
         self.spare.made = age.checked_add(1).expect("places can be numbered");
         if let Some(loc) = self.spare.free.pop() {
@@ -956,6 +973,7 @@ impl<'a> Flow<'a> {
     /// A place's type, for the function being walked: it is walked again when the type grows.
     pub fn read(&mut self, loc: LocId) -> Ty {
         if self.descending {
+            self.note_read(loc);
             return self.old[loc].clone();
         }
         let cur = self.cur;
@@ -970,6 +988,14 @@ impl<'a> Flow<'a> {
     }
 
     fn join(&mut self, loc: LocId, ty: &Ty) {
+        // Where strangers can get at a place, even nothing has it take the type its values have in common by now.
+        if !ty.is_bottom() || self.widened(loc, ty).is_some() {
+            self.record(|types| Deed::Join(short(loc), types.share(ty)));
+            self.store(loc, ty);
+        }
+    }
+
+    fn store(&mut self, loc: LocId, ty: &Ty) {
         let mut ty = self.current(ty);
         if let Some(wide) = self.widened(loc, &ty) {
             ty = wide;
@@ -977,7 +1003,7 @@ impl<'a> Flow<'a> {
         let ty = &ty;
         let place = &mut self.locs[loc];
         let old = place.ty.num;
-        let had = place.ty.has(NUM);
+        let (had, was_empty) = (place.ty.has(NUM), place.ty.is_bottom());
         if !place.ty.join(ty) {
             return;
         }
@@ -995,6 +1021,9 @@ impl<'a> Flow<'a> {
                 self.thin(loc);
             }
         }
+        if was_empty {
+            self.note_filling(loc);
+        }
         if !self.descending {
             for &reader in &self.locs[loc].readers {
                 if !std::mem::replace(&mut self.queued[reader], true) {
@@ -1009,19 +1038,48 @@ impl<'a> Flow<'a> {
         if ty.is_bottom() {
             return;
         }
+        self.record(|types| Deed::Write(short(loc), short(site), types.share(ty)));
+        self.store_at(loc, ty, site);
+    }
+
+    fn store_at(&mut self, loc: LocId, ty: &Ty, site: usize) {
         let place = &mut self.locs[loc];
         if place.writes == 0 || place.write != site {
             place.writes = (place.writes + 1).min(2);
             place.write = site;
         }
-        self.join(loc, ty);
+        self.store(loc, ty);
+    }
+
+    fn see(&mut self, var: VarId, ty: &Ty) {
+        self.record(|types| Deed::See(short(var), types.share(ty)));
+        self.seen[var].join(ty);
+    }
+
+    /// Has a place count as one that is written more than once.
+    fn rewrite(&mut self, loc: LocId, which: Rewrite) {
+        self.record(|_| Deed::Rewrite(short(loc), which));
+        self.count_rewrite(loc, which);
+    }
+
+    fn count_rewrite(&mut self, loc: LocId, which: Rewrite) {
+        let place = &mut self.locs[loc];
+        let counts = match which {
+            Rewrite::Any => true,
+            Rewrite::Written => place.writes == 1,
+            Rewrite::WrittenAt(site) => place.writes == 1 && short(place.write) == site,
+        };
+        if counts {
+            place.writes = 2;
+        }
     }
 
     /// A variable's type where `site` reads it: with the nil it starts from, unless its one write came first.
     fn read_variable(&mut self, var: VarId, site: usize) -> Ty {
         let loc = self.vars[var];
         let ty = self.read(loc);
-        let unset = self.hir.vars[var].starts_nil && !self.order.is_set(self.cur, site, loc);
+        let unset =
+            self.hir.vars[var].starts_nil && !self.ask(Question::Set(short(site), short(loc)));
         if unset { ty.or(&Ty::NIL) } else { ty }
     }
 
@@ -1071,8 +1129,25 @@ impl<'a> Flow<'a> {
                 c
             }
         };
-        self.classes[c].once = once && self.classes[c].merged.is_none() && !self.classes[c].shared;
+        let class = &self.classes[c];
+        self.set_once(c, once && class.merged.is_none() && !class.shared);
         c
+    }
+
+    fn set_once(&mut self, c: ClassId, once: bool) {
+        self.record(|_| Deed::SetOnce(short(c), once));
+        self.classes[c].once = once;
+    }
+
+    fn bear(&mut self, c: ClassId, born: HashSet<Name>) {
+        let born = Rc::new(born);
+        self.record(|_| Deed::Bear(short(c), born.clone()));
+        self.classes[c].bear(&born);
+    }
+
+    fn mark(&mut self, c: ClassId, mark: Mark) {
+        self.record(|_| Deed::Mark(short(c), mark));
+        *self.classes[c].marked(mark) = true;
     }
 
     /// A type with the classes that are left.
@@ -1176,7 +1251,7 @@ impl<'a> Flow<'a> {
                 (class.meta, kept.meta),
             ];
             let mut born = std::mem::take(&mut self.classes[into].born);
-            born.retain(|name| class.born.contains(name));
+            Rc::make_mut(&mut born).retain(|name| class.born.contains(name));
             let kept = &mut self.classes[into];
             kept.born = born;
             if kept.init_cap != class.init_cap {
@@ -1321,13 +1396,16 @@ impl<'a> Flow<'a> {
     /// What a class's own field can hold at `site`; nil stands for its absence.
     fn own_field(&mut self, c: ClassId, name: &Name, site: usize) -> Ty {
         let loc = self.field(c, name);
-        let class = &self.classes[c];
-        let set = class.once && self.order.is_set(self.cur, site, loc);
-        let mut ty = match class.given.get(name) {
+        self.note_class(c);
+        let (at, place) = (short(site), short(loc));
+        let set = self.classes[c].once && self.ask(Question::Set(at, place));
+        let given = self.classes[c].given.get(name);
+        let given = given.map(|given| (given.stored, given.first.clone()));
+        let mut ty = match given {
             // Strangers may put back what was there first, or store early what comes later.
             _ if self.strangers.is_some() => self.read(loc),
-            Some(given) if set => self.read(given.stored),
-            Some(given) if self.order.is_untouched(self.cur, site, loc) => given.first.clone(),
+            Some((stored, _)) if set => self.read(stored),
+            Some((_, first)) if self.ask(Question::Untouched(at, place)) => first,
             _ => self.read(loc),
         };
         ty.join(&self.read(self.classes[c].named));
@@ -1341,7 +1419,7 @@ impl<'a> Flow<'a> {
     /// Notes that the length of some tables shows.
     fn measure(&mut self, tables: &Ty) {
         for c in self.classes_of(tables) {
-            self.classes[c].measured = true;
+            self.mark(c, Mark::Measured);
         }
     }
 
@@ -1474,7 +1552,7 @@ impl<'a> Flow<'a> {
         }
         if !result.is_bottom() && !result.has(NIL) {
             for c in checked_meta {
-                self.classes[c].needs_meta = true;
+                self.mark(c, Mark::NeedsMeta);
             }
         }
         result
@@ -1502,11 +1580,13 @@ impl<'a> Flow<'a> {
             return None;
         }
         let metas = self.metas_of(owner);
+        self.note_class(c);
         let class = &self.classes[c];
+        let (once, meta) = (class.once, class.meta);
         let bare = match self.descending {
             true => class.was_bare,
             false => class.bare,
-        } && !(class.once && self.order.is_set(self.cur, site, class.meta));
+        } && !(once && self.ask(Question::Set(short(site), short(meta))));
         if metas.has(NIL) || metas.is_bottom() || bare {
             result.join(&Ty::NIL);
         }
@@ -1529,7 +1609,7 @@ impl<'a> Flow<'a> {
             ty.join(&self.read(self.classes[c].elem));
         }
         if key.has(STR) {
-            self.classes[c].computed = true;
+            self.mark(c, Mark::Computed);
             match key.strings().map(<[Name]>::to_vec) {
                 Some(names) if names.len() <= 8 => {
                     for name in names {
@@ -1582,29 +1662,10 @@ impl<'a> Flow<'a> {
         }
         if key.has(STR) {
             match key.strings().map(<[Name]>::to_vec) {
-                Some(names) if names.len() <= 8 => {
-                    // Only one of several is.
-                    let sure = names.len() == 1;
-                    self.classes[c].computed |= !sure;
-                    for name in names {
-                        let loc = self.field(c, &name);
-                        if !value.only(NIL) && !self.locs[loc].in_write_order {
-                            self.locs[loc].in_write_order = true;
-                            self.classes[c].write_order.push(name.clone());
-                        }
-                        self.write(loc, value, site);
-                        if !sure {
-                            self.locs[loc].writes = 2;
-                        }
-                        if let Some(stored) =
-                            self.classes[c].given.get(&name).map(|given| given.stored)
-                        {
-                            self.join(stored, value);
-                        }
-                    }
-                }
+                Some(names) if names.len() <= 8 => self.set_named(c, &names, value, site),
                 _ => {
-                    (self.classes[c].dynamic, self.classes[c].computed) = (true, true);
+                    self.mark(c, Mark::Dynamic);
+                    self.mark(c, Mark::Computed);
                     self.write(self.classes[c].named, value, site);
                     self.write(self.classes[c].keys, &key.keep(STR), site);
                 }
@@ -1616,6 +1677,28 @@ impl<'a> Flow<'a> {
             self.write(self.classes[c].other, value, site);
             self.write(self.classes[c].keys, &objects, site);
             self.join(self.classes[c].all, value);
+        }
+    }
+
+    /// The same under one of some names.
+    fn set_named(&mut self, c: ClassId, names: &[Name], value: &Ty, site: usize) {
+        let sure = names.len() == 1;
+        if !sure {
+            self.mark(c, Mark::Computed);
+        }
+        for name in names {
+            let loc = self.field(c, name);
+            if !value.only(NIL) && !self.locs[loc].in_write_order {
+                self.locs[loc].in_write_order = true;
+                self.classes[c].write_order.push(name.clone());
+            }
+            self.write(loc, value, site);
+            if !sure {
+                self.rewrite(loc, Rewrite::Any);
+            }
+            if let Some(stored) = self.classes[c].given.get(name).map(|given| given.stored) {
+                self.join(stored, value);
+            }
         }
     }
 
@@ -1648,7 +1731,7 @@ impl<'a> Flow<'a> {
                     self.set_own(c, key, value, site);
                     if let (Some(name), false) = (key.one_string(), sure) {
                         let loc = self.field(c, &name.clone());
-                        self.locs[loc].writes = 2;
+                        self.rewrite(loc, Rewrite::Any);
                     }
                 }
                 match handled.iter_mut().find(|(known, _)| *known == metas) {
@@ -1671,7 +1754,7 @@ impl<'a> Flow<'a> {
     pub fn list(&mut self, t: &Ty) -> (Ty, Ty) {
         let (mut keys, mut values) = (Ty::BOTTOM, Ty::BOTTOM);
         for c in self.classes_of(t) {
-            self.classes[c].listed = true;
+            self.mark(c, Mark::Listed);
             let elem = self.read(self.classes[c].elem);
             if !elem.without(NIL).is_bottom() {
                 keys.join(&Ty::within(ty::EXACT));
@@ -1681,11 +1764,9 @@ impl<'a> Flow<'a> {
             keys.join(&self.read(self.classes[c].keys));
             // A field made later must bring this function back: reading `all` does.
             if !(keys.has(STR) && keys.strs.is_none() && keys.stems.is_none()) {
-                for (name, loc) in &self.classes[c].fields {
-                    if !self.locs[*loc].ty.is_bottom()
-                        || (self.descending && !self.old[*loc].is_bottom())
-                    {
-                        keys.join(&Ty::string(name));
+                for at in 0..self.classes[c].fields.len() {
+                    if self.is_ever_filled(self.classes[c].fields[at].1) {
+                        keys.join(&Ty::string(&self.classes[c].fields[at].0));
                         if keys.strs.is_none() && keys.stems.is_none() {
                             break;
                         }
@@ -1770,10 +1851,10 @@ impl<'a> Flow<'a> {
             self.infos[f].reached = true;
             let globals = Ty::obj(GLOBALS as Obj);
             if self.locs[self.infos[f].env].ty.is_bottom() {
-                self.join(self.infos[f].env, &globals);
+                self.store(self.infos[f].env, &globals);
             }
             if !self.locs[self.running].readers.is_empty() {
-                self.join(self.running, &Ty::obj(FUNCTION + f as Obj));
+                self.store(self.running, &Ty::obj(FUNCTION + f as Obj));
             }
             self.enqueue(f);
         }
@@ -1781,6 +1862,7 @@ impl<'a> Flow<'a> {
 
     /// The functions `debug.getinfo` may find running.
     pub(super) fn running(&mut self) -> Ty {
+        self.go_unrecorded();
         let reached: Vec<Obj> = (0..self.infos.len())
             .filter(|&f| self.infos[f].reached)
             .map(|f| FUNCTION + f as Obj)
@@ -1806,7 +1888,7 @@ impl<'a> Flow<'a> {
             return given;
         }
         if callee.each_of_host().next().is_some() {
-            self.host_calls.insert(site);
+            self.visit(Visit::HostCall, site);
         }
         // `pcall` of anything calls `pcall` of anything: such calls are all the same one, made by a function of its own.
         let library = callee.each_builtin().count();
@@ -1912,7 +1994,6 @@ impl<'a> Flow<'a> {
         escapes: bool,
         tail: bool,
     ) -> Option<Many> {
-        self.reach(f);
         let caller = Caller {
             func: self.cur,
             site,
@@ -1921,15 +2002,19 @@ impl<'a> Flow<'a> {
             tail: tail && self.within == 0,
             tolerant: self.tolerating > 0,
         };
-        self.infos[f].escapes |= escapes;
-        let new_call = self.calls.insert((f, caller));
+        let new_call = self.add_caller(f, caller);
         if new_call {
-            self.infos[f].callers.push(caller);
+            self.record(|_| Deed::Call(short(f), Box::new(caller)));
+        }
+        if escapes {
+            self.record(|_| Deed::Escape(short(f)));
+            self.infos[f].escapes = true;
         }
         if self.infos[f].asks_caller {
             let new_asked = !self.infos[f].asked.contains(&self.cur);
             if new_asked {
                 self.infos[f].asked.push(self.cur);
+                self.turn();
             }
             if new_asked || (new_call && (!caller.direct || caller.tail)) {
                 self.enqueue(f);
@@ -1947,6 +2032,16 @@ impl<'a> Flow<'a> {
         self.results(f)
     }
 
+    /// Reaches a function by a call. True if that is new in this pass.
+    fn add_caller(&mut self, f: FuncId, caller: Caller) -> bool {
+        self.reach(f);
+        let is_new = self.calls.insert((f, caller));
+        if is_new {
+            self.infos[f].callers.push(caller);
+        }
+        is_new
+    }
+
     fn pass_extra(&mut self, f: FuncId, extra: &Many) {
         let loc = self.infos[f].extra;
         for ty in extra.vals.iter().chain(&extra.rest) {
@@ -1961,6 +2056,7 @@ impl<'a> Flow<'a> {
             extra.vals.len()
         });
         if before != (info.extra_min, info.extra_max) {
+            self.turn();
             self.enqueue(f);
         }
     }
@@ -2018,7 +2114,8 @@ impl<'a> Flow<'a> {
         info.max = info.max.max(max);
         info.returns = true;
         if before != (info.min, info.max, true) {
-            for reader in info.ret_readers.clone() {
+            self.turn();
+            for reader in self.infos[cur].ret_readers.clone() {
                 self.enqueue(reader);
             }
         }
@@ -2226,17 +2323,8 @@ impl<'a> Flow<'a> {
                         continue;
                     }
                     self.set_variable(*var, given.get(i), site);
-                    let Some(value) = values.get(i).filter(|_| self.is_fixed(*var)) else {
-                        continue;
-                    };
-                    if let Kind::Var(other) = value.kind
-                        && self.is_fixed(other)
-                    {
-                        self.aliases.insert(*var, other);
-                    }
-                    match self.typed_variable(value).filter(|of| self.is_fixed(*of)) {
-                        Some(of) => _ = self.kinds.insert(*var, of),
-                        None => _ = self.kinds.remove(var),
+                    if let Some(value) = values.get(i).filter(|_| self.is_fixed(*var)) {
+                        self.note_meaning(*var, value);
                     }
                 }
                 if let (
@@ -2436,6 +2524,23 @@ impl<'a> Flow<'a> {
         }
     }
 
+    /// Notes of a variable that always holds this value whether that is another variable's, or `type` of one.
+    fn note_meaning(&mut self, var: VarId, value: &Expr) {
+        if let Kind::Var(other) = value.kind
+            && self.is_fixed(other)
+        {
+            self.aliases.insert(var, other);
+        }
+        let of = self.typed_variable(value).filter(|of| self.is_fixed(*of));
+        let before = match of {
+            Some(of) => self.kinds.insert(var, of),
+            None => self.kinds.remove(&var),
+        };
+        if before != of {
+            self.turn();
+        }
+    }
+
     /// Whether a variable always holds what it was declared with.
     fn is_fixed(&self, var: VarId) -> bool {
         self.hir.vars[var].writes == 0 && !self.hir.vars[var].starts_nil
@@ -2505,8 +2610,10 @@ impl<'a> Flow<'a> {
         let mut all = other.clone().or(&named);
         fields.values().for_each(|ty| _ = all.join(ty));
         for c in self.classes_of(to) {
-            self.classes[c].computed = true;
-            self.classes[c].dynamic |= !named.is_bottom();
+            self.mark(c, Mark::Computed);
+            if !named.is_bottom() {
+                self.mark(c, Mark::Dynamic);
+            }
             for (place, ty) in [
                 (self.classes[c].elem, &elem),
                 (self.classes[c].named, &named),
@@ -2518,7 +2625,7 @@ impl<'a> Flow<'a> {
             self.join(self.classes[c].all, &all);
             for (name, ty) in &fields {
                 let field = self.field(c, name);
-                self.locs[field].writes = 2;
+                self.rewrite(field, Rewrite::Any);
                 self.join(field, ty);
             }
         }
@@ -2823,7 +2930,7 @@ impl<'a> Flow<'a> {
                     true => self.variable(*var),
                     false => self.read_variable(*var, e.id),
                 };
-                self.seen[*var].join(&ty);
+                self.see(*var, &ty);
                 ty
             }
             Kind::Global(name) => {
@@ -2961,18 +3068,13 @@ impl<'a> Flow<'a> {
                 .max(4)
                 .min(u16::MAX as usize) as u16
         };
-        match self.classes[c].shared {
-            // Only what every constructor sets.
-            true => {
-                self.classes[c].born.retain(|name| born.contains(name));
-                if self.classes[c].init_cap != init_cap {
-                    self.classes[c].init_cap = 0;
-                }
-            }
-            false => {
-                self.classes[c].born = born;
-                self.classes[c].init_cap = init_cap;
-            }
+        self.bear(c, born);
+        let class = &mut self.classes[c];
+        // Only one that every constructor has.
+        if !class.shared {
+            class.init_cap = init_cap;
+        } else if class.init_cap != init_cap {
+            class.init_cap = 0;
         }
         Ty::obj(c as Obj)
     }
