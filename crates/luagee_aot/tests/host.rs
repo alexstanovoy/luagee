@@ -3489,6 +3489,19 @@ function ProbeCompiled(tbl, unit)
   local sub = string.gsub("SubMiss", "%w+", tbl)
   return (a == nil), (b == nil), (c == nil), (d == nil), e, f, (g == nil), ok_m, h, hits, sub
 end
+
+function ProbeMidLoopInstall(tbl, hook)
+  local hits = 0
+  for i = 1, 4 do
+    if i == 2 then
+      hook()
+    end
+    if tbl.MidLoopKey == nil then
+      hits = hits + 1
+    end
+  end
+  return hits
+end
 "#;
 
 const MISSING_READS_OWN_ENV_SCRIPT: &str = r#"
@@ -3509,35 +3522,8 @@ use std::sync::{Arc, Mutex};
 
 const HASH: [u64; 2] = [0x1719_2329_3137_4143, 0x4753_5961_6771_7379];
 
-const COMPILED_SRC: &str = r#"
-function ProbeCompiled(tbl, unit)
-  local a = MissingGlobal
-  local b = rawget(_G, "RawMissingGlobal")
-  local c = tbl.MissingField
-  local d = rawget(tbl, "RawMissingField")
-  local e = tbl.PresentField
-  local f = tbl[1]
-  local g = unit.GetMissingApi
-  local ok_m = pcall(function() return unit:GetMissingMethod() end)
-  local h = unit:GetPresentApi()
-  local hits = 0
-  for i = 1, 5 do
-    if LoopMiss == nil then
-      hits = hits + 1
-    end
-  end
-  local sub = string.gsub("SubMiss", "%w+", tbl)
-  return (a == nil), (b == nil), (c == nil), (d == nil), e, f, (g == nil), ok_m, h, hits, sub
-end
-"#;
-
-const OWN_ENV_SRC: &str = r#"
-function ProbeOwnEnv()
-  local x = MissingThroughOwnEnv
-  local y = KnownGlobalVal
-  return (x == nil), y
-end
-"#;
+const COMPILED_SRC: &str = include_str!("scripts/compiled.lua");
+const OWN_ENV_SRC: &str = include_str!("scripts/own_env.lua");
 
 const DYNAMIC_SRC: &str = r#"
 return function(tbl, unit)
@@ -3620,6 +3606,49 @@ mt.__index = setmetatable({}, {
 return mt.__index, function() return holder.obj.WeakCollectedMiss end
 "#;
 
+const DYNAMIC_REPLACE_OBS_SRC: &str = r#"
+local swap_same, swap_other, swap_recycled = ...
+local t_same = setmetatable({}, {
+  __index = function(_, k)
+    swap_same()
+    if k == "BoomReplace" then error("boom_replace") end
+    return nil
+  end
+})
+local t_other = setmetatable({}, {
+  __index = function(_, _)
+    swap_other()
+    return nil
+  end
+})
+local holder = {}
+local mt = {}
+holder.obj = setmetatable({}, mt)
+local watched_dead = setmetatable({}, {
+  __index = function(t, _)
+    mt.__index = nil
+    t = nil
+    for i = 1, 3 do collectgarbage() end
+    local fresh = {}
+    swap_recycled(fresh)
+    return nil
+  end
+})
+mt.__index = watched_dead
+local function run_same()
+  local a = t_same.ReplacedSameMiss
+  local ok = pcall(function() return t_same.BoomReplace end)
+  return (a == nil), ok
+end
+local function run_other()
+  return t_other.ReplacedOtherMiss == nil
+end
+local function run_recycled()
+  return holder.obj.RecycledSlotMiss == nil
+end
+return t_same, t_other, watched_dead, run_same, run_other, run_recycled
+"#;
+
 #[derive(Debug, PartialEq)]
 struct MissingRecord {
     compiled_out: String,
@@ -3627,11 +3656,13 @@ struct MissingRecord {
     own_env_out: String,
     own_env_fuel: u64,
     compiled_misses: Vec<(String, String)>,
+    mid_loop_misses: Vec<(String, String)>,
     dynamic_out: Option<String>,
     dynamic_fuel: Option<u64>,
     dynamic_misses: Vec<(String, String)>,
     fuel_fail_misses: Vec<(String, String)>,
     weak_gc_misses: Vec<(String, String)>,
+    replaced_obs_misses: Vec<(String, String)>,
 }
 
 macro_rules! run_missing_reads_suite {
@@ -3757,11 +3788,57 @@ macro_rules! run_missing_reads_suite {
 
         let compiled_misses = std::mem::take(&mut *seen.lock().expect("seen"));
 
+        // Installing an observer inside a host callback mid-loop must report immediately on iteration 2..4!
+        let mid_seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        lua.vm().observe_missing_reads(&[], None).expect("clear");
+        let mid_fn = lua.global("ProbeMidLoopInstall").expect("ProbeMidLoopInstall");
+        let mid_capture = Arc::clone(&mid_seen);
+        let mid_hook = lua
+            .function(
+                "MidHook",
+                Arc::new(move |vm, _| {
+                    if $observe {
+                        let cap = Arc::clone(&mid_capture);
+                        vm.observe_missing_reads(
+                            &[tbl],
+                            Some(Arc::new(move |table, key| {
+                                let tag = if table == tbl { "TBL" } else { "OTHER" };
+                                cap.lock()
+                                    .expect("mid")
+                                    .push((tag.to_owned(), String::from_utf8_lossy(key).into_owned()));
+                            })),
+                        )?;
+                    }
+                    Ok(0)
+                }),
+            )
+            .expect("MidHook");
+        let mid_out = lua
+            .call(mid_fn, &[engine::Value::Table(tbl), mid_hook])
+            .expect("ProbeMidLoopInstall");
+        assert_eq!(mid_out, vec![engine::Value::Number(4.0)]);
+        let mid_loop_misses = std::mem::take(&mut *mid_seen.lock().expect("mid"));
+        if $observe {
+            let capture = Arc::clone(&seen);
+            lua.vm()
+                .observe_missing_reads(
+                    &[globals, tbl, unit_methods],
+                    Some(Arc::new(move |table, key| {
+                        capture
+                            .lock()
+                            .expect("seen")
+                            .push((tag_of(table), String::from_utf8_lossy(key).into_owned()));
+                    })),
+                )
+                .expect("reinstall observer");
+        }
+
         let mut dynamic_out = None;
         let mut dynamic_fuel = None;
         let mut dynamic_misses = Vec::new();
         let mut fuel_fail_misses = Vec::new();
         let mut weak_gc_misses = Vec::new();
+        let mut replaced_obs_misses = Vec::new();
         if $run_dynamic {
             let dyn_chunk = lua
                 .load("dyn", DYNAMIC_SRC.as_bytes())
@@ -3826,6 +3903,157 @@ macro_rules! run_missing_reads_suite {
             assert_eq!(out, vec![engine::Value::Nil]);
             weak_gc_misses = std::mem::take(&mut *seen.lock().expect("seen"));
 
+            // Replacing observer during __index:
+            // (1) replacing with new observer watching SAME table -> reports to NEW observer!
+            // (2) replacing with new observer watching OTHER table -> reports to NOBODY!
+            // (3) dead watched table GC'd + new observer watching fresh/recycled table -> reports to NOBODY!
+            let rep_seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let rep_slot: Arc<Mutex<Option<engine::TableId>>> = Arc::new(Mutex::new(None));
+            let other_tbl = lua.vm().new_table().expect("other_tbl");
+            lua.pin(engine::Value::Table(other_tbl)).expect("pin other");
+
+            let cap_same = Arc::clone(&rep_seen);
+            let slot_same = Arc::clone(&rep_slot);
+            let swap_same = lua
+                .function(
+                    "swap_same",
+                    Arc::new(move |vm, _| {
+                        if $observe {
+                            let target = slot_same.lock().expect("slot").expect("t_same");
+                            let cap = Arc::clone(&cap_same);
+                            vm.observe_missing_reads(
+                                &[target],
+                                Some(Arc::new(move |table, key| {
+                                    let tag = if table == target { "NEW_SAME" } else { "OTHER" };
+                                    cap.lock().expect("rep").push((
+                                        tag.to_owned(),
+                                        String::from_utf8_lossy(key).into_owned(),
+                                    ));
+                                })),
+                            )?;
+                        }
+                        Ok(0)
+                    }),
+                )
+                .expect("swap_same");
+            let cap_other = Arc::clone(&rep_seen);
+            let swap_other = lua
+                .function(
+                    "swap_other",
+                    Arc::new(move |vm, _| {
+                        if $observe {
+                            let cap = Arc::clone(&cap_other);
+                            vm.observe_missing_reads(
+                                &[other_tbl],
+                                Some(Arc::new(move |_, key| {
+                                    cap.lock().expect("rep").push((
+                                        "NEW_OTHER".to_owned(),
+                                        String::from_utf8_lossy(key).into_owned(),
+                                    ));
+                                })),
+                            )?;
+                        }
+                        Ok(0)
+                    }),
+                )
+                .expect("swap_other");
+            let cap_rec = Arc::clone(&rep_seen);
+            let swap_recycled = lua
+                .function(
+                    "swap_recycled",
+                    Arc::new(move |vm, args| {
+                        if $observe {
+                            let fresh = vm.check_table(args, 0)?;
+                            let cap = Arc::clone(&cap_rec);
+                            vm.observe_missing_reads(
+                                &[fresh],
+                                Some(Arc::new(move |_, key| {
+                                    cap.lock().expect("rep").push((
+                                        "NEW_RECYCLED".to_owned(),
+                                        String::from_utf8_lossy(key).into_owned(),
+                                    ));
+                                })),
+                            )?;
+                        }
+                        Ok(0)
+                    }),
+                )
+                .expect("swap_recycled");
+            let rep_chunk = lua
+                .load("dyn_replace", DYNAMIC_REPLACE_OBS_SRC.as_bytes())
+                .expect("load dyn_replace");
+            let rep_res = lua
+                .call(rep_chunk, &[swap_same, swap_other, swap_recycled])
+                .expect("run dyn_replace");
+            let engine::Value::Table(t_same) = rep_res[0] else {
+                panic!("expected t_same");
+            };
+            let engine::Value::Table(t_other) = rep_res[1] else {
+                panic!("expected t_other");
+            };
+            let engine::Value::Table(watched_dead) = rep_res[2] else {
+                panic!("expected watched_dead");
+            };
+            let (run_same, run_other, run_recycled) = (rep_res[3], rep_res[4], rep_res[5]);
+            for &v in &rep_res {
+                lua.pin(v).expect("pin rep");
+            }
+            *rep_slot.lock().expect("slot") = Some(t_same);
+
+            if $observe {
+                let cap = Arc::clone(&rep_seen);
+                lua.vm()
+                    .observe_missing_reads(
+                        &[t_same],
+                        Some(Arc::new(move |_, key| {
+                            cap.lock().expect("rep").push((
+                                "OLD_SAME".to_owned(),
+                                String::from_utf8_lossy(key).into_owned(),
+                            ));
+                        })),
+                    )
+                    .expect("watch t_same");
+            }
+            let r1 = lua.call(run_same, &[]).expect("run_same");
+            assert_eq!(r1, vec![engine::Value::Boolean(true), engine::Value::Boolean(false)]);
+
+            if $observe {
+                let cap = Arc::clone(&rep_seen);
+                lua.vm()
+                    .observe_missing_reads(
+                        &[t_other],
+                        Some(Arc::new(move |_, key| {
+                            cap.lock().expect("rep").push((
+                                "OLD_OTHER".to_owned(),
+                                String::from_utf8_lossy(key).into_owned(),
+                            ));
+                        })),
+                    )
+                    .expect("watch t_other");
+            }
+            let r2 = lua.call(run_other, &[]).expect("run_other");
+            assert_eq!(r2, vec![engine::Value::Boolean(true)]);
+
+            // Unpin watched_dead so GC collects it inside __index before swap_recycled runs!
+            assert_eq!(lua.unpin(engine::Value::Table(watched_dead)), Ok(true));
+            if $observe {
+                let cap = Arc::clone(&rep_seen);
+                lua.vm()
+                    .observe_missing_reads(
+                        &[watched_dead],
+                        Some(Arc::new(move |_, key| {
+                            cap.lock().expect("rep").push((
+                                "OLD_DEAD".to_owned(),
+                                String::from_utf8_lossy(key).into_owned(),
+                            ));
+                        })),
+                    )
+                    .expect("watch watched_dead");
+            }
+            let r3 = lua.call(run_recycled, &[]).expect("run_recycled");
+            assert_eq!(r3, vec![engine::Value::Boolean(true)]);
+            replaced_obs_misses = std::mem::take(&mut *rep_seen.lock().expect("rep"));
+
             // Clearing observer stops further notifications.
             lua.vm()
                 .observe_missing_reads(&[], None)
@@ -3840,11 +4068,13 @@ macro_rules! run_missing_reads_suite {
             own_env_out,
             own_env_fuel,
             compiled_misses,
+            mid_loop_misses,
             dynamic_out,
             dynamic_fuel,
             dynamic_misses,
             fuel_fail_misses,
             weak_gc_misses,
+            replaced_obs_misses,
         }
     }};
 }
@@ -3963,6 +4193,23 @@ fn main() {
             assert_eq!(closed_obs.own_env_out, interp_obs.own_env_out);
             assert_eq!(closed_obs.own_env_fuel, interp_obs.own_env_fuel);
             assert_eq!(closed_obs.compiled_misses, interp_obs.compiled_misses);
+            assert_eq!(closed_obs.mid_loop_misses, interp_obs.mid_loop_misses);
+            assert_eq!(
+                interp_obs.replaced_obs_misses,
+                vec![
+                    ("NEW_SAME".to_owned(), "ReplacedSameMiss".to_owned()),
+                    ("NEW_SAME".to_owned(), "BoomReplace".to_owned()),
+                ],
+                "replacing observer during __index must deliver to new observer on same table only"
+            );
+            assert_eq!(
+                interp_obs.mid_loop_misses,
+                vec![
+                    ("TBL".to_owned(), "MidLoopKey".to_owned()),
+                    ("TBL".to_owned(), "MidLoopKey".to_owned()),
+                    ("TBL".to_owned(), "MidLoopKey".to_owned()),
+                ]
+            );
         })
         .expect("spawn")
         .join()
@@ -3977,11 +4224,18 @@ fn hosted_observe_missing_reads_dual_engine_parity() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("aot")
         .join("host_missing_reads_parity");
+    let scripts_dir = folder.join("src/scripts");
     let own = Path::new(env!("CARGO_MANIFEST_DIR"));
-    std::fs::create_dir_all(folder.join("src")).expect("create missing reads parity dir");
-    let main_path = folder.join("src/main.rs");
-    if std::fs::read_to_string(&main_path).ok().as_deref() != Some(MISSING_READS_PARITY_RUNNER) {
-        std::fs::write(&main_path, MISSING_READS_PARITY_RUNNER).expect("write runner");
+    std::fs::create_dir_all(&scripts_dir).expect("create missing reads parity dir");
+    for (file, content) in [
+        ("src/scripts/compiled.lua", MISSING_READS_COMPILED_SCRIPT),
+        ("src/scripts/own_env.lua", MISSING_READS_OWN_ENV_SCRIPT),
+        ("src/main.rs", MISSING_READS_PARITY_RUNNER),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write test source");
+        }
     }
 
     let entries = [
@@ -4002,13 +4256,21 @@ fn hosted_observe_missing_reads_dual_engine_parity() {
     ];
     let host_closed = Host {
         gives: vec![("KnownGlobalVal".to_owned(), Given::Number(123.0))],
-        takes: vec!["ProbeCompiled".to_owned(), "ProbeOwnEnv".to_owned()],
+        takes: vec![
+            "ProbeCompiled".to_owned(),
+            "ProbeMidLoopInstall".to_owned(),
+            "ProbeOwnEnv".to_owned(),
+        ],
         ..Host::default()
     };
     let host_open = Host {
         loads_more: true,
         gives: vec![("KnownGlobalVal".to_owned(), Given::Number(123.0))],
-        takes: vec!["ProbeCompiled".to_owned(), "ProbeOwnEnv".to_owned()],
+        takes: vec![
+            "ProbeCompiled".to_owned(),
+            "ProbeMidLoopInstall".to_owned(),
+            "ProbeOwnEnv".to_owned(),
+        ],
         ..Host::default()
     };
     let closed = compile_hosted(

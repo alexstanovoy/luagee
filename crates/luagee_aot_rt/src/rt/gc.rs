@@ -962,6 +962,7 @@ impl Vm {
             traces,
             orders,
             table_reads,
+            in_flight_misses,
             ..
         } = &mut *self.x;
         *texts = crate::host::Texts::default();
@@ -976,6 +977,11 @@ impl Vm {
                     && !reads.tables.is_empty()
                 {
                     reads.tables.retain(|v| v.at() != i);
+                }
+                for entry in in_flight_misses.iter_mut() {
+                    if entry.1 == i as u32 {
+                        entry.3 = true;
+                    }
                 }
                 *t = Table::new(0);
             }
@@ -998,6 +1004,11 @@ impl Vm {
                 && !reads.tables.is_empty()
             {
                 reads.tables.retain(|v| v.at() != i);
+            }
+            for entry in in_flight_misses.iter_mut() {
+                if entry.1 == i as u32 {
+                    entry.3 = true;
+                }
             }
             // A small array's storage serves the next table made here, for nothing.
             if t.arr.capacity() > kept {
@@ -1070,6 +1081,9 @@ impl Vm {
             }
             thread.release();
             loads.leave(i as u32);
+            if !in_flight_misses.is_empty() {
+                in_flight_misses.retain(|entry| entry.2 != i as u32);
+            }
             if let Some(trace) = traces.get_mut(i) {
                 *trace = super::trace::Trace::default();
             }

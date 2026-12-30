@@ -498,10 +498,9 @@ impl Vm {
                 let result = self.nested_quick(handler, &args[..n]);
                 self.unhandle(prev_here);
                 let result = result.map_err(|e| self.at(e, &site.of_event(event)));
-                if let Some(miss) = miss
-                    && !matches!(result, Ok(value) if value != NIL)
-                {
-                    self.report_observed_miss(&miss);
+                if let Some(miss) = miss {
+                    let report = !matches!(result, Ok(value) if value != NIL);
+                    self.finish_observed_miss(miss, report);
                 }
                 result
             }

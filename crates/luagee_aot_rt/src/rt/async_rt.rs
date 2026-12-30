@@ -419,8 +419,8 @@ pub async fn finish(cx: &Cx, step: Step, site: &Site) -> R<Value> {
                 Err(e) => {
                     cx.with(|vm| {
                         vm.unhandle(prev_here);
-                        if let Some(miss) = &miss {
-                            vm.report_observed_miss(miss);
+                        if let Some(miss) = miss {
+                            vm.finish_observed_miss(miss, true);
                         }
                     });
                     return Err(e);
@@ -432,10 +432,9 @@ pub async fn finish(cx: &Cx, step: Step, site: &Site) -> R<Value> {
                 Ok(n) => Ok(cx.with(|vm| vm.result(a, n))),
                 Err(e) => Err(cx.with(|vm| vm.at(e, &site.of_event(event)))),
             };
-            if let Some(miss) = &miss
-                && !matches!(result, Ok(value) if value != NIL)
-            {
-                cx.with(|vm| vm.report_observed_miss(miss));
+            if let Some(miss) = miss {
+                let report = !matches!(result, Ok(value) if value != NIL);
+                cx.with(|vm| vm.finish_observed_miss(miss, report));
             }
             result
         }

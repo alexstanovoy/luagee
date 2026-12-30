@@ -251,6 +251,188 @@ impl Emit<'_, '_> {
         self.find_pure_with(Texts::Any);
     }
 
+    /// Finds compiled functions that can never change the host missing-read observer (no host
+    /// callbacks, no strangers, no allocations/GC collections, no yields, no metamethod calls).
+    /// Reads `self.flow.locs` directly so it records no extra `Looks` entries.
+    pub(super) fn find_observer_safe(&mut self) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (f, func) in self.flow.hir.funcs.iter().enumerate() {
+                if self.observer_safe.contains(&f)
+                    || !self.flow.infos[f].reached
+                    || self.plan.funcs[f].yields
+                    || self.plan.funcs[f].collects
+                    || self.plan.funcs[f].exits
+                {
+                    continue;
+                }
+                let env = &self.flow.locs[self.flow.infos[f].env].ty;
+                if self.is_observer_safe_block(&func.body, env) {
+                    self.observer_safe.insert(f);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    fn has_no_metas_raw(&self, ty: &Ty) -> bool {
+        self.flow.classes_of(ty).iter().all(|c| {
+            self.flow.locs[self.flow.classes[*c].meta]
+                .ty
+                .without(NIL)
+                .is_bottom()
+        })
+    }
+
+    fn index_has_no_calls_raw(&self, ty: &Ty) -> bool {
+        if !ty.only(TABLE) {
+            return false;
+        }
+        let mut met = self.flow.classes_of(ty);
+        let mut at = 0;
+        while at < met.len() {
+            let class = &self.flow.classes[met[at]];
+            let metas = self.flow.locs[class.meta].ty.without(NIL);
+            for m in self.flow.classes_of(&metas) {
+                let mut handler = Ty::BOTTOM;
+                if let Some(loc) = self.flow.find_field(m, b"__index") {
+                    handler.join(&self.flow.locs[loc].ty);
+                }
+                if self.flow.classes[m].dynamic {
+                    handler.join(&self.flow.locs[self.flow.classes[m].named].ty);
+                }
+                if handler.has(!(TABLE | NIL)) {
+                    return false;
+                }
+                for next in self.flow.classes_of(&handler) {
+                    if !met.contains(&next) {
+                        met.push(next);
+                    }
+                }
+            }
+            at += 1;
+        }
+        true
+    }
+
+    fn is_observer_safe_block(&self, block: &Block, env: &Ty) -> bool {
+        block.statements.iter().all(|stat| match stat {
+            Stat::Call(e) => self.is_observer_safe_expr(e, env),
+            Stat::Local { values, .. } | Stat::Return(values, _) => {
+                values.iter().all(|e| self.is_observer_safe_expr(e, env))
+            }
+            Stat::Assign {
+                targets, values, ..
+            } => {
+                values.iter().all(|e| self.is_observer_safe_expr(e, env))
+                    && targets.iter().all(|target| match &target.kind {
+                        Kind::Var(_) => true,
+                        Kind::Global(_) => env.only(TABLE) && self.has_no_metas_raw(env),
+                        Kind::Index(o, k) => {
+                            let o_ty = &self.flow.types[o.id];
+                            o_ty.only(TABLE)
+                                && self.has_no_metas_raw(o_ty)
+                                && self.is_observer_safe_expr(o, env)
+                                && self.is_observer_safe_expr(k, env)
+                        }
+                        _ => false,
+                    })
+            }
+            Stat::Do(body) => self.is_observer_safe_block(body, env),
+            Stat::While {
+                condition, body, ..
+            }
+            | Stat::Repeat {
+                body, condition, ..
+            } => {
+                self.is_observer_safe_expr(condition, env) && self.is_observer_safe_block(body, env)
+            }
+            Stat::If { arms, otherwise } => {
+                arms.iter().all(|(cond, body, _)| {
+                    self.is_observer_safe_expr(cond, env) && self.is_observer_safe_block(body, env)
+                }) && otherwise
+                    .as_ref()
+                    .is_none_or(|body| self.is_observer_safe_block(body, env))
+            }
+            Stat::NumericFor { range, body, .. } => {
+                range.iter().all(|e| self.is_observer_safe_expr(e, env))
+                    && self.is_observer_safe_block(body, env)
+            }
+            Stat::GenericFor { .. } => false,
+            Stat::Break | Stat::Goto(_) | Stat::Label { .. } | Stat::Burn(_) => true,
+        })
+    }
+
+    fn is_observer_safe_callee(&self, callee: &Ty) -> bool {
+        let Some(function) = callee.single().filter(|_| callee.only(FUNC)) else {
+            return false;
+        };
+        if function < BUILTIN {
+            return self
+                .observer_safe
+                .contains(&((function - FUNCTION) as FuncId));
+        }
+        matches!(
+            lib::describe(Value::func(function - BUILTIN)),
+            Some(
+                ("math", _)
+                    | ("bit", _)
+                    | ("_G", "type" | "rawequal" | "rawget" | "tonumber")
+                    | ("string", "len" | "byte")
+            )
+        )
+    }
+
+    fn is_observer_safe_expr(&self, e: &Expr, env: &Ty) -> bool {
+        let ty = |e: &Expr| &self.flow.types[e.id];
+        match &e.kind {
+            Kind::Nil | Kind::Bool(_) | Kind::Num(_) | Kind::Str(_) | Kind::Var(_) | Kind::Dots => {
+                true
+            }
+            Kind::Global(_) => self.index_has_no_calls_raw(env),
+            Kind::Index(o, k) => {
+                self.index_has_no_calls_raw(ty(o))
+                    && self.is_observer_safe_expr(o, env)
+                    && self.is_observer_safe_expr(k, env)
+            }
+            Kind::Binary(op, a, b) => {
+                let no_meta = match op {
+                    BinOp::Eq | BinOp::Ne => {
+                        self.has_no_metas_raw(ty(a)) || self.has_no_metas_raw(ty(b))
+                    }
+                    _ => ty(a).only(NUM) && ty(b).only(NUM),
+                };
+                !self.plan.calls.contains_key(&e.id)
+                    && no_meta
+                    && self.is_observer_safe_expr(a, env)
+                    && self.is_observer_safe_expr(b, env)
+            }
+            Kind::Not(a) | Kind::One(a) => self.is_observer_safe_expr(a, env),
+            Kind::Neg(a) => ty(a).only(NUM) && self.is_observer_safe_expr(a, env),
+            Kind::Len(a) => is_only(ty(a), TABLE | STR) && self.is_observer_safe_expr(a, env),
+            Kind::And(a, b, _) | Kind::Or(a, b, _) => {
+                self.is_observer_safe_expr(a, env) && self.is_observer_safe_expr(b, env)
+            }
+            Kind::Call(callee, args) => {
+                self.is_observer_safe_callee(ty(callee))
+                    && self.is_observer_safe_expr(callee, env)
+                    && args.iter().all(|a| self.is_observer_safe_expr(a, env))
+            }
+            Kind::Method(o, _, args) => {
+                self.index_has_no_calls_raw(ty(o))
+                    && self
+                        .flow
+                        .callees
+                        .get(&e.id)
+                        .is_some_and(|callee| self.is_observer_safe_callee(callee))
+                    && self.is_observer_safe_expr(o, env)
+                    && args.iter().all(|a| self.is_observer_safe_expr(a, env))
+            }
+            Kind::Func(_) | Kind::Table(_) | Kind::Concat(_) => false,
+        }
+    }
+
     fn find_pure_with(&mut self, texts: Texts) {
         let mut changed = true;
         while changed {

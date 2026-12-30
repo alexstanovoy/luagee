@@ -431,6 +431,7 @@ pub(crate) struct TableReads {
 
 /// Pending missing-read report captured before calling a function `__index` metamethod.
 pub(crate) struct ObservedMiss {
+    id: u64,
     table: crate::host::TableId,
     generation: u64,
     key: Vec<u8>,
@@ -495,6 +496,9 @@ pub struct Cold {
     /// Optional missing-read observer and its watched tables (outside script resource accounting).
     pub(crate) table_reads: Option<Box<TableReads>>,
     table_reads_gen: u64,
+    /// In-flight `__index` missing-read captures: `(miss_id, table_idx, thread_idx, table_was_swept)`.
+    pub(crate) in_flight_misses: Vec<(u64, u32, u32, bool)>,
+    next_miss_id: u64,
     /// Room for a string being built.
     scratch: Vec<u8>,
     pub args: Vec<Vec<u8>>,
@@ -714,6 +718,8 @@ impl Vm {
             sink: None,
             table_reads: None,
             table_reads_gen: 0,
+            in_flight_misses: Vec::new(),
+            next_miss_id: 0,
             scratch: Vec::new(),
             args: Vec::new(),
             constants: 0,
@@ -1329,27 +1335,55 @@ impl Vm {
     /// Captures a pending missing-read report before invoking a function `__index` metamethod.
     #[inline]
     pub(crate) fn capture_observed_miss(
-        &self,
+        &mut self,
         watched: (u32, u64),
         key: Value,
     ) -> Option<ObservedMiss> {
         if watched.1 == 0 || !key.is_str() {
             return None;
         }
+        self.x.next_miss_id = self.x.next_miss_id.wrapping_add(1);
+        let id = self.x.next_miss_id;
+        self.x
+            .in_flight_misses
+            .push((id, watched.0, self.x.current, false));
         Some(ObservedMiss {
+            id,
             table: crate::host::TableId(Value::table(watched.0)),
             generation: watched.1,
             key: self.str_bytes(key).to_vec(),
         })
     }
 
-    /// Fires a previously captured missing-read report if the same observer is still installed.
+    /// Completes a previously captured missing-read report after its function `__index` returns or
+    /// raises. Removes the in-flight tracking entry; when `report` is true, notifies the currently
+    /// active observer if it still matches (including when replaced during `__index` on the same
+    /// live table, while rejecting tables whose slot was collected and recycled).
     #[cold]
     #[inline(never)]
-    pub(crate) fn report_observed_miss(&self, miss: &ObservedMiss) {
-        if let Some(reads) = &self.x.table_reads
-            && reads.generation == miss.generation
+    pub(crate) fn finish_observed_miss(&mut self, miss: ObservedMiss, report: bool) {
+        let was_swept = if let Some(pos) = self
+            .x
+            .in_flight_misses
+            .iter()
+            .rposition(|entry| entry.0 == miss.id)
         {
+            self.x.in_flight_misses.swap_remove(pos).3
+        } else {
+            false
+        };
+        if !report {
+            return;
+        }
+        let Some(reads) = &self.x.table_reads else {
+            return;
+        };
+        let should_fire = if reads.generation == miss.generation {
+            true
+        } else {
+            !was_swept && reads.tables.contains(&miss.table.0)
+        };
+        if should_fire {
             (reads.observer)(miss.table, &miss.key);
         }
     }
@@ -1370,6 +1404,12 @@ impl Vm {
         }
     }
 
+    /// Whether a missing-read observer is currently installed.
+    #[inline(always)]
+    pub fn is_observing_reads(&self) -> bool {
+        self.x.table_reads.is_some()
+    }
+
     /// Reports a missing string-key lookup on a single table (`rawget` or metatable-free table read).
     /// Fast path is a single predicted-not-taken null check when no observer is installed.
     #[inline(always)]
@@ -1377,6 +1417,13 @@ impl Vm {
         if self.x.table_reads.is_some() {
             self.observe_miss_raw_cold(table, key);
         }
+    }
+
+    /// Cold path of [`Self::observe_miss_raw`] when the caller has already verified an observer is installed.
+    #[cold]
+    #[inline(never)]
+    pub fn observe_miss_raw_active(&self, table: Value, key: Value) {
+        self.observe_miss_raw_cold(table, key);
     }
 
     #[cold]
@@ -1401,6 +1448,13 @@ impl Vm {
         if self.x.table_reads.is_some() {
             self.observe_miss_walk_cold(table, key);
         }
+    }
+
+    /// Cold path of [`Self::observe_miss_walk`] when the caller has already verified an observer is installed.
+    #[cold]
+    #[inline(never)]
+    pub fn observe_miss_walk_active(&self, table: Value, key: Value) {
+        self.observe_miss_walk_cold(table, key);
     }
 
     #[cold]

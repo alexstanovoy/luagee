@@ -12,6 +12,7 @@
 use std::fmt::Write;
 use std::ops::Range;
 
+use super::super::hir::FuncId;
 use super::super::map::{HashMap, HashSet};
 use super::parts::{Part, Piece, names};
 
@@ -19,7 +20,7 @@ use super::parts::{Part, Piece, names};
 const MOST: usize = 6;
 
 /// Operations and fields of the state that neither touch the items of a table nor run code that could.
-const PLAIN: [&str; 68] = [
+const PLAIN: [&str; 71] = [
     "arg",
     "args",
     "assertion",
@@ -47,6 +48,7 @@ const PLAIN: [&str; 68] = [
     "inherited",
     "int_arg",
     "is_indexed",
+    "is_observing_reads",
     "join",
     "loosen",
     "make_table",
@@ -60,7 +62,9 @@ const PLAIN: [&str; 68] = [
     "num_str",
     "num_to_str",
     "observe_miss_raw",
+    "observe_miss_raw_active",
     "observe_miss_walk",
+    "observe_miss_walk_active",
     "offset",
     "pay_copy_values",
     "pay_transfer",
@@ -93,10 +97,11 @@ const PLAIN: [&str; 68] = [
 /// Operations on a field by its name, and those of them that write one. The table may be the globals', which are among the
 /// program's variables: these are where they belong while such an operation runs. `toll` reads `__index` by name via
 /// `metamethod`, so cached globals are written back before it runs.
-const BY_NAME: [&str; 8] = [
+const BY_NAME: [&str; 9] = [
     "get",
     "get_entry",
     "observe_miss_walk",
+    "observe_miss_walk_active",
     "put",
     "put_field",
     "rawget",
@@ -104,6 +109,27 @@ const BY_NAME: [&str; 8] = [
     "toll",
 ];
 const WRITING: [&str; 3] = ["vm.put(", "vm.put_field(", "vm.set("];
+
+/// Extra non-host, non-GC `vm.*` helpers allowed inside observer-invariant loops beyond `PLAIN`.
+const OBSERVER_SAFE_EXTRA: [&str; 17] = [
+    "check_c_depth",
+    "endless",
+    "err_at_depth",
+    "expect_table",
+    "get",
+    "give",
+    "hold",
+    "missed",
+    "missed_border",
+    "note_err_depth",
+    "pay",
+    "put_int",
+    "put_missed",
+    "put_num",
+    "set",
+    "set_global",
+    "set_slot",
+];
 
 /// Operations that may run any code: the items are back in their tables while they do.
 const OPEN: [&str; 8] = [
@@ -139,6 +165,10 @@ pub(super) struct Loops<'a> {
     throws: bool,
     /// Which of the program's variables are globals.
     globals: Range<usize>,
+    /// Compiled functions that can never modify the host missing-read observer.
+    observer_safe: &'a HashSet<FuncId>,
+    /// Whether an enclosing loop already hoisted `let _obs = vm.is_observing_reads();`.
+    obs_hoisted: bool,
     /// The functions made of loops.
     pub functions: String,
 }
@@ -150,6 +180,7 @@ impl<'a> Loops<'a> {
         statements: &'a [String],
         throws: bool,
         globals: Range<usize>,
+        observer_safe: &'a HashSet<FuncId>,
     ) -> Loops<'a> {
         let mut known = HashMap::default();
         let params = params
@@ -181,6 +212,8 @@ impl<'a> Loops<'a> {
             uses,
             throws,
             globals,
+            observer_safe,
+            obs_hoisted: false,
             functions: String::new(),
         }
     }
@@ -200,7 +233,26 @@ impl<'a> Loops<'a> {
                 true => None,
                 false => self.outline(whole),
             };
-            let rewritten = outlined.unwrap_or_else(|| self.rewrite_inner(whole));
+            let rewritten = match outlined {
+                Some(code) => code,
+                None if !self.obs_hoisted
+                    && has_observe_miss(whole)
+                    && is_observer_invariant(whole, self.observer_safe) =>
+                {
+                    self.obs_hoisted = true;
+                    let inner = self.rewrite_inner(whole);
+                    self.obs_hoisted = false;
+                    if has_observe_miss(&inner) {
+                        format!(
+                            "let _obs = vm.is_observing_reads();\n{}",
+                            rewrite_observe_calls(&inner)
+                        )
+                    } else {
+                        inner
+                    }
+                }
+                None => self.rewrite_inner(whole),
+            };
             out.push_str(&rewritten);
             rest = after;
         }
@@ -236,12 +288,21 @@ impl<'a> Loops<'a> {
     /// `apart` keeps the call out of the way of the code around it, which may hold numbers in registers a call would
     /// overwrite.
     fn call_loop(&mut self, text: &str, apart: bool) -> Option<String> {
+        let hoist_obs = has_observe_miss(text) && is_observer_invariant(text, self.observer_safe);
         let found = Loop::new(text, &self.globals)?;
         let number = found.number;
         // Named elsewhere than here and where it is declared.
         let is_used_later =
             |name: &str| self.uses[name] > 1 + names(text).filter(|n| *n == name).count();
         let text = found.rewrite(text)?;
+        let text = if hoist_obs {
+            format!(
+                "let _obs = vm.is_observing_reads();\n{}",
+                rewrite_observe_calls(&text)
+            )
+        } else {
+            text
+        };
         // In a block of its own nothing it declares is taken for the function's.
         let text = format!("{{\n{text}\n}}\n");
         let piece = Piece::new(&text);
@@ -946,6 +1007,184 @@ fn arguments(text: &str) -> Vec<&str> {
     args
 }
 
+fn has_observe_miss(text: &str) -> bool {
+    text.contains("vm.observe_miss_raw(") || text.contains("vm.observe_miss_walk(")
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Whether every `vm` use inside `text` is guaranteed never to invoke a host callback, GC
+/// collection, or coroutine yield, so `vm.is_observing_reads()` is loop-invariant.
+fn is_observer_invariant(text: &str, observer_safe: &HashSet<FuncId>) -> bool {
+    if text.contains(".await") || !literals(text).all(is_plain) {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = literal_at(text, i) {
+            i = end + 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"vm")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && bytes.get(i + 2).is_none_or(|&b| !is_ident_byte(b))
+        {
+            if bytes.get(i + 2) == Some(&b'.') {
+                let start = i + 3;
+                let mut end = start;
+                while bytes.get(end).is_some_and(|&b| is_ident_byte(b)) {
+                    end += 1;
+                }
+                let member = &text[start..end];
+                let ok = matches!(
+                    member,
+                    "tables" | "s" | "n" | "stack" | "funcs" | "cells" | "seed" | "top" | "depth"
+                ) || PLAIN.binary_search(&member).is_ok()
+                    || OBSERVER_SAFE_EXTRA.binary_search(&member).is_ok();
+                if !ok {
+                    return false;
+                }
+                i = end;
+                continue;
+            }
+            // Passed as an argument (e.g. `f3(&mut *vm, ...)`): require a direct `f<id>` call in `observer_safe`.
+            let prefix = text[..i].trim_end();
+            let prefix = prefix
+                .strip_suffix("&mut *")
+                .or_else(|| prefix.strip_suffix("&mut "))
+                .or_else(|| prefix.strip_suffix("&*"))
+                .or_else(|| prefix.strip_suffix('&'))
+                .unwrap_or(prefix)
+                .trim_end();
+            let Some(before_paren) = prefix.strip_suffix('(') else {
+                return false;
+            };
+            let callee = before_paren.trim_end();
+            let start = callee
+                .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .map_or(0, |pos| pos + 1);
+            let callee = &callee[start..];
+            let Some(fid) = callee
+                .strip_prefix('f')
+                .and_then(|digits| digits.parse::<FuncId>().ok())
+            else {
+                return false;
+            };
+            if !observer_safe.contains(&fid) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Rewrites `vm.observe_miss_{raw,walk}(...)` inside an observer-invariant loop to test the
+/// hoisted `_obs` boolean and invoke the cold `*_active` helper.
+fn rewrite_observe_calls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut rest = text;
+    while !rest.is_empty() {
+        // Match `if <cond> == NIL { ... vm.observe_miss_{raw,walk}(...) ... }`.
+        if let Some(if_at) = find_if_nil_observe(rest) {
+            let (before, after_if) = rest.split_at(if_at);
+            let rewritten_before = wrap_standalone_observe(before);
+            out.push_str(&rewritten_before);
+            let open = after_if.find('{').expect("matched brace");
+            let close = closing(after_if, open).expect("balanced brace");
+            let cond = &after_if[3..open];
+            let block = after_if[open..=close]
+                .replace("vm.observe_miss_raw(", "vm.observe_miss_raw_active(")
+                .replace("vm.observe_miss_walk(", "vm.observe_miss_walk_active(");
+            out.push_str("if _obs && ");
+            out.push_str(cond);
+            out.push_str(&block);
+            rest = &after_if[close + 1..];
+        } else {
+            out.push_str(&wrap_standalone_observe(rest));
+            break;
+        }
+    }
+    out
+}
+
+fn is_only_observe_block(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.contains('\n') {
+        return false;
+    }
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    if let Some(rest) = body
+        .strip_prefix("vm.observe_miss_raw(")
+        .or_else(|| body.strip_prefix("vm.observe_miss_walk("))
+    {
+        let open = body.len() - rest.len() - 1;
+        return closing(body, open) == Some(body.len() - 1);
+    }
+    if body.starts_with('{') && closing(body, 0) == Some(body.len() - 1) {
+        return body.contains("let r = vm.observe_miss_walk(");
+    }
+    false
+}
+
+fn find_if_nil_observe(text: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find("if ") {
+        let at = search_from + rel;
+        let boundary = at == 0 || !is_ident_byte(text.as_bytes()[at - 1]);
+        if boundary {
+            let tail = &text[at..];
+            if let Some(open) = tail.find('{')
+                && !tail[..open].contains('\n')
+                && tail[..open].trim_end().ends_with("== NIL")
+                && let Some(close) = closing(tail, open)
+                && is_only_observe_block(&tail[open + 1..close])
+            {
+                return Some(at);
+            }
+        }
+        search_from = at + 3;
+    }
+    None
+}
+
+fn wrap_standalone_observe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((at, needle, replacement)) = [
+        ("vm.observe_miss_raw(", "vm.observe_miss_raw_active("),
+        ("vm.observe_miss_walk(", "vm.observe_miss_walk_active("),
+    ]
+    .into_iter()
+    .filter_map(|(n, r)| rest.find(n).map(|at| (at, n, r)))
+    .min_by_key(|(at, _, _)| *at)
+    {
+        out.push_str(&rest[..at]);
+        let call = &rest[at..];
+        let open = needle.len() - 1;
+        let close = closing(call, open).expect("balanced observe call");
+        let after = &call[close + 1..];
+        let (semi, advance) = if after.starts_with(';') {
+            (";", close + 2)
+        } else {
+            ("", close + 1)
+        };
+        out.push_str("if _obs { ");
+        out.push_str(replacement);
+        out.push_str(&call[needle.len()..=close]);
+        out.push_str(" }");
+        out.push_str(semi);
+        rest = &call[advance..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,5 +1241,82 @@ mod tests {
         let held = held.unwrap_or_default();
         let named = "{ vm.s[4] = h1_s4; let r = vm.put(x1, x2, x3); h1_s4 = vm.s[4]; r }";
         assert!(held.contains(named), "{held}");
+    }
+
+    #[test]
+    fn observer_hoisting_preserves_user_if_nil_and_rejects_host_calls() {
+        let mut safe = HashSet::default();
+        safe.insert(3);
+
+        // User `if x == NIL { ... }` block with body statements must NOT be gated on `_obs`.
+        let user_if = "'l1: while t1 <= t2 {\nif x == NIL {\nacc = acc + 1;\nvm.observe_miss_raw(x0, Value(1));\n}\nif t6 == NIL { vm.observe_miss_walk(x0, Value(2)); }\nt1 += 1;\n}";
+        assert!(is_observer_invariant(user_if, &safe));
+        let rewritten = rewrite_observe_calls(user_if);
+        assert!(
+            rewritten.contains("\nif x == NIL {\nacc = acc + 1;\nif _obs { vm.observe_miss_raw_active(x0, Value(1)) };\n}"),
+            "user `if x == NIL` was wrongly gated:\n{rewritten}"
+        );
+        assert!(
+            rewritten
+                .contains("if _obs && t6 == NIL { vm.observe_miss_walk_active(x0, Value(2)); }"),
+            "single-line observe guard not fused:\n{rewritten}"
+        );
+        let let_expr =
+            "{ vm.s[0] = h1_s0; let r = vm.observe_miss_walk(x0, Value(2)); h1_s0 = vm.s[0]; r }";
+        let rewritten_let = rewrite_observe_calls(let_expr);
+        assert!(
+            rewritten_let
+                .contains("let r = if _obs { vm.observe_miss_walk_active(x0, Value(2)) };"),
+            "standalone let-bound observe must keep semicolon outside block:\n{rewritten_let}"
+        );
+
+        // Nested outlined inner loop inside an observer-invariant outer loop must bind its own `_obs`.
+        let outer_stmt = "\
+let mut t1: i64 = 1_i64;\n\
+let t2: i64 = 100_i64;\n\
+let mut t3: i64 = 1_i64;\n\
+let t4: i64 = 100_i64;\n\
+'l1: while t1 <= t2 {\n\
+let x1: Value = vm.tables[x0.at()].get_int(t1, vm.seed);\n\
+'l2: while t3 <= t4 {\n\
+let t5: Value = vm.tables[x1.at()].get_int(t3, vm.seed);\n\
+if t5 == NIL { vm.observe_miss_raw(x1, Value(1)); }\n\
+t3 += 1_i64;\n\
+}\n\
+if x1 == NIL { vm.observe_miss_raw(x0, Value(2)); }\n\
+t1 += 1_i64;\n\
+}\n";
+        let stmts = vec![outer_stmt.to_owned()];
+        let mut loops = Loops::new("f0", "vm: &mut Vm, x0: Value", &stmts, false, 0..0, &safe);
+        let out = loops.rewrite(&stmts[0]);
+        assert!(
+            out.contains("let _obs = vm.is_observing_reads();"),
+            "outer loop must bind `_obs`:\n{out}"
+        );
+        assert!(
+            loops.functions.contains("fn f0_l2(")
+                && loops
+                    .functions
+                    .contains("let _obs = vm.is_observing_reads();"),
+            "outlined inner loop must bind its own `_obs`:\n{}",
+            loops.functions
+        );
+
+        // Safe direct call `f3(&mut *vm, ...)` stays invariant; unsafe `f4`, `vm.tidy`, `vm.call`, `.await` do not.
+        assert!(is_observer_invariant(
+            "'l1: while t1 <= t2 { let _ = f3(&mut *vm, x0)?; vm.observe_miss_raw(x0, Value(1)); }",
+            &safe
+        ));
+        for unsafe_loop in [
+            "'l1: while t1 <= t2 { let _ = f4(&mut *vm, x0)?; vm.observe_miss_raw(x0, Value(1)); }",
+            "'l1: while t1 <= t2 { if vm.debt > 0 { vm.tidy(&[])?; } vm.observe_miss_raw(x0, Value(1)); }",
+            "'l1: while t1 <= t2 { vm.index_slow(x0, Value(1), &S[0])?; vm.observe_miss_raw(x0, Value(1)); }",
+            "'l1: while t1 <= t2 { async_rt::nested(&cx, f, a).await?; vm.observe_miss_raw(x0, Value(1)); }",
+        ] {
+            assert!(
+                !is_observer_invariant(unsafe_loop, &safe),
+                "must NOT treat loop as observer-invariant: {unsafe_loop}"
+            );
+        }
     }
 }
