@@ -75,6 +75,8 @@ pub struct Lexer<'a> {
     pub start: usize,
     /// The longest string literal or identifier the lexer may build, in bytes.
     max_string: usize,
+    /// Peak byte length of any identifier or string literal scanned so far.
+    pub max_string_seen: usize,
 }
 
 fn keyword(name: &[u8]) -> Option<Token> {
@@ -130,6 +132,7 @@ impl<'a> Lexer<'a> {
             line: 1,
             start: at,
             max_string,
+            max_string_seen: 0,
         }
     }
 
@@ -223,6 +226,7 @@ impl<'a> Lexer<'a> {
                     if name.len() > self.max_string {
                         return Err(self.error("string too long"));
                     }
+                    self.max_string_seen = self.max_string_seen.max(name.len());
                     return Ok(keyword(name).unwrap_or_else(|| Token::Name(name.into())));
                 }
                 _ => return self.symbol(),
@@ -302,6 +306,7 @@ impl<'a> Lexer<'a> {
                 && self.peek_at(1 + level) == b']'
             {
                 self.at += level + 2;
+                self.max_string_seen = self.max_string_seen.max(out.len());
                 return Ok(out);
             }
             if c == b'\n' || c == b'\r' {
@@ -335,6 +340,7 @@ impl<'a> Lexer<'a> {
             match c {
                 c if c == quote => {
                     self.at += 1;
+                    self.max_string_seen = self.max_string_seen.max(out.len());
                     return Ok(out);
                 }
                 b'\n' | b'\r' => return Err(self.error("unfinished string")),

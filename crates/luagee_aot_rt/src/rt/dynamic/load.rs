@@ -15,7 +15,7 @@ use super::super::lib::{self, LOADED as MODULES, LOADERS};
 use super::super::share::Shared;
 use super::super::{Func, NIL, Site, Text, UserData, Value, Vm};
 use super::compile::compile;
-use super::{Fault, Loaded, Loader, run};
+use super::{Fault, Loaded, Loader, Validated, run};
 
 /// How large the unit of a source gets: most instructions take no more than half of what the part of the tree they are
 /// made of is counted as. Functions, loops and the ends of assignments have more to them than is written there.
@@ -120,6 +120,26 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
     let globals = vm.environment().at() as u32;
     let f = run::function(value, slot, 0, Vec::new(), globals);
     Ok(Ok(vm.new_func(f)))
+}
+
+/// Validates `source` against the runtime's current syntax/compile limits without building a
+/// dynamic `Unit` or spending script fuel.
+pub(super) fn validate(vm: &mut Vm, source: &[u8], chunk: &str) -> R<Validated> {
+    let limits = vm.x.limits.with_memory(vm.memory_left());
+    let mut endless = luagee_core::Fuel {
+        left: u64::MAX,
+        limit: Limit::FuelPerCall,
+    };
+    match parse_and_check(source, &limits, &mut endless) {
+        Ok(_) => Ok(Ok(())),
+        Err(CheckError::Limit(limit)) => Err(vm.end(limit)),
+        Err(err) => {
+            let (line, message) = err
+                .format_for_chunk(chunk)
+                .expect("non-limit error formats for chunk");
+            Ok(Err(Fault { line, message }))
+        }
+    }
 }
 
 /// The same for the program, which pays for it (`prepaid` already paid while reading pieces).

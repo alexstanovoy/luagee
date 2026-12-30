@@ -228,6 +228,14 @@ pub struct Chunk {
     pub proto: u32,
     /// Canonical load + parse fuel for compiling this chunk's source at runtime.
     pub compile_fuel: u64,
+    /// Peak upvalues captured by any function in this chunk.
+    pub max_upvalues: u8,
+    /// Source line of the first function in this chunk reaching `max_upvalues`.
+    pub upvalues_line: u32,
+    /// Peak parser nesting depth reached by this chunk.
+    pub max_syntax_depth: u32,
+    /// Peak identifier or string literal byte length in this chunk.
+    pub max_string: usize,
 }
 
 /// A module compiled with the program, for `require` calls that go through the library or dynamic loader.

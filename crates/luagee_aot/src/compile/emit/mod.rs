@@ -2548,9 +2548,13 @@ impl Emit<'_, '_> {
             let own_chunk = &flow.hir.chunks[flow.hir.funcs[f].chunk];
             let text = own_chunk.fingerprint;
             let compile_fuel = own_chunk.compile_fuel;
+            let max_upvalues = own_chunk.max_upvalues;
+            let upvalues_line = own_chunk.upvalues_line;
+            let max_syntax_depth = own_chunk.max_syntax_depth;
+            let max_string = own_chunk.max_string;
             let entries = self.entries(f).replacen(", ", ", quick: ", 1);
             format!(
-                "Chunk {{ name: {name:?}, text: {text:#x}, entry: {entries}, proto: {f}, compile_fuel: {compile_fuel} }},\n"
+                "Chunk {{ name: {name:?}, text: {text:#x}, entry: {entries}, proto: {f}, compile_fuel: {compile_fuel}, max_upvalues: {max_upvalues}, upvalues_line: {upvalues_line}, max_syntax_depth: {max_syntax_depth}, max_string: {max_string} }},\n"
             )
         };
         let shown = |f: FuncId| &flow.hir.chunks[flow.hir.funcs[f].chunk].shown;
@@ -2649,7 +2653,7 @@ impl Emit<'_, '_> {
         let string_gives: Vec<String> = flow.string_gives().into_iter().map(bytes).collect();
         writeln!(
             out,
-            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\nall_traced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\norders: &[{orders}],\norder_caps: &[{order_caps}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nchanges_strings: {},\nstring_gives: &[{}],\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
+            "pub static PROGRAM: Program = Program {{\nopen,\nmain: e{},\nmain_index: {},\nchunks: &[\n{chunks}],\ntraced: {},\nall_traced: {},\ncounts: {},\ntexts: Texts {{ bytes: {}, ends: &[0, {}] }},\nstrings: {},\nprotos: &[\n{protos}],\nlayouts: &[{layouts}],\norders: &[{orders}],\norder_caps: &[{order_caps}],\nglobal_layout: {},\nfirst_global: {},\ngives_globals: {},\nchanges_strings: {},\nstring_gives: &[{}],\nloading: {loading},\nfiles: &[\n{files}],\nmodules: &[{}],\nstatics: {},\nints: {},\ntables: {},\npinned_tables: {},\nfuncs: {},\npinned_funcs: {},\nonce: &[\n{once}],\nlimits: Limits::DEFAULT.with_memory({}).with_string_length({}).with_syntax_depth({}).with_function_upvalues({}).with_math_mode(MathMode::{:?}){loads},\n}};\n",
             flow.main,
             plan.funcs[flow.main].index.unwrap_or(0),
             self.traced() || flow.strangers.is_some(),
@@ -2672,6 +2676,8 @@ impl Emit<'_, '_> {
             plan.objects.pinned,
             limits.memory,
             limits.string_length,
+            flow.hir.limits.syntax_depth,
+            flow.hir.limits.function_upvalues,
             limits.math_mode
         )
         .ok();

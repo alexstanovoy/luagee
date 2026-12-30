@@ -159,6 +159,7 @@ struct Parser<'a, 'f, W: WorkSink> {
     ahead: Option<(Token, u32, &'a [u8])>,
     depth: u32,
     max_depth: u32,
+    max_depth_seen: u32,
     /// Bytes of tree the parser may still build.
     budget: usize,
     captures: CaptureTracker,
@@ -182,6 +183,10 @@ pub struct ParsedChunk {
     pub end_line: u32,
     /// How much of the budget the tree took.
     pub size: usize,
+    /// Peak parser nesting depth reached while parsing this chunk.
+    pub max_depth: u32,
+    /// Peak byte length of any identifier or string literal scanned in this chunk.
+    pub max_string: usize,
 }
 
 /// Parses a chunk and resolves the locals captured by nested functions.
@@ -218,6 +223,7 @@ pub fn parse_with_work<W: WorkSink>(
         ahead: None,
         depth: 0,
         max_depth,
+        max_depth_seen: 0,
         budget,
         captures: CaptureTracker::new(),
         work,
@@ -232,6 +238,8 @@ pub fn parse_with_work<W: WorkSink>(
         captured: parser.captures.into_modes(),
         end_line: parser.line,
         size: budget - parser.budget,
+        max_depth: parser.max_depth_seen,
+        max_string: parser.lexer.max_string_seen,
     })
 }
 
@@ -361,6 +369,9 @@ impl<W: WorkSink> Parser<'_, '_, W> {
 
     fn enter(&mut self) -> Parse<()> {
         self.depth += 1;
+        if self.depth > self.max_depth_seen {
+            self.max_depth_seen = self.depth;
+        }
         if self.depth > self.max_depth {
             return Err(ParseError::Syntax(SyntaxError {
                 line: self.depth_line(),

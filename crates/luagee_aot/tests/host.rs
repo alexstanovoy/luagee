@@ -3706,3 +3706,384 @@ fn hosted_observe_missing_reads_dual_engine_parity() {
         "host missing reads parity test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+fn upvalues_90_script() -> String {
+    let mut s = String::new();
+    for i in 1..=90 {
+        s.push_str(&format!("local v{i} = {i}\n"));
+    }
+    s.push_str("function SumUpvalues()\n  return v1");
+    for i in 2..=90 {
+        s.push_str(&format!(" + v{i}"));
+    }
+    s.push_str("\nend\n");
+    s
+}
+
+const LOAD_LIMITS_SMALL_SCRIPT: &str = r#"
+function SmallFn(x)
+  return x * 2
+end
+"#;
+
+const LOAD_LIMITS_NESTED_SCRIPT: &str = r#"
+function NestedFn()
+  return ((((((((((1 + 2))))))))))
+end
+"#;
+
+const LOAD_LIMITS_LONG_STR_SCRIPT: &str = r#"
+function LongStrFn()
+  return "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+end
+"#;
+
+const LOAD_LIMITS_PARITY_RUNNER: &str = r##"
+#![forbid(unsafe_code)]
+
+mod closed_prog;
+mod open_prog;
+
+const HASH: [u64; 2] = [0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa];
+
+const UPVALUES_90_SRC: &str = include_str!("scripts/upvalues90.lua");
+const SMALL_SRC: &str = include_str!("scripts/small.lua");
+const NESTED_SRC: &str = include_str!("scripts/nested.lua");
+const LONG_STR_SRC: &str = include_str!("scripts/longstr.lua");
+
+fn main() {
+    let run_interp = |limits: luagee::Limits, name: &str, src: &[u8]| {
+        let mut lua = luagee::Lua::new(
+            limits,
+            luagee::Keys {
+                hash: HASH,
+                random: 0,
+            },
+        )
+        .expect("interp");
+        lua.load(name, src).map(|_| ())
+    };
+
+    let run_open = |limits: luagee_aot_rt::host::Limits, name: &str, src: &[u8]| {
+        let mut lua = luagee_aot_rt::host::Lua::open(
+            &open_prog::PROGRAM,
+            limits,
+            luagee_aot_rt::host::Keys {
+                hash: HASH,
+                random: 0,
+            },
+        );
+        lua.set_stack_bytes(16 << 20);
+        lua.load(name, src).map(|_| ())
+    };
+
+    let run_closed = |limits: luagee_aot_rt::host::Limits, name: &str, src: &[u8]| {
+        let mut lua = luagee_aot_rt::host::Lua::open(
+            &closed_prog::PROGRAM,
+            limits,
+            luagee_aot_rt::host::Keys {
+                hash: HASH,
+                random: 0,
+            },
+        );
+        lua.set_stack_bytes(16 << 20);
+        lua.load(name, src).map(|_| ())
+    };
+
+    // 1. 90-upvalue precompiled chunk loaded with function_upvalues = 60 -> exact Err matching luagee!
+    let i_up60 = luagee::Limits::DEFAULT.with_function_upvalues(60);
+    let a_up60 = luagee_aot_rt::host::Limits::DEFAULT.with_function_upvalues(60);
+    let i_err = run_interp(i_up60, "upvalues90", UPVALUES_90_SRC.as_bytes())
+        .expect_err("interp must reject 90 upvalues under limit 60");
+    let o_err = run_open(a_up60, "upvalues90", UPVALUES_90_SRC.as_bytes())
+        .expect_err("open AOT must reject 90 upvalues under limit 60");
+    let c_err = run_closed(a_up60, "upvalues90", UPVALUES_90_SRC.as_bytes())
+        .expect_err("closed AOT must reject 90 upvalues under limit 60");
+    assert_eq!(o_err, i_err, "open AOT 90-upvalue error must match luagee exactly");
+    assert!(
+        matches!(&c_err, luagee_aot_rt::host::Error::Syntax { message, .. } if message.contains("has more than 60 upvalues")),
+        "closed AOT 90-upvalue error unexpected: {c_err:?}"
+    );
+
+    // 2. Same 90-upvalue chunk succeeds under function_upvalues = 120 with exact output, fuel, and zero deopts!
+    let i_up120 = luagee::Limits::DEFAULT.with_function_upvalues(120);
+    let a_up120 = luagee_aot_rt::host::Limits::DEFAULT.with_function_upvalues(120);
+    let mut i_lua = luagee::Lua::new(
+        i_up120,
+        luagee::Keys { hash: HASH, random: 0 },
+    )
+    .expect("interp 120");
+    let i_ch = i_lua.load("upvalues90", UPVALUES_90_SRC.as_bytes()).expect("i load");
+    i_lua.call(i_ch, &[]).expect("i run");
+    let i_fn = i_lua.global("SumUpvalues").expect("i fn");
+    i_lua.begin_tick();
+    let i_before = i_lua.tick_fuel_left();
+    let i_out = i_lua.call(i_fn, &[]).expect("i call");
+    let i_spent = i_before - i_lua.tick_fuel_left();
+    assert_eq!(i_out, vec![luagee::Value::Number(4095.0)]);
+
+    let mut o_lua = luagee_aot_rt::host::Lua::open(
+        &open_prog::PROGRAM,
+        a_up120,
+        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+    );
+    o_lua.set_stack_bytes(16 << 20);
+    o_lua.explain(true);
+    let o_ch = o_lua.load("upvalues90", UPVALUES_90_SRC.as_bytes()).expect("o load");
+    o_lua.call(o_ch, &[]).expect("o run");
+    let o_fn = o_lua.global("SumUpvalues").expect("o fn");
+    o_lua.begin_tick();
+    let o_before = o_lua.tick_fuel_left();
+    let o_out = o_lua.call(o_fn, &[]).expect("o call");
+    let o_spent = o_before - o_lua.tick_fuel_left();
+    assert_eq!(o_out, vec![luagee_aot_rt::host::Value::Number(4095.0)]);
+    assert_eq!(o_spent, i_spent);
+    assert!(o_lua.explained().is_empty(), "unexpected deopts: {:?}", o_lua.explained());
+
+    // 3. Valid small precompiled chunk still loads & runs compiled under tighter function_upvalues = 60!
+    let mut o_small = luagee_aot_rt::host::Lua::open(
+        &open_prog::PROGRAM,
+        a_up60,
+        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+    );
+    o_small.set_stack_bytes(16 << 20);
+    o_small.explain(true);
+    let sm = o_small.load("small", SMALL_SRC.as_bytes()).expect("small load under 60");
+    o_small.call(sm, &[]).expect("small run");
+    let sm_fn = o_small.global("SmallFn").expect("SmallFn");
+    let sm_out = o_small
+        .call(sm_fn, &[luagee_aot_rt::host::Value::Number(21.0)])
+        .expect("SmallFn");
+    assert_eq!(sm_out, vec![luagee_aot_rt::host::Value::Number(42.0)]);
+    assert!(o_small.explained().is_empty());
+
+    // 4. Tighter syntax_depth rejects deeply nested precompiled chunk with exact luagee Error!
+    let i_sd = luagee::Limits::DEFAULT.with_syntax_depth(5);
+    let a_sd = luagee_aot_rt::host::Limits::DEFAULT.with_syntax_depth(5);
+    let i_sd_err = run_interp(i_sd, "nested", NESTED_SRC.as_bytes()).expect_err("interp syntax_depth");
+    let o_sd_err = run_open(a_sd, "nested", NESTED_SRC.as_bytes()).expect_err("open syntax_depth");
+    let c_sd_err = run_closed(a_sd, "nested", NESTED_SRC.as_bytes()).expect_err("closed syntax_depth");
+    assert_eq!(o_sd_err, i_sd_err, "open syntax_depth mismatch");
+    assert!(
+        matches!(&c_sd_err, luagee_aot_rt::host::Error::Syntax { message, .. } if message.contains("syntax levels")),
+        "closed syntax_depth unexpected: {c_sd_err:?}"
+    );
+    // Simple chunk passes under syntax_depth = 5 in both open and closed!
+    run_open(a_sd, "small", SMALL_SRC.as_bytes()).expect("open small passes syntax_depth=5");
+    run_closed(a_sd, "small", SMALL_SRC.as_bytes()).expect("closed small passes syntax_depth=5");
+
+    // 5. Tighter string_length rejects long string literal AND long chunk name identically!
+    let i_sl = luagee::Limits::DEFAULT.with_string_length(32);
+    let a_sl = luagee_aot_rt::host::Limits::DEFAULT.with_string_length(32);
+    let i_sl_err = run_interp(i_sl, "longstr", LONG_STR_SRC.as_bytes()).expect_err("interp string_length");
+    let o_sl_err = run_open(a_sl, "longstr", LONG_STR_SRC.as_bytes()).expect_err("open string_length");
+    let c_sl_err = run_closed(a_sl, "longstr", LONG_STR_SRC.as_bytes()).expect_err("closed string_length");
+    assert_eq!(o_sl_err, i_sl_err, "open string_length mismatch");
+    assert!(
+        matches!(&c_sl_err, luagee_aot_rt::host::Error::Syntax { message, .. } if message.contains("string too long")),
+        "closed string_length unexpected: {c_sl_err:?}"
+    );
+    let long_name = "a".repeat(32); // '@' + 32 = 33 > 32
+    let i_cn_err = run_interp(i_sl, &long_name, b"return 1").expect_err("interp chunk name");
+    let o_cn_err = run_open(a_sl, &long_name, b"return 1").expect_err("open chunk name");
+    let c_cn_err = run_closed(a_sl, &long_name, b"return 1").expect_err("closed chunk name");
+    assert_eq!(o_cn_err, i_cn_err, "open chunk name error mismatch");
+    assert_eq!(c_cn_err, i_cn_err, "closed chunk name error mismatch");
+
+    // 6. module_size, scripts_size, and module_count enforced on precompiled chunks identically!
+    let i_ms = luagee::Limits::DEFAULT.with_module_size(10);
+    let a_ms = luagee_aot_rt::host::Limits::DEFAULT.with_module_size(10);
+    assert_eq!(
+        run_open(a_ms, "small", SMALL_SRC.as_bytes()),
+        run_interp(i_ms, "small", SMALL_SRC.as_bytes())
+    );
+    assert_eq!(
+        run_closed(a_ms, "small", SMALL_SRC.as_bytes()),
+        run_interp(i_ms, "small", SMALL_SRC.as_bytes())
+    );
+
+    let i_mc = luagee::Limits::DEFAULT.with_module_count(1);
+    let a_mc = luagee_aot_rt::host::Limits::DEFAULT.with_module_count(1);
+    let mut i_mc_lua = luagee::Lua::new(i_mc, luagee::Keys { hash: HASH, random: 0 }).expect("i_mc");
+    let mut o_mc_lua = luagee_aot_rt::host::Lua::open(
+        &open_prog::PROGRAM,
+        a_mc,
+        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+    );
+    let mut c_mc_lua = luagee_aot_rt::host::Lua::open(
+        &closed_prog::PROGRAM,
+        a_mc,
+        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+    );
+    i_mc_lua.load("small", SMALL_SRC.as_bytes()).expect("i 1st");
+    o_mc_lua.load("small", SMALL_SRC.as_bytes()).expect("o 1st");
+    c_mc_lua.load("small", SMALL_SRC.as_bytes()).expect("c 1st");
+    let i_mc_err = i_mc_lua.load("small", SMALL_SRC.as_bytes()).expect_err("i 2nd");
+    let o_mc_err = o_mc_lua.load("small", SMALL_SRC.as_bytes()).expect_err("o 2nd");
+    let c_mc_err = c_mc_lua.load("small", SMALL_SRC.as_bytes()).expect_err("c 2nd");
+    assert_eq!(o_mc_err, i_mc_err);
+    assert_eq!(c_mc_err, i_mc_err);
+
+    let i_ss = luagee::Limits::DEFAULT.with_scripts_size(SMALL_SRC.len());
+    let a_ss = luagee_aot_rt::host::Limits::DEFAULT.with_scripts_size(SMALL_SRC.len());
+    let mut i_ss_lua = luagee::Lua::new(i_ss, luagee::Keys { hash: HASH, random: 0 }).expect("i_ss");
+    let mut o_ss_lua = luagee_aot_rt::host::Lua::open(
+        &open_prog::PROGRAM,
+        a_ss,
+        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+    );
+    let mut c_ss_lua = luagee_aot_rt::host::Lua::open(
+        &closed_prog::PROGRAM,
+        a_ss,
+        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+    );
+    i_ss_lua.load("small", SMALL_SRC.as_bytes()).expect("i ss 1st");
+    o_ss_lua.load("small", SMALL_SRC.as_bytes()).expect("o ss 1st");
+    c_ss_lua.load("small", SMALL_SRC.as_bytes()).expect("c ss 1st");
+    assert_eq!(
+        o_ss_lua.load("small", SMALL_SRC.as_bytes()).expect_err("o ss 2nd"),
+        i_ss_lua.load("small", SMALL_SRC.as_bytes()).expect_err("i ss 2nd")
+    );
+    assert_eq!(
+        c_ss_lua.load("small", SMALL_SRC.as_bytes()).expect_err("c ss 2nd"),
+        luagee_aot_rt::host::Error::Limit(luagee_aot_rt::host::Limit::ScriptsSize)
+    );
+
+    println!("LOAD_LIMITS_PARITY_OK");
+}
+"##;
+
+#[test]
+fn hosted_load_enforces_runtime_compile_limits_on_precompiled_chunks() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_load_limits_parity");
+    let scripts_dir = folder.join("src/scripts");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(&scripts_dir).expect("create load limits parity dir");
+
+    let upvalues90 = upvalues_90_script();
+    for (file, content) in [
+        ("src/scripts/upvalues90.lua", upvalues90.as_str()),
+        ("src/scripts/small.lua", LOAD_LIMITS_SMALL_SCRIPT),
+        ("src/scripts/nested.lua", LOAD_LIMITS_NESTED_SCRIPT),
+        ("src/scripts/longstr.lua", LOAD_LIMITS_LONG_STR_SCRIPT),
+        ("src/main.rs", LOAD_LIMITS_PARITY_RUNNER),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write test source");
+        }
+    }
+
+    let entries = [
+        Entry {
+            source: Source {
+                name: b"@upvalues90".to_vec(),
+                text: upvalues90.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@small".to_vec(),
+                text: LOAD_LIMITS_SMALL_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@nested".to_vec(),
+                text: LOAD_LIMITS_NESTED_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@longstr".to_vec(),
+                text: LOAD_LIMITS_LONG_STR_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+    ];
+    let compile_limits = luagee_core::Limits::DEFAULT.with_function_upvalues(120);
+    let takes = vec![
+        "SumUpvalues".to_owned(),
+        "SmallFn".to_owned(),
+        "NestedFn".to_owned(),
+        "LongStrFn".to_owned(),
+    ];
+    let host_closed = Host {
+        limits: compile_limits,
+        takes: takes.clone(),
+        ..Host::default()
+    };
+    let host_open = Host {
+        loads_more: true,
+        limits: compile_limits,
+        takes,
+        ..Host::default()
+    };
+    let closed = compile_hosted(
+        &host_closed,
+        None,
+        &entries,
+        &mut Folders::default(),
+        &Options {
+            fuel: true,
+            closed: true,
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("closed load_limits program failed to compile: {e:#?}"));
+    let open = compile_hosted(
+        &host_open,
+        None,
+        &entries,
+        &mut Folders::default(),
+        &Options {
+            fuel: true,
+            open: true,
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open load_limits program failed to compile: {e:#?}"));
+
+    for (file, content) in [
+        ("src/closed_prog.rs", closed.text.as_str()),
+        ("src/open_prog.rs", open.text.as_str()),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write generated program");
+        }
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-load-limits-parity\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee = {{ path = {:?}, default-features = false }}\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"open\", \"fuel\", \"send\"] }}\n\n\
+         [profile.dev]\nopt-level = 1\ndebug = false\n",
+        own.join("../luagee"),
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_load_limits_parity"))
+        .output()
+        .expect("run load_limits parity binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("LOAD_LIMITS_PARITY_OK"),
+        "host load limits parity test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

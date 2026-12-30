@@ -988,6 +988,9 @@ impl Lua {
                 vm.spent(tidied)
             })?;
         }
+        if chunk.len().saturating_add(1) > self.limits.string_length {
+            return Err(runtime("string length overflow"));
+        }
         let text = rt::fingerprint(source);
         let program = self.vm.x.program;
         if let Some(found) = program
@@ -995,6 +998,92 @@ impl Lua {
             .iter()
             .find(|c| c.text == text && c.name == chunk)
         {
+            let saved_scripts = self.vm.x.loads.scripts_loaded;
+            let saved_modules = self.vm.x.loads.modules_loaded;
+            let next_scripts = match luagee_core::base::precheck_source(
+                source,
+                chunk,
+                &self.limits,
+                saved_scripts,
+                saved_modules,
+            ) {
+                Ok(next) => next,
+                Err(luagee_core::base::SourcePrecheckError::Bytecode(message)) => {
+                    return Err(Error::Syntax {
+                        chunk: chunk.to_owned(),
+                        line: 0,
+                        message,
+                    });
+                }
+                Err(luagee_core::base::SourcePrecheckError::Limit(limit)) => {
+                    return Err(Error::Limit(limit));
+                }
+            };
+            self.vm.x.loads.scripts_loaded = next_scripts;
+            self.vm.x.loads.modules_loaded = saved_modules + 1;
+
+            if let Some(loading) = program.loading {
+                let needs_check = found.max_upvalues > self.limits.function_upvalues
+                    || found.max_string > self.limits.string_length
+                    || found.max_syntax_depth > self.limits.syntax_depth
+                    || self.limits.syntax_depth < program.limits.syntax_depth;
+                if needs_check {
+                    let check = |lua: &mut Lua| {
+                        lua.gives(|vm| {
+                            let res = (loading.validate)(vm.vm, source, chunk);
+                            vm.spent(res)
+                        })
+                    };
+                    let validated = match check(self) {
+                        Err(Error::Limit(Limit::Memory)) => {
+                            self.vm.x.loads.scripts_loaded = saved_scripts;
+                            self.vm.x.loads.modules_loaded = saved_modules;
+                            self.gives(|vm| {
+                                let collected = vm.vm.collect_without_finalizers(&[]);
+                                vm.spent(collected)
+                            })?;
+                            self.vm.x.loads.scripts_loaded = next_scripts;
+                            self.vm.x.loads.modules_loaded = saved_modules + 1;
+                            check(self)
+                        }
+                        other => other,
+                    }?;
+                    if let Err(fault) = validated {
+                        return Err(Error::Syntax {
+                            chunk: chunk.to_owned(),
+                            line: fault.line,
+                            message: fault.message,
+                        });
+                    }
+                }
+            } else {
+                if found.max_string > self.limits.string_length {
+                    return Err(Error::Syntax {
+                        chunk: chunk.to_owned(),
+                        line: 1,
+                        message: format!("{chunk}:1: string too long"),
+                    });
+                }
+                if found.max_syntax_depth > self.limits.syntax_depth {
+                    return Err(Error::Syntax {
+                        chunk: chunk.to_owned(),
+                        line: 1,
+                        message: format!("{chunk}:1: chunk has too many syntax levels"),
+                    });
+                }
+                if found.max_upvalues > self.limits.function_upvalues {
+                    let line = found.upvalues_line;
+                    let max = self.limits.function_upvalues;
+                    return Err(Error::Syntax {
+                        chunk: chunk.to_owned(),
+                        line,
+                        message: format!(
+                            "{chunk}:{line}: function at line {line} has more than {max} upvalues"
+                        ),
+                    });
+                }
+            }
+
             let mut function = Func::new(found.entry, found.quick, found.proto);
             function.env = self.vm.environment().at() as u32;
             return Ok(self.vm.new_func(function).into());
