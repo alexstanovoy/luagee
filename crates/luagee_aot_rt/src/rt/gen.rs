@@ -68,9 +68,12 @@ impl Vm {
     #[inline]
     pub fn put_field(&mut self, t: Value, key: Value, hint: usize, value: Value) -> R<()> {
         if key != super::Tm::Mode.name() {
+            let watching = self.is_watching();
             let table = &mut self.tables[t.at()];
+            let track_revive = watching && table.has_slots() && value != NIL;
             if let Some(entry) = table.hash.get_mut(hint)
                 && entry.key == key
+                && !(track_revive && entry.value == NIL)
             {
                 entry.value = value;
                 return Ok(());

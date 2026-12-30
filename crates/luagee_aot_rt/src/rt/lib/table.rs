@@ -115,11 +115,7 @@ fn clone(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     if vm.t(t).has_slots() {
         for (key, value) in vm.ordered_entries(t) {
             if value != NIL {
-                if key.is_num() {
-                    vm.put_num(copy, key.f(), value)?;
-                } else {
-                    vm.put_hashed(copy, key, value)?;
-                }
+                vm.put_hashed(copy, key, value)?;
             }
         }
     } else {

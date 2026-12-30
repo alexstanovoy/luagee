@@ -95,8 +95,12 @@ impl Vm {
         if key == Tm::Mode.name() {
             return false;
         }
+        let watching = self.is_watching();
         let table = &mut self.tables[t.at()];
-        let there = |entry: &&mut Entry| entry.key == key && key != NIL;
+        let track_revive = watching && table.has_slots() && value != NIL;
+        let there = |entry: &&mut Entry| {
+            entry.key == key && key != NIL && !(track_revive && entry.value == NIL)
+        };
         let entry = table.hash.get_mut(place).filter(there);
         let found = entry.is_some();
         if let Some(entry) = entry {

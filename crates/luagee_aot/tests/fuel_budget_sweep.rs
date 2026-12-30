@@ -964,3 +964,147 @@ print(c)
         }
     }
 }
+
+#[test]
+fn slotted_table_clone_and_slot_scans_budget_sweep_parity() {
+    let cases: &[(&str, bool, &str)] = &[
+        (
+            "open_slotted_table_clone_repro",
+            false,
+            r#"
+local function run(code, ...) return assert(loadstring(code .. ' --' .. tostring(1)))(...) end
+local t = { f3 = 0 }
+run([[ local t = ... for i = 1, 5 do t['h' .. i] = i end for i = 1, 5 do t['h' .. i] = nil end t[4] = 'i' t[2] = 'j' t[1.5] = true ]], t)
+run([[ local t = ... local c = require('table.clone')(t) print(c[4], c.f3) ]], t)
+"#,
+        ),
+        (
+            "open_slotted_table_scans_after_order_compaction",
+            false,
+            r#"
+local function run(code, ...) return assert(loadstring(code .. ' --' .. tostring(1)))(...) end
+local t = { f3 = 0 }
+run([[ local t = ... for i = 1, 5 do t['h' .. i] = i end for i = 1, 5 do t['h' .. i] = nil end t[4] = 'i' t[2] = 'j' t[1.5] = true ]], t)
+run([[
+  local t = ...
+  local nkeys = require('table.nkeys')
+  local clone = require('table.clone')
+  local clear = require('table.clear')
+  local c = clone(t)
+  local n1 = nkeys(t)
+  local m1 = table.maxn(t)
+  t.h1 = 99
+  local c2 = clone(t)
+  local n2 = nkeys(t)
+  clear(t)
+  print(c[4], c[2], c[1.5], c.f3, n1, m1, c2.h1, n2, nkeys(t))
+]], t)
+"#,
+        ),
+        (
+            "closed_and_open_table_clone_after_hash_deletes",
+            true,
+            r#"
+local t = { f3 = 0 }
+for i = 1, 5 do t['h' .. i] = i end
+for i = 1, 5 do t['h' .. i] = nil end
+t[4] = 'i'
+t[2] = 'j'
+t[1.5] = true
+local clone = require('table.clone')
+local nkeys = require('table.nkeys')
+local c = clone(t)
+print(c[4], c[2], c[1.5], c.f3, nkeys(t), nkeys(c))
+"#,
+        ),
+    ];
+
+    let programs: Vec<Program> = cases
+        .iter()
+        .map(|(name, _, src)| Program {
+            name: (*name).to_owned(),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: format!("{name}.lua"),
+            text: src.as_bytes().to_vec(),
+        })
+        .collect();
+    let closed_programs: Vec<Program> = cases
+        .iter()
+        .zip(&programs)
+        .filter(|((_, closed_capable, _), _)| *closed_capable)
+        .map(|(_, prog)| prog.clone())
+        .collect();
+
+    let closed_opts = Options {
+        fuel: true,
+        closed: true,
+        ..Options::default()
+    };
+    let open_opts = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let closed_batch = Batch::build("slotted_clone_closed", &closed_programs, &closed_opts);
+    let open_batch = Batch::build("slotted_clone_open", &programs, &open_opts);
+    let left_batch = Batch::build_left("slotted_clone_left", &programs, &open_opts);
+
+    for ((name, closed_capable, _), program) in cases.iter().zip(&programs) {
+        let (interp_end, exact_cost) = program.interpret_counting_with_hash(INTERP_SEEDS[0]);
+        assert_eq!(
+            interp_end.error, None,
+            "{name}: interpreter failed: {:?}",
+            interp_end.error
+        );
+        assert!(exact_cost > 0, "{name}: expected non-zero fuel cost");
+
+        let budgets: Vec<u64> = (0..=exact_cost).collect();
+        let failures: Vec<String> = support::each(&budgets, |&budget| {
+            let lim = budget.to_string();
+            let env_plain = [("LUAGEE_AOT_FUEL", lim.as_str())];
+            let env_left = [("LUAGEE_AOT_FUEL", lim.as_str()), ("LUAGEE_AOT_LEAVE", "1")];
+
+            let (i_end, i_spent) = program.interpret_with_fuel_budget(budget);
+            let expect_ok = budget == exact_cost;
+            let mut runs = Vec::with_capacity(3);
+            if *closed_capable {
+                let (end, spent) = closed_batch.run_counting(program, &env_plain);
+                runs.push(("closed", end, spent));
+            }
+            let (o_end, o_spent) = open_batch.run_counting(program, &env_plain);
+            runs.push(("open", o_end, o_spent));
+            let (l_end, l_spent) = left_batch.run_counting(program, &env_left);
+            runs.push(("left", l_end, l_spent));
+
+            for (label, end, spent) in runs {
+                let status_matches = if expect_ok {
+                    end.error.is_none()
+                } else {
+                    end.error.as_deref() == Some("out of fuel")
+                };
+                if !status_matches || end.printed != i_end.printed || spent != i_spent {
+                    return Some(format!(
+                        "{name} b={budget}/{exact_cost} {label}: interp=({:?},{:?},{i_spent}) vs {label}=({:?},{:?},{spent})",
+                        i_end.error, i_end.printed, end.error, end.printed
+                    ));
+                }
+            }
+            None
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+
+        assert!(
+            failures.is_empty(),
+            "{name} budget sweep mismatches ({} total, first 10):\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+}

@@ -635,13 +635,6 @@ impl OrderState {
         }
     }
 
-    fn len(&self) -> usize {
-        match self {
-            Self::Compact(c) => c.len as usize,
-            Self::Large(l) => l.entries.len(),
-        }
-    }
-
     fn ensure_large(&mut self, seed: u64) -> &mut TableOrder {
         if let Self::Compact(c) = *self {
             *self = Self::Large(Box::new(c.to_large(seed)));
@@ -2332,12 +2325,7 @@ impl Vm {
         if !table.has_slots() {
             return table.slots();
         }
-        let ordered = if table.has_custom_order() {
-            self.x.orders.get(t.at()).map_or(0, OrderState::len)
-        } else {
-            table.order_prefix()
-        };
-        table.arr.len() + ordered.max(table.hash_len as usize)
+        table.arr.len() + self.slotted_entries(t).len()
     }
 
     /// Resolves a slotted table's non-array order once for traversal.
