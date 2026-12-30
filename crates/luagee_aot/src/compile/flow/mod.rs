@@ -97,7 +97,7 @@ impl Owner {
                 Owner::User => tags |= ty::USER,
             }
         }
-        let mut ty = Ty::objs(objs);
+        let mut ty = Ty::of_set(Set::of(objs));
         ty.tags |= tags;
         ty
     }
@@ -388,7 +388,7 @@ pub struct Flow<'a> {
     /// Places with too many classes.
     crowded: BTreeSet<LocId>,
     /// What sets of objects are now that some classes were united.
-    renamed: HashMap<u32, Option<Set>>,
+    renamed: HashMap<u32, Set>,
     united: bool,
     queued: Vec<bool>,
     pub main: FuncId,
@@ -994,29 +994,14 @@ impl<'a> Flow<'a> {
     fn current(&mut self, ty: &Ty) -> Ty {
         let mut ty = ty.clone();
         if let (Some(set), true) = (&ty.objs, self.united) {
-            ty.objs = match self.renamed.get(&set.id()) {
+            ty.objs = Some(match self.renamed.get(&set.id()) {
                 Some(known) => known.clone(),
                 None => {
-                    let renamed = if set
-                        .tables()
-                        .iter()
-                        .any(|&o| self.classes[o as ClassId].merged.is_some())
-                    {
-                        let left = |o: &Obj| {
-                            if *o < FUNCTION {
-                                self.class(*o as ClassId) as Obj
-                            } else {
-                                *o
-                            }
-                        };
-                        Set::of(set.items().iter().map(left).collect())
-                    } else {
-                        Some(set.clone())
-                    };
+                    let renamed = set.with_tables(|c| self.class(c as ClassId) as Obj);
                     self.renamed.insert(set.id(), renamed.clone());
                     renamed
                 }
-            };
+            });
         }
         ty
     }
@@ -1318,10 +1303,10 @@ impl<'a> Flow<'a> {
             }
             let own = self.find_field(m, b"__gc").into_iter();
             for loc in own.chain([self.classes[m].named]) {
-                let functions = self.locs[loc].ty.functions().iter();
+                let functions = self.locs[loc].ty.each_function();
                 found.extend(
                     functions
-                        .filter(|f| **f < BUILTIN)
+                        .take_while(|f| *f < BUILTIN)
                         .map(|f| (f - FUNCTION) as FuncId),
                 );
             }
@@ -1704,7 +1689,7 @@ impl<'a> Flow<'a> {
             .filter(|&f| self.infos[f].reached)
             .map(|f| FUNCTION + f as Obj)
             .collect();
-        self.join(self.running, &Ty::objs(reached));
+        self.join(self.running, &Ty::of_set(Set::of(reached)));
         self.read(self.running)
     }
 
@@ -1724,13 +1709,13 @@ impl<'a> Flow<'a> {
         if let Some(given) = self.call_strange(callee, args, site, escapes) {
             return given;
         }
-        if callee.functions().last().is_some_and(|f| *f >= HOST) {
+        if callee.each_of_host().next().is_some() {
             self.host_calls.insert(site);
         }
         // `pcall` of anything calls `pcall` of anything: such calls are all the same one, made by a function of its own.
-        let library = callee.builtins().len();
+        let library = callee.each_builtin().count();
         let own = library == 0 && !callee.has(INDEXED);
-        let kinds = callee.objects().len()
+        let kinds = callee.count_objects()
             + usize::from(callee.has(STR))
             + usize::from(callee.has(ty::USER));
         let followed = match self.within {
@@ -1745,7 +1730,7 @@ impl<'a> Flow<'a> {
         let mut given = args.clone();
         given.vals.insert(0, callee.clone());
         given.min += 1;
-        if callee.builtins().iter().any(|f| builtins::is_loader(*f)) {
+        if callee.each_builtin().any(builtins::is_loader) {
             self.doubt(
                 site,
                 "a loader among the functions another function may call",
@@ -1764,7 +1749,7 @@ impl<'a> Flow<'a> {
         tail: bool,
     ) -> Many {
         let mut results: Vec<Many> = Vec::new();
-        let functions = callee.functions().to_vec();
+        let functions: Vec<Obj> = callee.each_function().collect();
         for &function in &functions {
             results.extend(if function >= HOST {
                 Some(self.call_host(function, args, site))
@@ -2168,7 +2153,7 @@ impl<'a> Flow<'a> {
                     Some(outcome),
                 ) = (&values[..], self.outcome.take())
                     && self.types[callee.id]
-                        .single()
+                        .sole()
                         .is_some_and(builtins::is_protected)
                 {
                     self.keep_outcome(vars, &outcome);
@@ -2484,8 +2469,8 @@ impl<'a> Flow<'a> {
         types[0] = types[0].without(NIL);
         self.many.insert(site, results);
         let around = self.listings.len();
-        let pairs = step.single() == Some(builtins::builtin("_G", "next"));
-        let items = step.single() == Some(builtins::builtin("", "ipairs_aux"));
+        let pairs = step.sole() == Some(builtins::builtin("_G", "next"));
+        let items = step.sole() == Some(builtins::builtin("", "ipairs_aux"));
         if let (true, Some(value)) = (pairs || items, types.get_mut(1)) {
             // Only the end gives a nil value, with a nil key.
             *value = value.without(NIL);
@@ -2630,7 +2615,7 @@ impl<'a> Flow<'a> {
         else {
             return None;
         };
-        (self.types[callee.id].single() == Some(builtins::builtin("_G", "type"))).then_some(var)
+        (self.types[callee.id].sole() == Some(builtins::builtin("_G", "type"))).then_some(var)
     }
 
     // --- expressions ----------------------------------------------------------------------------------------

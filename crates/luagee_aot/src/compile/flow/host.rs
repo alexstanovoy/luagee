@@ -243,9 +243,8 @@ impl Flow<'_> {
         let mut exported = vec![self.loads_more(); self.hir.funcs.len()];
         if let Some(outside) = &self.outside {
             let held = &self.locs[outside.held].ty;
-            held.functions()
-                .iter()
-                .filter(|f| **f < BUILTIN)
+            held.each_function()
+                .take_while(|f| *f < BUILTIN)
                 .for_each(|f| exported[(f - FUNCTION) as FuncId] = true);
         }
         self.loadable().into_iter().for_each(|f| exported[f] = true);
@@ -465,7 +464,7 @@ impl Flow<'_> {
         let all = self.read(held).or(&self.read(self.classes[class].all));
         self.join(held, &all);
         let given = Many::any(self.read(given));
-        for f in all.functions().iter().filter(|f| **f < BUILTIN) {
+        for f in all.each_function().take_while(|f| *f < BUILTIN) {
             let results = self
                 .call_function((f - FUNCTION) as FuncId, &given, usize::MAX, true)
                 .unwrap_or_default();
@@ -485,8 +484,8 @@ impl Flow<'_> {
             if let Some(objs) = &written.objs {
                 let mut changed = false;
                 let mut saw_host_fn = false;
-                let mut kept = Vec::with_capacity(objs.items().len());
-                for &o in objs.items() {
+                let mut kept = Vec::with_capacity(objs.len());
+                for o in objs.iter() {
                     if o >= FUNCTION && (is_level(o) || is_loader(o)) {
                         changed = true;
                     } else if o >= HOST {
@@ -501,11 +500,7 @@ impl Flow<'_> {
                 }
                 if changed {
                     string_written.objs = Set::of(kept);
-                    if string_written
-                        .objs
-                        .as_ref()
-                        .is_none_or(|s| s.functions().is_empty())
-                    {
+                    if string_written.each_function().next().is_none() {
                         string_written.tags &= !FUNC;
                     } else {
                         string_written.tags |= FUNC;

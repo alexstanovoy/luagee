@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, VarId};
 use super::super::map::{HashMap, HashSet};
+use super::super::set::Set;
 use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
 use super::builtins::gives_code;
 use super::host::Given;
@@ -41,8 +42,8 @@ pub struct Strangers {
     /// The functions of the sources each call of a loader was ever known to be given.
     loaded: BTreeMap<usize, BTreeSet<FuncId>>,
     /// The tables and functions the program hands them, by itself.
-    handed: BTreeSet<Obj>,
-    /// Sets already handed over in this pass, by `Set::id`.
+    handed: Option<Set>,
+    /// The sets already handed over in this pass, by `Set::id`.
     handed_sets: HashSet<u32>,
     /// Cached `familiar` results by `Set::id`.
     familiar: HashMap<u32, Ty>,
@@ -98,7 +99,7 @@ impl Flow<'_> {
             stores: HashSet::default(),
             untold: HashSet::default(),
             loaded: BTreeMap::new(),
-            handed: BTreeSet::new(),
+            handed: None,
             handed_sets: HashSet::default(),
             familiar: HashMap::default(),
             known: BTreeSet::new(),
@@ -136,7 +137,7 @@ impl Flow<'_> {
             strangers.creations.clear();
             strangers.stores.clear();
             strangers.untold.clear();
-            strangers.handed.clear();
+            strangers.handed = None;
             strangers.handed_sets.clear();
         }
         if let Some(environment) = self.strangers.as_ref().map(|s| s.environment) {
@@ -170,18 +171,7 @@ impl Flow<'_> {
         let (Some(strangers), Some(objs)) = (&self.strangers, &ty.objs) else {
             return false;
         };
-        if objs
-            .tables()
-            .binary_search(&(strangers.class as Obj))
-            .is_ok()
-        {
-            return true;
-        }
-        objs.functions()
-            .iter()
-            .rev()
-            .take_while(|o| **o >= HOST)
-            .any(|o| self.is_strangers(*o))
+        objs.contains(strangers.class as Obj) || ty.each_of_host().any(|o| self.is_strangers(o))
     }
 
     /// Whether an object stands for those of strangers. What some functions of a host do is known.
@@ -244,7 +234,10 @@ impl Flow<'_> {
         if let (Some(strangers), Some(objs)) = (&mut self.strangers, &ty.objs)
             && strangers.handed_sets.insert(objs.id())
         {
-            strangers.handed.extend(objs.items());
+            strangers.handed = Some(match &strangers.handed {
+                Some(before) => before.union(objs),
+                None => objs.clone(),
+            });
         }
     }
 
@@ -416,13 +409,8 @@ impl Flow<'_> {
         let result = if !self.may_be_strange(ty) {
             ty.keep(ty::TABLE | ty::FUNC)
         } else {
-            let left: Vec<Obj> = objs
-                .items()
-                .iter()
-                .copied()
-                .filter(|o| !self.is_strangers(*o))
-                .collect();
-            Ty::objs(left)
+            let left = objs.iter().filter(|o| !self.is_strangers(*o));
+            Ty::of_set(Set::of(left.collect()))
         };
         if let Some(strangers) = &mut self.strangers {
             strangers.familiar.insert(id, result.clone());
@@ -445,7 +433,7 @@ impl Flow<'_> {
     /// Walks the call that a protected one makes of `function`.
     pub(super) fn trying(&mut self, function: &Ty, walk: impl FnOnce(&mut Self) -> Many) -> Many {
         if let Some(strangers) = &mut self.strangers {
-            strangers.tries = function.single() == Some(super::builtins::builtin("_G", "require"));
+            strangers.tries = function.sole() == Some(super::builtins::builtin("_G", "require"));
         }
         let given = walk(self);
         self.is_tried();
@@ -481,7 +469,7 @@ impl Flow<'_> {
             .flatten()
             .map(|f| FUNCTION + *f as Obj)
             .collect();
-        Many::one(Ty::objs(objs))
+        Many::one(Ty::of_set(Set::of(objs)))
     }
 
     /// Walks a call that may ask for something only a run can tell: then it gives anything besides, or code nobody knows
@@ -536,10 +524,10 @@ impl Flow<'_> {
             return false;
         };
         let mut known = strangers.known.clone();
-        let mut next: Vec<Obj> = strangers.handed.iter().copied().collect();
+        let mut next: Vec<Obj> = strangers.handed.iter().flat_map(Set::iter).collect();
         next.extend((GLOBALS..lib::TABLES).map(|c| c as Obj));
         for loc in [self.thrown, self.into, self.out] {
-            next.extend(self.locs[loc].ty.objects());
+            next.extend(self.locs[loc].ty.each_object());
         }
         next.extend(known.iter());
         let mut met: BTreeSet<Obj> = BTreeSet::new();
@@ -551,7 +539,7 @@ impl Flow<'_> {
             };
             if met.insert(o) {
                 for loc in self.leading_from(o) {
-                    next.extend(self.locs[loc].ty.objects());
+                    next.extend(self.locs[loc].ty.each_object());
                 }
             }
         }
@@ -807,19 +795,15 @@ impl Flow<'_> {
         for name in takes {
             for table in &globals {
                 let loc = self.field(*table, &Name::from(name.as_bytes()));
-                for f in self.read(loc).functions().to_vec() {
-                    if f < BUILTIN {
-                        self.call_from_outside((f - FUNCTION) as FuncId, &any);
-                    }
+                for f in self.read(loc).each_function().take_while(|f| *f < BUILTIN) {
+                    self.call_from_outside((f - FUNCTION) as FuncId, &any);
                 }
             }
         }
         let varying = self.strangers.iter().flat_map(|s| s.varying.clone());
         for loc in varying.collect::<Vec<_>>() {
-            for f in self.read(loc).functions().to_vec() {
-                if f < BUILTIN {
-                    self.call_from_outside((f - FUNCTION) as FuncId, &any);
-                }
+            for f in self.read(loc).each_function().take_while(|f| *f < BUILTIN) {
+                self.call_from_outside((f - FUNCTION) as FuncId, &any);
             }
         }
     }
@@ -902,7 +886,6 @@ mod tests {
     fn familiar_and_known_sources_intern_at_most_one_set_on_large_inputs() {
         use super::super::super::Folders;
         use super::super::super::hir::Hir;
-        use super::super::super::set::Set;
 
         Set::forget();
         let mut hir = Hir::default();

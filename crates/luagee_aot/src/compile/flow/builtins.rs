@@ -129,21 +129,17 @@ impl Flow<'_> {
     ) -> Many {
         let told = given.clone();
         let walk = |flow: &mut Self| Some(flow.known_call(e, f, args, given, tail));
-        let result = self.telling(f.single(), &told, e.id, walk);
+        let result = self.telling(f.sole(), &told, e.id, walk);
         result.unwrap_or_default()
     }
 
     fn known_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many, tail: bool) -> Many {
-        if f.builtins().iter().any(|f| is_loader(*f) || is_level(*f)) && self.is_vouched(e, args) {
+        if f.each_builtin().any(|f| is_loader(f) || is_level(f)) && self.is_vouched(e, args) {
             self.unreached.insert(e.id);
             return Many::one(Ty::BOTTOM);
         }
         // A loader that may be nil is still that loader, or an error.
-        let only = f
-            .functions()
-            .first()
-            .copied()
-            .filter(|_| f.objects().len() == 1);
+        let only = f.each_function().next().filter(|_| f.count_objects() == 1);
         match only.and_then(|f| self.host_function(f)) {
             Some(host::Given::Require) => return self.require(e, args, &given),
             Some(host::Given::DoFile) => return self.load_file(e, "dofile", args, &given),
@@ -152,8 +148,8 @@ impl Flow<'_> {
         let Some(function) = only.filter(|f| (BUILTIN..HOST).contains(f)) else {
             // `require` by value shows its names as well as any call does.
             let require = builtin("_G", "require");
-            let loader = f.builtins().iter().any(|f| is_loader(*f) && *f != require);
-            if loader || (!given.get(0).has(FUNC) && f.builtins().iter().any(|f| is_level(*f))) {
+            let loader = f.each_builtin().any(|f| is_loader(f) && f != require);
+            if loader || (!given.get(0).has(FUNC) && f.each_builtin().any(is_level)) {
                 let what = if loader {
                     "a loader"
                 } else {
@@ -459,7 +455,7 @@ impl Flow<'_> {
         let loading = builtin("", "loading");
         let loaded_raw = self.own_field(lib::LOADED.at(), name, site);
         let loaded = loaded_raw.without_obj(loading).when(true);
-        if !loaded_raw.has(NIL | FALSE) && !loaded_raw.functions().contains(&loading) {
+        if !loaded_raw.has(NIL | FALSE) && !loaded_raw.has_function(loading) {
             return loaded;
         }
         let mut result = loaded.clone();
@@ -478,9 +474,8 @@ impl Flow<'_> {
             .ok()
             .and_then(|s| lib::function("preload", s))
             .map(|f| BUILTIN + f.at() as Obj);
-        let only_builtin_preload = builtin_loader.is_some()
-            && preloaded.only(FUNC)
-            && preloaded.single() == builtin_loader;
+        let only_builtin_preload =
+            builtin_loader.is_some() && preloaded.only(FUNC) && preloaded.sole() == builtin_loader;
         let has_preload = preloaded.has(FUNC);
         if has_preload {
             if !only_builtin_preload || self.strangers.is_some() {
@@ -600,7 +595,7 @@ impl Flow<'_> {
             return true;
         }
         self.locs.iter().any(|l| {
-            l.ty.functions().iter().any(|&f| {
+            l.ty.each_builtin().any(|f| {
                 matches!(
                     f.checked_sub(BUILTIN)
                         .and_then(|i| lib::describe(Value::func(i))),
@@ -631,7 +626,7 @@ impl Flow<'_> {
         }
         let loading = builtin("", "loading");
         let loaded_raw = self.own_field(loaded, name, site);
-        if loaded_raw.functions().contains(&loading) {
+        if loaded_raw.has_function(loading) {
             return false;
         }
         if !loaded_raw.is_bottom() && !loaded_raw.has(NIL | FALSE) {
@@ -654,7 +649,7 @@ impl Flow<'_> {
             return false;
         }
         let preloaded = self.own_field(preload_c, name, site);
-        preloaded.only(FUNC) && preloaded.single() == Some(builtin_loader)
+        preloaded.only(FUNC) && preloaded.sole() == Some(builtin_loader)
     }
 
     fn read_field(&mut self, c: usize, name: &Name) -> Ty {
@@ -1070,19 +1065,15 @@ impl Flow<'_> {
                 if self.may_be_strange(&first) {
                     env = self.anything().unwrap_or_default().keep(TABLE);
                 }
-                for f in first.functions() {
-                    if *f < BUILTIN {
-                        env.join(&self.read(self.infos[(*f - FUNCTION) as usize].env));
-                    }
+                for f in first.each_function().take_while(|f| *f < BUILTIN) {
+                    env.join(&self.read(self.infos[(f - FUNCTION) as usize].env));
                 }
                 Many::one(env.or(&self.environment_of_chunks()))
             }
             "setfenv" => {
                 let env = args.get(1).keep(TABLE);
-                for f in first.functions() {
-                    if *f < BUILTIN {
-                        self.join(self.infos[(*f - FUNCTION) as usize].env, &env);
-                    }
+                for f in first.each_function().take_while(|f| *f < BUILTIN) {
+                    self.join(self.infos[(f - FUNCTION) as usize].env, &env);
                 }
                 Many::one(first.keep(FUNC))
             }
@@ -1221,7 +1212,7 @@ impl Flow<'_> {
                 });
                 if !theirs
                     && first.only(FUNC)
-                    && first.single() == Some(builtin("_G", "require"))
+                    && first.sole() == Some(builtin("_G", "require"))
                     && args
                         .get(1)
                         .one_string()
@@ -1339,10 +1330,10 @@ impl Flow<'_> {
         if callable.is_bottom() {
             return false;
         }
-        if self.may_be_strange(&callable) || callable.functions().is_empty() {
+        if self.may_be_strange(&callable) || callable.each_function().next().is_none() {
             return true;
         }
-        callable.functions().iter().any(|&f| {
+        callable.each_function().any(|f| {
             if f >= super::HOST {
                 true
             } else if let Some(idx) = f.checked_sub(BUILTIN) {
@@ -1771,15 +1762,14 @@ impl Flow<'_> {
                     self.raising(|flow| flow.call(&bodies, &Many::any(into.clone()), site, true));
                 self.note_bodies(theirs);
                 self.give(self.out, &given);
-                if bodies.functions().iter().any(|f| *f >= BUILTIN) {
+                if bodies.each_builtin().next().is_some() {
                     // `coroutine.wrap(pcall)`: what is passed in is called there.
                     bodies.join(&into.keep(FUNC));
                 }
                 self.bodies.extend(
                     bodies
-                        .functions()
-                        .iter()
-                        .filter(|f| **f < BUILTIN)
+                        .each_function()
+                        .take_while(|f| *f < BUILTIN)
                         .map(|f| (f - FUNCTION) as FuncId),
                 );
                 Many::one(match name {
