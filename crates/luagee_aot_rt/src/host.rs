@@ -226,6 +226,9 @@ impl Drop for BudgetScope<'_> {
         self.vm.top = self.top;
         self.vm.x.c_depth = 0;
         if !self.completed {
+            if self.vm.x.current != 0 || self.vm.x.nesting != 0 {
+                self.vm.x.retired = true;
+            }
             self.vm.x.hosting = 0;
             self.vm.x.in_flight_misses.clear();
             self.vm.forget_error();
@@ -237,6 +240,9 @@ impl Drop for BudgetScope<'_> {
 
 /// The code of every host function: which one it is, its first captured value says.
 fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
+    if vm.x.retired {
+        return Err(vm.end(Limit::FuelPerCall));
+    }
     let at = vm.funcs[me.at()].up[0].f() as usize;
     let function = vm.x.hosted.get(at);
     let (depth, stack_depth) = (vm.depth, vm.stack_depth);
@@ -267,6 +273,9 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
             a,
         )
     };
+    if vm.x.retired {
+        return Err(vm.end(Limit::FuelPerCall));
+    }
     match n {
         Ok(_) => {
             // An error in what it called may have ended with it.
@@ -282,6 +291,15 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
 
 impl Vm<'_> {
     #[inline]
+    fn check_active(&self) -> Result<(), LuaError> {
+        if self.vm.x.retired {
+            Err(LuaError::Runtime)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
     fn spent<T>(&self, result: R<T>) -> Result<T, LuaError> {
         result.map_err(|_| self.raised())
     }
@@ -293,6 +311,7 @@ impl Vm<'_> {
     /// The end of the fuel.
     #[inline]
     pub fn charge_fuel(&mut self, fuel: u64) -> Result<(), LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(fuel);
         self.spent(paid)
     }
@@ -301,6 +320,9 @@ impl Vm<'_> {
     #[must_use]
     #[inline]
     pub fn arg(&self, args: Args, i: usize) -> Value {
+        if self.vm.x.retired {
+            return Value::Nil;
+        }
         self.vm.arg(args, i).into()
     }
 
@@ -311,6 +333,7 @@ impl Vm<'_> {
     /// The table of globals, which code is not told that it may be given.
     #[inline]
     pub fn results(&mut self, values: &[Value]) -> Result<usize, LuaError> {
+        self.check_active()?;
         self.check_given(values)?;
         let a = Args {
             base: self.base,
@@ -328,18 +351,27 @@ impl Vm<'_> {
 
     /// An error with a message, placed where the program called the function.
     pub fn error(&mut self, message: impl AsRef<[u8]>) -> LuaError {
+        if self.vm.x.retired {
+            return LuaError::Runtime;
+        }
         _ = self.vm.error(message);
         self.raised()
     }
 
     /// What the runtime ended with just now.
     fn raised(&self) -> LuaError {
+        if self.vm.x.retired {
+            return LuaError::Runtime;
+        }
         let limit = self.vm.ended();
         limit.map_or(LuaError::Runtime, LuaError::Limit)
     }
 
     /// `bad argument #i to 'name' (message)`.
     pub fn arg_error(&mut self, _: Args, i: usize, message: impl Into<String>) -> LuaError {
+        if self.vm.x.retired {
+            return LuaError::Runtime;
+        }
         _ = self.vm.arg_error(i, message);
         LuaError::Runtime
     }
@@ -349,6 +381,7 @@ impl Vm<'_> {
     /// An argument that was not given.
     #[inline]
     pub fn check_any(&mut self, args: Args, i: usize) -> Result<Value, LuaError> {
+        self.check_active()?;
         let value = self.vm.check_any(args, i);
         self.spent(value).map(Value::from)
     }
@@ -358,6 +391,7 @@ impl Vm<'_> {
     /// An argument that is no number.
     #[inline]
     pub fn check_number(&mut self, args: Args, i: usize) -> Result<f64, LuaError> {
+        self.check_active()?;
         let n = self.vm.check_num(args, i);
         self.spent(n)
     }
@@ -367,6 +401,7 @@ impl Vm<'_> {
     /// An argument that is no number.
     #[inline]
     pub fn check_integer(&mut self, args: Args, i: usize) -> Result<i64, LuaError> {
+        self.check_active()?;
         let n = self.vm.check_int(args, i);
         self.spent(n)
     }
@@ -378,6 +413,7 @@ impl Vm<'_> {
     /// Any other argument that is no number.
     #[inline]
     pub fn opt_integer(&mut self, args: Args, i: usize, default: i64) -> Result<i64, LuaError> {
+        self.check_active()?;
         let n = self.vm.opt_int(args, i, default);
         self.spent(n)
     }
@@ -387,6 +423,7 @@ impl Vm<'_> {
     /// An argument that is neither string nor number.
     #[inline]
     pub fn check_string(&mut self, args: Args, i: usize) -> Result<StrId, LuaError> {
+        self.check_active()?;
         let s = self.vm.check_str(args, i);
         self.spent(s).map(StrId)
     }
@@ -398,6 +435,7 @@ impl Vm<'_> {
     /// Any other argument that is no number either.
     #[inline]
     pub fn opt_string(&mut self, args: Args, i: usize) -> Result<Option<StrId>, LuaError> {
+        self.check_active()?;
         match self.arg(args, i) {
             Value::Nil => Ok(None),
             _ => self.check_string(args, i).map(Some),
@@ -409,6 +447,7 @@ impl Vm<'_> {
     /// An argument that is no table.
     #[inline]
     pub fn check_table(&mut self, args: Args, i: usize) -> Result<TableId, LuaError> {
+        self.check_active()?;
         let t = self.vm.check_table(args, i);
         self.spent(t).map(TableId)
     }
@@ -416,6 +455,9 @@ impl Vm<'_> {
     /// The bytes of a string.
     #[must_use]
     pub fn bytes(&self, value: Value) -> Option<&[u8]> {
+        if self.vm.x.retired {
+            return None;
+        }
         let Value::String(StrId(s)) = value else {
             return None;
         };
@@ -437,6 +479,7 @@ impl Vm<'_> {
     ///
     /// A string that is too long, or for which there is no memory.
     pub fn new_string(&mut self, bytes: &[u8]) -> Result<Value, LuaError> {
+        self.check_active()?;
         let fits = self.vm.check_length(bytes.len());
         self.spent(fits)?;
         let paid = self
@@ -452,6 +495,7 @@ impl Vm<'_> {
     /// The end of the memory.
     #[inline]
     pub fn new_table(&mut self) -> Result<TableId, LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(luagee_core::fuel::TABLE_COST);
         self.spent(paid)?;
         self.admit(rt::OBJECT)?;
@@ -465,6 +509,7 @@ impl Vm<'_> {
     /// None: the type is the interpreter's.
     #[inline]
     pub fn raw_get(&mut self, table: TableId, key: Value) -> Result<Value, LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(1_u64);
         self.spent(paid)?;
         Ok(self.vm.get(table.0, key.into()).into())
@@ -478,6 +523,7 @@ impl Vm<'_> {
     /// `Host::changes_strings`, or the end of the memory.
     #[inline]
     pub fn raw_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), LuaError> {
+        self.check_active()?;
         self.check_string_write(table, Some(key))?;
         let paid = self.vm.pay(1_u64);
         self.spent(paid)?;
@@ -517,6 +563,7 @@ impl Vm<'_> {
         table: TableId,
         key: Value,
     ) -> Result<Option<(Value, Value)>, LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(1_u64);
         self.spent(paid)?;
         let next = self.vm.next(table.0, key.into());
@@ -547,12 +594,18 @@ impl Vm<'_> {
     #[must_use]
     #[inline]
     pub fn table_len(&self, table: TableId) -> Option<usize> {
+        if self.vm.x.retired {
+            return None;
+        }
         usize::try_from(self.vm.t(table.0).border()).ok()
     }
 
     /// The metatable of a table, a userdata or a string.
     #[must_use]
     pub fn get_metatable(&self, value: Value) -> Option<TableId> {
+        if self.vm.x.retired {
+            return None;
+        }
         let meta = self.vm.meta(value.into());
         (meta != 0).then(|| TableId(rt::Value::table(meta)))
     }
@@ -565,6 +618,7 @@ impl Vm<'_> {
         table: TableId,
         metatable: Option<TableId>,
     ) -> Result<(), LuaError> {
+        self.check_active()?;
         self.check_string_write(table, None)?;
         let paid = self.vm.pay(1_u64);
         self.spent(paid)?;
@@ -584,6 +638,7 @@ impl Vm<'_> {
         metatable: Option<TableId>,
         retained: usize,
     ) -> Result<Value, LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(luagee_core::fuel::TABLE_COST);
         self.spent(paid)?;
         let meta = metatable.map_or(0, |meta| meta.0.at() as u32);
@@ -596,6 +651,9 @@ impl Vm<'_> {
     #[must_use]
     #[inline]
     pub fn userdata_ref<T: 'static>(&self, value: Value) -> Option<&T> {
+        if self.vm.x.retired {
+            return None;
+        }
         let Value::Userdata(UserdataId(user)) = value else {
             return None;
         };
@@ -607,6 +665,9 @@ impl Vm<'_> {
 
     #[must_use]
     pub fn userdata_mut<T: 'static>(&mut self, value: Value) -> Option<&mut T> {
+        if self.vm.x.retired {
+            return None;
+        }
         let Value::Userdata(UserdataId(user)) = value else {
             return None;
         };
@@ -622,6 +683,7 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn pin(&mut self, value: Value) -> Result<(), LuaError> {
+        self.check_active()?;
         let pinned = self.vm.pin_value(value.into());
         self.spent(pinned)
     }
@@ -632,6 +694,7 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn unpin(&mut self, value: Value) -> Result<bool, LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(1 + self.vm.x.pins.len() as u64 / 8);
         let value = value.into();
         let at = self.vm.x.pins.iter().rposition(|pin| *pin == value);
@@ -648,6 +711,7 @@ impl Vm<'_> {
     ///
     /// What the function raised, or a runtime error if called at top level outside an active host callback.
     pub fn call(&mut self, function: Value, args: &[Value]) -> Result<Vec<Value>, LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(0_u64);
         self.spent(paid)?;
         if self.vm.x.hosting == 0 {
@@ -683,6 +747,7 @@ impl Vm<'_> {
             };
             scope.vm.native_nested(f, a)
         };
+        self.check_active()?;
         let called = called.map_err(|e| {
             let e = self.vm.locate_host_call(e, &call_site);
             self.vm.clear_err_depth();
@@ -770,6 +835,7 @@ impl Vm<'_> {
     ///
     /// A value that is no compiled function.
     pub fn instantiate_chunk(&mut self, chunk: Value) -> Result<Value, LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(luagee_core::fuel::CLOSURE_COST);
         self.spent(paid)?;
         let model = match chunk {
@@ -815,6 +881,7 @@ impl Vm<'_> {
         tables: &[TableId],
         observer: Option<MissingReadObserver>,
     ) -> Result<(), LuaError> {
+        self.check_active()?;
         if tables.len() > MAX_OBSERVED_TABLES {
             return Err(self.error("too many observed tables"));
         }
@@ -844,6 +911,7 @@ impl Vm<'_> {
     ///
     /// None: the type is the interpreter's.
     pub fn new_function(&mut self, _: &'static str, f: HostFunction) -> Result<Value, LuaError> {
+        self.check_active()?;
         let paid = self.vm.pay(luagee_core::fuel::CLOSURE_COST);
         self.spent(paid)?;
         self.admit(rt::OBJECT)?;
@@ -991,6 +1059,15 @@ impl Lua {
         }
     }
 
+    #[inline]
+    fn ensure_active(&self) -> Result<(), Error> {
+        if self.vm.x.retired {
+            Err(runtime(luagee_core::RETIRED_MESSAGE))
+        } else {
+            Ok(())
+        }
+    }
+
     /// A trusted top-level setup borrow with fresh per-call fuel, independent of the last script call.
     /// Setup never spends tick fuel and cannot execute Lua through [`Vm::call`]; use [`Lua::call`] for execution.
     /// Host callbacks receive their active VM directly and share the executing call's budget.
@@ -998,9 +1075,12 @@ impl Lua {
         let base = self.vm.top;
         if self.vm.x.hosting == 0 {
             self.vm.forget_error();
-            let budget = match self.vm.x.program.counts {
-                true => i64::try_from(self.limits.fuel_per_call).unwrap_or(rt::ENDLESS),
-                false => rt::ENDLESS,
+            let budget = if self.vm.x.retired {
+                0
+            } else if self.vm.x.program.counts {
+                i64::try_from(self.limits.fuel_per_call).unwrap_or(rt::ENDLESS)
+            } else {
+                rt::ENDLESS
             };
             self.vm.fuel.fill(budget);
         }
@@ -1030,6 +1110,7 @@ impl Lua {
     /// Limits the interpreter would not accept.
     pub fn set_limits(&mut self, limits: Limits) -> Result<(), Error> {
         limits.validate().map_err(Error::InvalidLimits)?;
+        self.ensure_active()?;
         self.limits = limits;
         self.vm.set_limits(&limits);
         self.tick = limits.fuel_per_tick;
@@ -1075,6 +1156,7 @@ impl Lua {
     /// A text that does not parse (for a program compiled to load more); one that was not compiled ahead of time, where
     /// all must be; more than the limits on sources and on memory that is alive.
     pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
+        self.ensure_active()?;
         if self.vm.is_over() {
             self.gives(|vm| {
                 let tidied = vm.vm.tidy_between_calls(&[]);
@@ -1228,6 +1310,7 @@ impl Lua {
     ///
     /// What it raised.
     pub fn run(&mut self, args: &[Value]) -> Result<Vec<Value>, Error> {
+        self.ensure_active()?;
         let (budget, limit) = self.call_budget();
         self.vm.forget_error();
         if let Err(error) = self.unarmed_vm().check_given(args) {
@@ -1269,6 +1352,9 @@ impl Lua {
         limit: Limit,
         charge_tick: bool,
     ) -> (Result<Vec<Value>, Error>, u64) {
+        if let Err(error) = self.ensure_active() {
+            return (Err(error), 0);
+        }
         self.vm.forget_error();
         if let Err(error) = self.unarmed_vm().check_call(function.into(), args) {
             return (Err(self.taken(error, limit)), 0);
@@ -1320,6 +1406,9 @@ impl Lua {
         limit: Limit,
         f: impl FnOnce(&mut Vm<'_>) -> Result<T, LuaError>,
     ) -> (Result<T, Error>, u64) {
+        if let Err(error) = self.ensure_active() {
+            return (Err(error), 0);
+        }
         let budget = match self.vm.x.program.counts {
             true => i64::try_from(budget).unwrap_or(rt::ENDLESS),
             false => rt::ENDLESS,
@@ -1352,7 +1441,11 @@ impl Lua {
             scope.completed = true;
             res
         };
-        let result = result.map_err(|error| self.taken_metered(error, limit));
+        let result = if self.vm.x.retired {
+            Err(runtime(luagee_core::RETIRED_MESSAGE))
+        } else {
+            result.map_err(|error| self.taken_metered(error, limit))
+        };
         let spent = if self.vm.x.program.counts {
             budget - self.vm.fuel.left().max(0)
         } else {
@@ -1366,6 +1459,9 @@ impl Lua {
     /// Converts an error into [`Error`] while the call's fuel tank is still active, charging canonical export fuel
     /// for uncaught string/number errors (matching the interpreter's `run_with_budget`).
     fn taken_metered(&mut self, error: LuaError, limit: Limit) -> Error {
+        if self.vm.x.retired {
+            return runtime(luagee_core::RETIRED_MESSAGE);
+        }
         let caught = match error {
             LuaError::Limit(end) => Err(end),
             // To place it may take more memory or fuel than there is.
@@ -1404,6 +1500,9 @@ impl Lua {
 
     /// The error as the host gets it. The state has nothing of it any more.
     fn taken(&mut self, error: LuaError, limit: Limit) -> Error {
+        if self.vm.x.retired {
+            return runtime(luagee_core::RETIRED_MESSAGE);
+        }
         self.vm.fuel.fill(rt::ENDLESS);
         let caught = match error {
             LuaError::Limit(end) => Err(end),
@@ -1422,6 +1521,7 @@ impl Lua {
     }
 
     fn gives<T>(&mut self, f: impl FnOnce(&mut Vm<'_>) -> Result<T, LuaError>) -> Result<T, Error> {
+        self.ensure_active()?;
         if self.vm.x.hosting == 0 {
             self.vm.forget_error();
             self.vm.fuel.fill(rt::ENDLESS);
@@ -1449,6 +1549,9 @@ impl Lua {
     /// The bytes of a string.
     #[must_use]
     pub fn bytes(&self, value: Value) -> Option<&[u8]> {
+        if self.vm.x.retired {
+            return None;
+        }
         let Value::String(StrId(s)) = value else {
             return None;
         };
@@ -1498,6 +1601,7 @@ impl Lua {
     ///
     /// A value that is no compiled function, or one compiled to have the program's globals.
     pub fn set_env(&mut self, function: Value, env: TableId) -> Result<(), Error> {
+        self.ensure_active()?;
         let Value::Function(FuncId(f)) = function else {
             return Err(runtime("Lua function expected"));
         };
@@ -1524,6 +1628,9 @@ impl Lua {
     /// The table of a compiled function's globals.
     #[must_use]
     pub fn env(&self, function: Value) -> Option<TableId> {
+        if self.vm.x.retired {
+            return None;
+        }
         let Value::Function(FuncId(f)) = function else {
             return None;
         };

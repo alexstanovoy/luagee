@@ -462,7 +462,7 @@ pub struct Cold {
     /// The running coroutine; 0 is the main program.
     pub current: u32,
     /// How many coroutines are resuming one another.
-    nesting: u32,
+    pub(crate) nesting: u32,
     /// Starting logical call depth for newly started coroutines (0 under default `call_depth`).
     pub(crate) base_depth: u32,
     /// Packed `(resume_lua_base, resume_stack_base)` at the entry of the active coroutine resume.
@@ -520,6 +520,8 @@ pub struct Cold {
     pub(crate) pins: Vec<Value>,
     /// How many of the host's functions are running: nothing they hold may be collected.
     pub(crate) hosting: u32,
+    /// Set if a host callback unwinds out of a running coroutine, leaving coroutine stacks unswapped.
+    pub(crate) retired: bool,
     /// How many finalizers are under way, one inside the other.
     finalizing: u32,
     pub(crate) loads: dynamic::Loads,
@@ -734,6 +736,7 @@ impl Vm {
             texts: crate::host::Texts::default(),
             pins: Vec::new(),
             hosting: 0,
+            retired: false,
             finalizing: 0,
             loads: dynamic::Loads::default(),
             trace: trace::Trace::default(),

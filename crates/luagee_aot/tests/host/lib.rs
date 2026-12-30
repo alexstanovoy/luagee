@@ -1620,6 +1620,106 @@ mod loading {
         assert_eq!(spent[0], spent[1]);
         assert!((5_000..100_000).contains(&spent[0]), "{spent:?}");
     }
+
+    #[test]
+    fn nested_and_yielded_coroutine_host_panic_retires_state() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let retired = Error::Runtime {
+            message: "interpreter retired after a host callback panic".to_owned(),
+            traceback: Vec::new(),
+        };
+
+        // 1. Yielded coroutine panics on its second resume.
+        with(|world| {
+            let boom = world
+                .lua
+                .function("boom", Arc::new(|_, _| panic!("yielded coro boom")))
+                .expect("boom");
+            world.lua.set_global("Boom", boom).expect("set Boom");
+            let step = world
+                .exec(
+                    ("yield_coro", "local co = coroutine.create(function() coroutine.yield(1) Boom() end) return function() return coroutine.resume(co) end"),
+                    &[],
+                )
+                .expect("setup")[0];
+            world.lua.pin(step).expect("pin step");
+            assert_eq!(
+                world.lua.call(step, &[]),
+                Ok(vec![Value::Boolean(true), Value::Number(1.0)])
+            );
+            assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(step, &[]))).is_err());
+            assert_eq!(world.lua.call(step, &[]), Err(retired.clone()));
+            assert_eq!(world.lua.collect(), Err(retired.clone()));
+            assert_eq!(world.lua.global("math"), Err(retired.clone()));
+            assert!(world.lua.vm().new_table().is_err());
+        });
+
+        // 2. Nested coroutine (`co1` -> `co2` -> host panic).
+        with(|world| {
+            let boom = world
+                .lua
+                .function("boom", Arc::new(|_, _| panic!("nested coro boom")))
+                .expect("boom");
+            world.lua.set_global("Boom", boom).expect("set Boom");
+            let run = world
+                .exec(
+                    ("nested_coro", "return function() local inner = coroutine.create(function() Boom() end) local outer = coroutine.create(function() coroutine.resume(inner) end) return coroutine.resume(outer) end"),
+                    &[],
+                )
+                .expect("setup")[0];
+            world.lua.pin(run).expect("pin run");
+            assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(run, &[]))).is_err());
+            assert_eq!(world.lua.call(run, &[]), Err(retired.clone()));
+            assert_eq!(world.lua.collect(), Err(retired.clone()));
+            assert_eq!(world.lua.load("after", b"return 1"), Err(retired.clone()));
+        });
+
+        // 3. Host-reentered nested coroutine (`co1` -> host callback -> `co2` -> panic), both uncaught and caught inside the outer callback.
+        for catch_inner in [false, true] {
+            with(|world| {
+                let boom = world
+                    .lua
+                    .function("boom", Arc::new(|_, _| panic!("reentered coro boom")))
+                    .expect("boom");
+                world.lua.set_global("Boom", boom).expect("set Boom");
+                let bridge = world
+                    .lua
+                    .function(
+                        "bridge",
+                        Arc::new(move |vm, args| {
+                            let f = vm.arg(args, 0);
+                            if catch_inner {
+                                let res = catch_unwind(AssertUnwindSafe(|| vm.call(f, &[])));
+                                assert!(res.is_err(), "inner coroutine panic must unwind");
+                                assert!(vm.new_table().is_err(), "vm must be retired after inner coroutine panic");
+                                Ok(0)
+                            } else {
+                                let out = vm.call(f, &[])?;
+                                vm.results(&out)
+                            }
+                        }),
+                    )
+                    .expect("bridge");
+                world.lua.set_global("Bridge", bridge).expect("set Bridge");
+                let run = world
+                    .exec(
+                        ("reenter_coro", "return function() local inner = coroutine.wrap(function() Boom() end) local outer = coroutine.create(function() Bridge(inner) end) return coroutine.resume(outer) end"),
+                        &[],
+                    )
+                    .expect("setup")[0];
+                world.lua.pin(run).expect("pin run");
+                if catch_inner {
+                    assert_eq!(world.lua.call(run, &[]), Err(retired.clone()));
+                } else {
+                    assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(run, &[]))).is_err());
+                }
+                assert_eq!(world.lua.call(run, &[]), Err(retired.clone()));
+                assert_eq!(world.lua.collect(), Err(retired.clone()));
+                assert_eq!(world.lua.global("math"), Err(retired.clone()));
+            });
+        }
+    }
 }
 
 #[cfg(feature = "counts")]
@@ -2031,5 +2131,91 @@ fn caught_host_callback_panic_restores_hosting_and_vm_fuel() {
             assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(nested_boom, &[]))).is_err());
         }
         assert_recovered(&mut world.lua);
+    });
+}
+
+#[test]
+fn coroutine_host_callback_panic_retires_state_matching_interpreter() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let retired = Error::Runtime {
+        message: "interpreter retired after a host callback panic".to_owned(),
+        traceback: Vec::new(),
+    };
+
+    let assert_retired = |world: &mut World, ok_fn: Value| {
+        assert_eq!(world.lua.call(ok_fn, &[]), Err(retired.clone()));
+        assert_eq!(world.lua.collect(), Err(retired.clone()));
+        assert_eq!(world.lua.load(ALONE.0, ALONE.1.as_bytes()), Err(retired.clone()));
+        assert_eq!(world.lua.global("math"), Err(retired.clone()));
+        assert_eq!(world.lua.set_global("Mode", Value::Nil), Err(retired.clone()));
+        assert_eq!(world.lua.string(b"after"), Err(retired.clone()));
+        assert_eq!(world.lua.set_limits(limits()), Err(retired.clone()));
+        assert_eq!(
+            world
+                .lua
+                .with_budget(1_000, Limit::FuelPerCall, |vm| vm.new_table())
+                .0,
+            Err(retired.clone())
+        );
+        assert!(world.lua.vm().new_table().is_err());
+        assert!(world.lua.vm().call(ok_fn, &[]).is_err());
+    };
+
+    // 1. Host callback panic inside `coroutine.create` + `coroutine.resume`.
+    with(|world| {
+        let Value::Table(coro_tbl) = world.lua.global("coroutine").expect("coroutine") else {
+            panic!("coroutine table expected");
+        };
+        let create = world
+            .lua
+            .vm()
+            .raw_get_field(coro_tbl, b"create")
+            .expect("create");
+        let resume = world
+            .lua
+            .vm()
+            .raw_get_field(coro_tbl, b"resume")
+            .expect("resume");
+        let ok_fn = world
+            .lua
+            .function("ok_fn", Arc::new(|vm, _| vm.results(&[Value::Number(7.0)])))
+            .expect("ok_fn");
+        let boom = world
+            .lua
+            .function("boom", Arc::new(|_, _| panic!("coroutine.create boom")))
+            .expect("boom");
+        world.lua.pin(ok_fn).expect("pin ok_fn");
+        let co = world.lua.call(create, &[boom]).expect("create")[0];
+        world.lua.pin(co).expect("pin co");
+
+        assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(resume, &[co]))).is_err());
+        assert_retired(world, ok_fn);
+    });
+
+    // 2. Host callback panic inside `coroutine.wrap`.
+    with(|world| {
+        let Value::Table(coro_tbl) = world.lua.global("coroutine").expect("coroutine") else {
+            panic!("coroutine table expected");
+        };
+        let wrap = world
+            .lua
+            .vm()
+            .raw_get_field(coro_tbl, b"wrap")
+            .expect("wrap");
+        let ok_fn = world
+            .lua
+            .function("ok_fn", Arc::new(|vm, _| vm.results(&[Value::Number(7.0)])))
+            .expect("ok_fn");
+        let boom = world
+            .lua
+            .function("boom", Arc::new(|_, _| panic!("coroutine.wrap boom")))
+            .expect("boom");
+        world.lua.pin(ok_fn).expect("pin ok_fn");
+        let wrapped = world.lua.call(wrap, &[boom]).expect("wrap")[0];
+        world.lua.pin(wrapped).expect("pin wrapped");
+
+        assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(wrapped, &[]))).is_err());
+        assert_retired(world, ok_fn);
     });
 }

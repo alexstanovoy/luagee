@@ -15,6 +15,7 @@ pub use super::share::Body;
 use super::share::{Lent, Shared};
 use super::value::{NIL, Value};
 use super::{CALL, CALL_DEPTH, MARGIN, NATIVE, STACK_LIMIT, Step, Vm};
+use luagee_core::Limit;
 
 /// Where a coroutine's code finds the [`Vm`] while it runs: the one place all coroutines share, which names the cell
 /// the state is in. That changes only when code that holds the state itself, no cell, resumes a coroutine; coroutines
@@ -572,8 +573,12 @@ impl Vm {
                     .pop()
                     .unwrap_or_else(|| Shared::new(Lent::new(Vm::hollow())));
                 let outer = place.0.replace(cell.clone());
+                let restore = PlaceScope {
+                    place: &place,
+                    outer: Some(outer),
+                };
                 let polled = self.lend(&cell, &mut run.body);
-                place.0.replace(outer);
+                drop(restore);
                 self.x.cells.push(cell);
                 polled
             }
@@ -594,13 +599,13 @@ impl Vm {
             (inner.top, inner.depth, inner.stack_depth) = (self.top, self.depth, self.stack_depth);
             std::mem::swap(&mut inner.stack, &mut self.stack);
         }
+        let mut scope = LendScope {
+            vm: self,
+            cell,
+            completed: false,
+        };
         let polled = advance(body);
-        let mut inner = cell.borrow_mut();
-        exchange(self, &mut inner);
-        (self.debt, self.top, self.depth, self.stack_depth) =
-            (inner.debt, inner.top, inner.depth, inner.stack_depth);
-        self.fuel.fill(inner.fuel.left());
-        std::mem::swap(&mut inner.stack, &mut self.stack);
+        scope.completed = true;
         polled
     }
 
@@ -821,6 +826,9 @@ impl Vm {
     /// Goes back to the one that resumed the running coroutine, with the values that gave.
     #[inline(always)]
     fn settle(&mut self, mut run: Run, polled: Poll<R<usize>>) -> R<Result<usize, Value>> {
+        if self.x.retired {
+            return Err(self.end(Limit::FuelPerCall));
+        }
         let (yield_lua, yield_stack) = if polled.is_pending() {
             let lua = (self.depth.saturating_sub(run.new_resume_base as u32) / CALL)
                 .min(u32::from(u16::MAX)) as u16;
@@ -945,6 +953,46 @@ impl Vm {
             Status::Active => "cannot resume non-suspended coroutine",
         };
         self.str(refused.as_bytes())
+    }
+}
+
+/// Swaps the real [`Vm`] back out of a coroutine cell on both normal return and Rust unwinding,
+/// retiring the interpreter if unwinding aborted a running coroutine.
+struct LendScope<'a> {
+    vm: &'a mut Vm,
+    cell: &'a Lent<Vm>,
+    completed: bool,
+}
+
+impl Drop for LendScope<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.cell.borrow_mut();
+        exchange(self.vm, &mut inner);
+        (
+            self.vm.debt,
+            self.vm.top,
+            self.vm.depth,
+            self.vm.stack_depth,
+        ) = (inner.debt, inner.top, inner.depth, inner.stack_depth);
+        self.vm.fuel.fill(inner.fuel.left());
+        std::mem::swap(&mut inner.stack, &mut self.vm.stack);
+        if !self.completed {
+            self.vm.x.retired = true;
+        }
+    }
+}
+
+/// Restores `place.0` to the outer coroutine's cell on both normal return and unwinding.
+struct PlaceScope<'a> {
+    place: &'a Place,
+    outer: Option<Shared<Lent<Vm>>>,
+}
+
+impl Drop for PlaceScope<'_> {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            self.place.0.replace(outer);
+        }
     }
 }
 
