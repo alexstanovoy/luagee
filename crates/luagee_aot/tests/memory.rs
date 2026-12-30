@@ -990,7 +990,7 @@ fn what_is_read_for_loaded_code_counts_after_every_collection() {
         unreachable!("all were run");
     };
     assert!(
-        stores + 80 < waits,
+        stores + 60 < waits,
         "{stores} texts fit in beside the facts, {waits} without"
     );
     assert!(
@@ -1327,5 +1327,43 @@ print(a, b)
             told(&program, &ended_roomy)
         );
         assert_eq!(ended_roomy.printed, interp_roomy.printed, "{tag}");
+    }
+}
+
+/// A program with many functions that all call through an unknown callback and can all be called
+/// through it keeps its facts compact via interned lists and opens cleanly under default and tight
+/// memory limits.
+#[test]
+fn many_functions_with_shared_callers_open_within_memory_limits() {
+    const N: usize = 500;
+    let mut text = String::from(
+        "shared = 1\nlocal fns = { tostring, tonumber, type, next, pairs, ipairs, select, \
+         math.abs, math.floor, math.ceil }\n",
+    );
+    for i in 0..N {
+        text.push_str(&format!(
+            "function f{i}(k) return k and fns[k](nil) or shared + {i} end\nfns[#fns + 1] = f{i}\n"
+        ));
+    }
+    text.push_str(
+        "local function run(code) return assert(loadstring(code .. ' --' .. tostring(1)))() end\n\
+         local sum = 0\n\
+         for i = 11, #fns do sum = sum + fns[i](i == 11 and 12 or nil) end\n\
+         run('shared = 2')\n\
+         print(sum, f0(nil), f499(nil))\n",
+    );
+
+    let program = named("shared_callers", text);
+    let batch = Batch::build(
+        "shared_callers_facts",
+        std::slice::from_ref(&program),
+        &Options::default(),
+    );
+    let expected = program.interpret();
+    assert_eq!(expected.error, None);
+    for mem in [&[][..], &[("LUAGEE_AOT_MEMORY", "4194304")]] {
+        let ended = batch.run(&program, mem);
+        assert_eq!(ended.error, None, "{}", told(&program, &ended));
+        assert_eq!(ended.printed, expected.printed);
     }
 }

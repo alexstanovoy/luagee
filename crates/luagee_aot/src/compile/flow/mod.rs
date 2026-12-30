@@ -1140,11 +1140,12 @@ impl<'a> Flow<'a> {
                     && self.through_anyone.contains(&f)))
     }
 
-    /// The reached functions whose walks have read `place` (plus any in `extra`), sorted and deduplicated.
+    /// The reached functions whose walks have read `place` (plus any in `extra`), sorted and deduplicated. Those that
+    /// did by calling what may be any function are `through_anyone`, one number for them all when non-empty.
     pub fn readers_into(
         &self,
         place: &Loc,
-        through_anyone: &[FuncId],
+        through_anyone: Option<usize>,
         extra: Option<&[FuncId]>,
         out: &mut Vec<FuncId>,
     ) {
@@ -1157,8 +1158,8 @@ impl<'a> Flow<'a> {
                 out.push(f);
             }
         }
-        if saw_anyone {
-            out.extend_from_slice(through_anyone);
+        if saw_anyone && let Some(through) = through_anyone {
+            out.push(through);
         }
         if let Some(extra) = extra {
             out.extend_from_slice(extra);

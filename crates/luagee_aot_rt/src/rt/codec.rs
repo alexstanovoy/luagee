@@ -113,22 +113,22 @@ impl Reader {
     }
 
     pub fn list(&mut self) -> Vec<u32> {
-        // Each takes a character at least: a count that is wrong reserves nothing.
-        let count = self.number().min(self.0.len());
-        let mut list = Vec::with_capacity(count);
-        let mut before = 0;
-        for _ in 0..count {
-            before += self.wide() as u32;
-            list.push(before);
-        }
+        let mut list = Vec::new();
+        self.list_into(&mut list);
         list
     }
 
-    pub fn functions(&mut self) -> Functions {
-        let count = self.number().min(self.0.len());
-        let (list, rest) = self.0.as_slice().split_at(count);
-        self.0 = rest.iter();
-        Functions(list)
+    /// Adds a list to others. Each number takes a character at least: a count that is wrong adds no more than that.
+    pub fn list_into(&mut self, all: &mut Vec<u32>) {
+        let mut before = 0;
+        for _ in 0..self.number().min(self.0.len()) {
+            before += self.wide() as u32;
+            all.push(before);
+        }
+    }
+
+    pub fn skip(&mut self, count: usize) {
+        self.0 = self.0.as_slice().get(count..).unwrap_or_default().iter();
     }
 }
 
@@ -137,8 +137,8 @@ impl Reader {
 pub struct Functions(&'static [u8]);
 
 impl Functions {
-    pub fn is_empty(self) -> bool {
-        self.0.is_empty()
+    pub fn new(written: &'static [u8]) -> Functions {
+        Functions(written)
     }
 
     pub fn read_into(self, all: &mut Vec<u32>) {

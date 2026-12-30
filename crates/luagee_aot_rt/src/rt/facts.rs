@@ -9,7 +9,7 @@
 //! The facts are data the compiler wrote ([`super::codec`]), read when the first such store needs them.
 
 use super::call::{Args, Entry, Quick};
-use super::codec::{Functions, Reader};
+use super::codec::{Functions, Reader, Writer};
 use super::error::R;
 use super::fuel::FUEL;
 use super::gc::Observers;
@@ -88,6 +88,109 @@ pub const FINALIZES: usize = 256;
 /// Syntactically pure as an `xpcall` error handler (zero calls, globals, metamethods, loops, or allocations).
 pub const FRAME_BLIND: usize = 512;
 
+// Lists of functions others refer to: none, those that call what may be any function, and those that read by it.
+pub const NOBODY: usize = 0;
+pub const CALL_ANYONE: usize = 1;
+pub const THROUGH_ANYONE: usize = 2;
+pub const COMMON: usize = 3;
+
+/// How many there are of everything in the facts: they begin with it, so the room they take is known, to the byte,
+/// before any of it is allocated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Room {
+    pub kinds: usize,
+    /// The texts and the numbers of tables and functions of all kinds.
+    pub texts: usize,
+    pub numbers: usize,
+    pub lists: usize,
+    pub places: usize,
+    pub fields: usize,
+    pub variables: usize,
+    pub functions: usize,
+    pub params: usize,
+}
+
+impl Room {
+    fn counts(&mut self) -> [&mut usize; 9] {
+        [
+            &mut self.kinds,
+            &mut self.texts,
+            &mut self.numbers,
+            &mut self.lists,
+            &mut self.places,
+            &mut self.fields,
+            &mut self.variables,
+            &mut self.functions,
+            &mut self.params,
+        ]
+    }
+
+    pub fn write(mut self, out: &mut Writer) {
+        self.counts()
+            .into_iter()
+            .for_each(|count| out.number(*count));
+    }
+
+    /// Each takes a character at least: a count that is wrong reserves no more than that.
+    pub fn read(from: &mut Reader) -> Room {
+        let (mut room, most) = (Room::default(), from.left());
+        for count in room.counts() {
+            *count = from.number().min(most);
+        }
+        room
+    }
+
+    /// The bytes all of it takes, with `classes` classes: the same on every system.
+    pub fn bytes(&self, classes: usize) -> usize {
+        self.kinds
+            .saturating_mul(size_of::<Kind>())
+            .saturating_add(self.texts.saturating_mul(size_of::<Value>()))
+            .saturating_add(
+                self.numbers
+                    .saturating_add(self.params)
+                    .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(self.lists.saturating_mul(size_of::<List>()))
+            .saturating_add(
+                self.places
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<Place>()),
+            )
+            .saturating_add(classes.saturating_mul(size_of::<ClassFacts>()))
+            .saturating_add(self.fields.saturating_mul(size_of::<Field>()))
+            .saturating_add(self.variables.saturating_mul(size_of::<Variable>()))
+            .saturating_add(self.functions.saturating_mul(size_of::<FunctionFacts>()))
+    }
+}
+
+const _: () =
+    assert!(size_of::<Kind>() == 48 && size_of::<Place>() == 12 && size_of::<List>() == 12);
+const _: () = assert!(
+    size_of::<ClassFacts>() == 36 && size_of::<Field>() == 16 && size_of::<Variable>() == 12
+);
+const _: () = assert!(size_of::<FunctionFacts>() == 32);
+
+/// Some of a list all of a sort share.
+#[derive(Clone, Copy, Debug, Default)]
+struct Range {
+    from: u32,
+    to: u32,
+}
+
+impl Range {
+    fn since<T>(from: usize, all: &[T]) -> Range {
+        Range {
+            from: from as u32,
+            to: all.len() as u32,
+        }
+    }
+
+    fn of<T>(self, all: &[T]) -> &[T] {
+        all.get(self.from as usize..self.to as usize)
+            .unwrap_or_default()
+    }
+}
+
 /// How a call of one of the program's functions is run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Way {
@@ -120,14 +223,32 @@ pub struct Watched {
 
 /// What a place may hold.
 #[derive(Debug, Default)]
+#[repr(align(8))]
 struct Kind {
-    allows: usize,
     low: f64,
     high: f64,
-    texts: Vec<Value>,
+    allows: u32,
+    texts: Range,
     /// The classes of tables, by number, and the functions: twice their number, plus one for the library's.
-    tables: Vec<u32>,
-    functions: Vec<u32>,
+    tables: Range,
+    functions: Range,
+}
+
+/// A list of functions, as it was written: it matters only once a fact is true no more.
+#[derive(Clone, Copy, Debug, Default)]
+struct List {
+    /// Where it is among the characters of the facts.
+    at: Range,
+    /// All in it are unsound, and all that lead to them.
+    marked: bool,
+}
+
+/// A captured variable: its place, and where it is among the static values, plus one.
+#[derive(Clone, Copy, Debug, Default)]
+struct Variable {
+    number: u32,
+    place: u32,
+    at: u32,
 }
 
 /// A place whose fact some compiled function relies on.
@@ -137,7 +258,8 @@ struct Place {
     /// Some code goes by when it was set.
     ordered: bool,
     broken: bool,
-    needed: Functions,
+    /// The number of the list of those functions.
+    needed: u32,
 }
 
 /// The places of a class of tables, by the numbers of the facts; 0 is none.
@@ -145,7 +267,7 @@ struct Place {
 struct ClassFacts {
     own: [u32; META + 1],
     /// By the bits of their names.
-    fields: Vec<Field>,
+    fields: Range,
     /// Whether fresh layout-0 host tables may be adopted into this plain class after validating its facts.
     adoptable: bool,
 }
@@ -750,7 +872,7 @@ struct Field {
     name: Value,
     place: u32,
     /// Its slot; past the end of any if it is a hash entry.
-    slot: usize,
+    slot: u32,
 }
 
 /// Resolved non-array order of a slotted table, borrowed once per traversal so walking positions
@@ -891,14 +1013,15 @@ impl<'a> SlottedEntries<'a> {
 
 #[derive(Debug, Default)]
 struct FunctionFacts {
-    flags: usize,
-    params: Vec<u32>,
+    params: Range,
     extra: u32,
-    extra_min: usize,
+    extra_min: u32,
     /// One more than the most there may be; 0 when there is no limit.
-    extra_end: usize,
+    extra_end: u32,
     globals: u32,
-    callers: Functions,
+    /// The number of the list of its callers.
+    callers: u32,
+    flags: u16,
     /// Something it relies on, or a function it calls does, is true no more.
     unsound: bool,
     /// The code of a module ran.
@@ -908,78 +1031,142 @@ struct FunctionFacts {
 /// The facts of a program, as far as they are still true.
 #[derive(Debug, Default)]
 pub struct Watch {
+    facts: &'static [u8],
     kinds: Vec<Kind>,
+    texts: Vec<Value>,
+    numbers: Vec<u32>,
+    lists: Vec<List>,
     /// By number; place 0 stands for none.
     places: Vec<Place>,
     classes: Vec<ClassFacts>,
-    /// By variable: its place, and where it is among the static values, plus one.
-    variables: Vec<(u32, u32)>,
+    fields: Vec<Field>,
+    /// In ascending order.
+    variables: Vec<Variable>,
     specials: [u32; SPECIALS],
     functions: Vec<FunctionFacts>,
+    params: Vec<u32>,
     /// How many entries of tables have been looked at in vain for whether a table is one the program knows. No fuel
     /// pays for that, and a script may offer the same table again and again.
     refused: usize,
 }
 
 impl Watch {
+    /// The bytes the facts will take once they are read.
+    fn room(facts: &'static [u8], layouts: &'static [&'static [Value]]) -> usize {
+        Room::read(&mut Reader::new(facts)).bytes(layouts.len())
+    }
+
     fn read(facts: &'static [u8], layouts: &'static [&'static [Value]]) -> Watch {
         let mut from = Reader::new(facts);
+        let room = Room::read(&mut from);
         let mut watch = Watch {
-            places: vec![Place::default()],
-            ..Watch::default()
+            facts,
+            kinds: Vec::with_capacity(room.kinds),
+            texts: Vec::with_capacity(room.texts),
+            numbers: Vec::with_capacity(room.numbers),
+            lists: Vec::with_capacity(room.lists),
+            places: Vec::with_capacity(room.places + 1),
+            classes: Vec::with_capacity(layouts.len()),
+            fields: Vec::with_capacity(room.fields),
+            variables: Vec::with_capacity(room.variables),
+            specials: [0; SPECIALS],
+            functions: Vec::with_capacity(room.functions),
+            params: Vec::with_capacity(room.params),
+            refused: 0,
         };
-        for _ in 0..from.number() {
-            watch.kinds.push(Kind::read(&mut from));
+        watch.places.push(Place::default());
+        for _ in 0..room.kinds {
+            let kind = watch.kind(&mut from);
+            watch.kinds.push(kind);
+        }
+        for _ in 0..room.lists {
+            let count = from.number().min(from.left());
+            let begin = facts.len() - from.left();
+            from.skip(count);
+            let at = Range {
+                from: begin as u32,
+                to: (begin + count) as u32,
+            };
+            watch.lists.push(List { at, marked: false });
         }
         watch
             .classes
             .resize_with(layouts.len(), ClassFacts::default);
+        watch.read_classes(&mut from, layouts);
+        watch.read_variables(&mut from);
+        for i in 0..SPECIALS {
+            watch.specials[i] = watch.place(&mut from).map_or(0, |(_, place)| place);
+        }
+        for _ in 0..room.functions {
+            let function = watch.function(&mut from);
+            watch.functions.push(function);
+        }
+        watch.check_room(room, layouts.len());
+        watch
+    }
+
+    fn check_room(&self, room: Room, classes: usize) {
+        debug_assert_eq!(self.kinds.len(), room.kinds);
+        debug_assert_eq!(self.texts.len(), room.texts);
+        debug_assert_eq!(self.numbers.len(), room.numbers);
+        debug_assert_eq!(self.lists.len(), room.lists);
+        debug_assert_eq!(self.places.len(), room.places + 1);
+        debug_assert_eq!(self.fields.len(), room.fields);
+        debug_assert_eq!(self.variables.len(), room.variables);
+        debug_assert_eq!(self.functions.len(), room.functions);
+        debug_assert_eq!(self.params.len(), room.params);
+        debug_assert_eq!(
+            self.size(),
+            room.bytes(classes),
+            "the compiler counted all of it"
+        );
+    }
+
+    fn read_variables(&mut self, from: &mut Reader) {
+        loop {
+            let number = from.number() as u32;
+            if number == 0 {
+                break;
+            }
+            let place = self.place(from).map_or(0, |(_, place)| place);
+            let at = from.number() as u32;
+            self.variables.push(Variable {
+                number: number - 1,
+                place,
+                at,
+            });
+        }
+    }
+
+    fn read_classes(&mut self, from: &mut Reader, layouts: &'static [&'static [Value]]) {
         loop {
             let class = from.number();
             if class == 0 {
                 break;
             }
-            while let Some((tag, place)) = watch.place(&mut from) {
-                match (watch.classes.get_mut(class), tag) {
-                    (Some(facts), FIELD) => {
-                        let name = Value(from.wide());
-                        let slot = from.number().wrapping_sub(1);
-                        debug_assert!(
-                            slot == usize::MAX || layouts[class].get(slot) == Some(&name)
-                        );
-                        facts.fields.push(Field { name, place, slot });
-                    }
-                    (Some(facts), _) if tag <= META => facts.own[tag] = place,
-                    _ => {}
+            let begin = self.fields.len();
+            while let Some((tag, place)) = self.place(from) {
+                if tag == FIELD {
+                    let name = Value(from.wide());
+                    let slot = (from.number() as u32).wrapping_sub(1);
+                    debug_assert!(
+                        slot == u32::MAX || layouts[class].get(slot as usize) == Some(&name)
+                    );
+                    self.fields.push(Field { name, place, slot });
+                } else if let (Some(facts), true) = (self.classes.get_mut(class), tag <= META) {
+                    facts.own[tag] = place;
                 }
             }
-        }
-        for facts in &mut watch.classes {
-            facts.fields.sort_unstable();
+            self.fields[begin..].sort_unstable();
+            if let Some(facts) = self.classes.get_mut(class) {
+                facts.fields = Range::since(begin, &self.fields);
+            }
         }
         for class in from.list() {
-            if let Some(facts) = watch.classes.get_mut(class as usize) {
+            if let Some(facts) = self.classes.get_mut(class as usize) {
                 facts.adoptable = true;
             }
         }
-        loop {
-            let var = from.number();
-            if var == 0 {
-                break;
-            }
-            let place = watch.place(&mut from).map_or(0, |(_, place)| place);
-            if watch.variables.len() < var {
-                watch.variables.resize(var, (0, 0));
-            }
-            watch.variables[var - 1] = (place, from.number() as u32);
-        }
-        for i in 0..SPECIALS {
-            watch.specials[i] = watch.place(&mut from).map_or(0, |(_, place)| place);
-        }
-        for _ in 0..from.number() {
-            watch.functions.push(FunctionFacts::read(&mut from));
-        }
-        watch
     }
 
     /// The next place, by what it is and the number it gets; None at the end of a list.
@@ -992,21 +1179,97 @@ impl Watch {
             ordered: tag % 2 == 1,
             kind: from.number() as u32,
             broken: false,
-            needed: from.functions(),
+            needed: from.number() as u32,
         });
         Some((tag / 2, self.places.len() as u32 - 1))
     }
 
-    /// The bytes it takes, counted the same on every system.
+    fn kind(&mut self, from: &mut Reader) -> Kind {
+        let allows = from.number();
+        let mut kind = Kind {
+            allows: allows as u32,
+            low: f64::NEG_INFINITY,
+            high: f64::INFINITY,
+            ..Kind::default()
+        };
+        if allows & BOUNDED != 0 {
+            (kind.low, kind.high) = (from.float(), from.float());
+        }
+        if allows & (LISTED | BEGINNING) != 0 {
+            let begin = self.texts.len();
+            for _ in 0..from.number().min(from.left()) {
+                self.texts.push(Value(from.wide()));
+            }
+            kind.texts = Range::since(begin, &self.texts);
+        }
+        if allows & ANY_TABLE == 0 {
+            kind.tables = self.numbers_of(from);
+        }
+        if allows & ANY_FUNCTION == 0 {
+            kind.functions = self.numbers_of(from);
+        }
+        kind
+    }
+
+    fn numbers_of(&mut self, from: &mut Reader) -> Range {
+        let begin = self.numbers.len();
+        from.list_into(&mut self.numbers);
+        Range::since(begin, &self.numbers)
+    }
+
+    fn function(&mut self, from: &mut Reader) -> FunctionFacts {
+        let flags = from.number();
+        let mut facts = FunctionFacts {
+            flags: flags as u16,
+            ..FunctionFacts::default()
+        };
+        if flags & REACHED == 0 {
+            return facts;
+        }
+        let begin = self.params.len();
+        loop {
+            let kind = from.number();
+            if kind == 0 {
+                break;
+            }
+            self.params.push(kind as u32 - 1);
+        }
+        facts.params = Range::since(begin, &self.params);
+        if flags & VARARG != 0 {
+            facts.extra = from.number() as u32;
+            (facts.extra_min, facts.extra_end) = (from.number() as u32, from.number() as u32);
+        }
+        facts.globals = from.number() as u32;
+        facts.callers = from.number() as u32;
+        facts
+    }
+
+    /// The bytes it takes, to the last.
     pub(super) fn size(&self) -> usize {
-        let kinds = self.kinds.iter();
-        let kinds = kinds.map(|k| 12 + 2 * k.texts.len() + k.tables.len() + k.functions.len());
-        let classes = self.classes.iter();
-        let classes = classes.map(|c| 18 + 6 * c.fields.len());
-        let functions = self.functions.iter();
-        let functions = functions.map(|f| 24 + f.params.len());
-        let words = kinds.sum::<usize>() + 8 * self.places.len() + classes.sum::<usize>();
-        4 * (words + functions.sum::<usize>() + 2 * self.variables.len())
+        fn of<T>(all: &Vec<T>) -> usize {
+            all.capacity() * size_of::<T>()
+        }
+        of(&self.kinds)
+            + of(&self.texts)
+            + of(&self.numbers)
+            + of(&self.lists)
+            + of(&self.places)
+            + of(&self.classes)
+            + of(&self.fields)
+            + of(&self.variables)
+            + of(&self.functions)
+            + of(&self.params)
+    }
+
+    fn fields(&self, class: usize) -> &[Field] {
+        self.classes[class].fields.of(&self.fields)
+    }
+
+    fn variable(&self, number: usize) -> u32 {
+        let found = self
+            .variables
+            .binary_search_by_key(&(number as u32), |own| own.number);
+        found.map_or(0, |at| self.variables[at].place)
     }
 
     /// A place's fact is true no more: the functions that rely on it and all that lead to them are unsound. Each is
@@ -1016,19 +1279,29 @@ impl Watch {
         if std::mem::replace(&mut own.broken, true) {
             return false;
         }
-        let mut needed = Vec::new();
-        own.needed.read_into(&mut needed);
-        self.mark(needed)
+        let list = self.functions.len() as u32 + own.needed;
+        self.mark(list)
     }
 
-    fn mark(&mut self, mut next: Vec<u32>) -> bool {
-        let mut any = false;
+    /// Marks a function, or by a number past them all a list of some, and all that lead there. Each list is read once in
+    /// the life of a program.
+    fn mark(&mut self, first: u32) -> bool {
+        let (mut any, mut next) = (false, vec![first]);
         while let Some(f) = next.pop() {
-            if let Some(facts) = self.functions.get_mut(f as usize)
-                && !std::mem::replace(&mut facts.unsound, true)
+            let list = match self.functions.get_mut(f as usize) {
+                Some(facts) => {
+                    if std::mem::replace(&mut facts.unsound, true) {
+                        continue;
+                    }
+                    any = true;
+                    facts.callers
+                }
+                None => f - self.functions.len() as u32,
+            };
+            if let Some(list) = self.lists.get_mut(list as usize)
+                && !std::mem::replace(&mut list.marked, true)
             {
-                any = true;
-                facts.callers.read_into(&mut next);
+                Functions::new(list.at.of(self.facts)).read_into(&mut next);
             }
         }
         any
@@ -1058,7 +1331,7 @@ impl Watch {
     fn unsound(&self) -> usize {
         let functions = self.functions.iter();
         functions
-            .filter(|facts| facts.unsound && facts.flags & REACHED != 0)
+            .filter(|facts| facts.unsound && usize::from(facts.flags) & REACHED != 0)
             .count()
     }
 
@@ -1067,7 +1340,7 @@ impl Watch {
         Broken {
             place: what,
             name,
-            was: self.kinds[self.places[place as usize].kind as usize].describe(),
+            was: self.kinds[self.places[place as usize].kind as usize].describe(self),
             value,
         }
     }
@@ -1075,7 +1348,7 @@ impl Watch {
     fn name(&self, place: u32, globals: u32) -> (&'static str, Option<Value>) {
         for (class, facts) in self.classes.iter().enumerate() {
             let is_global = class as u32 == globals;
-            if let Some(field) = facts.fields.iter().find(|field| field.place == place) {
+            if let Some(field) = self.fields(class).iter().find(|field| field.place == place) {
                 return (if is_global { "global" } else { "field" }, Some(field.name));
             }
             if let Some(own) = facts.own.iter().position(|own| *own == place) {
@@ -1106,8 +1379,8 @@ impl Watch {
 }
 
 impl Kind {
-    fn describe(&self) -> Vec<Known> {
-        let has = |tag: usize| self.allows & tag != 0;
+    fn describe(&self, watch: &Watch) -> Vec<Known> {
+        let has = |tag: usize| self.allows as usize & tag != 0;
         let mut known = Vec::new();
         if has(HAS_NIL) {
             known.push(Known::Kind("nil"));
@@ -1123,7 +1396,7 @@ impl Kind {
             });
         }
         if has(HAS_STRING) {
-            match (&self.texts[..], has(LISTED)) {
+            match (self.texts.of(&watch.texts), has(LISTED)) {
                 ([text], true) => known.push(Known::Exactly(*text)),
                 _ => known.push(Known::Kind("string")),
             }
@@ -1133,7 +1406,7 @@ impl Kind {
         }
         if has(HAS_FUNCTION) {
             let library = |index: u32| super::lib::describe(Value::func(index));
-            known.push(match self.functions[..] {
+            known.push(match *self.functions.of(&watch.numbers) {
                 [one] if one % 2 == 0 => Known::Function(one / 2),
                 [one] => library(one / 2).map_or(Known::Kind("function"), |(library, name)| {
                     Known::Library(library, name)
@@ -1149,66 +1422,16 @@ impl Kind {
         known
     }
 
-    fn read(from: &mut Reader) -> Kind {
-        let allows = from.number();
-        let mut kind = Kind {
-            allows,
-            low: f64::NEG_INFINITY,
-            high: f64::INFINITY,
-            ..Kind::default()
-        };
-        if allows & BOUNDED != 0 {
-            (kind.low, kind.high) = (from.float(), from.float());
-        }
-        if allows & (LISTED | BEGINNING) != 0 {
-            kind.texts = (0..from.number()).map(|_| Value(from.wide())).collect();
-        }
-        if allows & ANY_TABLE == 0 {
-            kind.tables = from.list();
-        }
-        if allows & ANY_FUNCTION == 0 {
-            kind.functions = from.list();
-        }
-        kind
-    }
-
     fn allows_number(&self, n: f64) -> bool {
         if n.is_nan() {
-            return self.allows & NOT_A_NUMBER != 0;
+            return self.allows as usize & NOT_A_NUMBER != 0;
         }
         let whole = n.trunc() == n;
         let negative_zero = n == 0.0 && n.is_sign_negative();
         n >= self.low
             && n <= self.high
-            && (whole || self.allows & FRACTIONS != 0)
-            && (!negative_zero || self.allows & NEGATIVE_ZERO != 0)
-    }
-}
-
-impl FunctionFacts {
-    fn read(from: &mut Reader) -> FunctionFacts {
-        let flags = from.number();
-        let mut facts = FunctionFacts {
-            flags,
-            ..FunctionFacts::default()
-        };
-        if flags & REACHED == 0 {
-            return facts;
-        }
-        loop {
-            let kind = from.number();
-            if kind == 0 {
-                break;
-            }
-            facts.params.push(kind as u32 - 1);
-        }
-        if flags & VARARG != 0 {
-            facts.extra = from.number() as u32;
-            (facts.extra_min, facts.extra_end) = (from.number(), from.number());
-        }
-        facts.globals = from.number() as u32;
-        facts.callers = from.functions();
-        facts
+            && (whole || self.allows as usize & FRACTIONS != 0)
+            && (!negative_zero || self.allows as usize & NEGATIVE_ZERO != 0)
     }
 }
 
@@ -1247,8 +1470,7 @@ impl Vm {
         let mut watch = match self.x.watch.take() {
             Some(watch) => watch,
             None => {
-                // They take less than four words for each character.
-                self.admit(watched.facts.len().saturating_mul(32))?;
+                self.admit(Watch::room(watched.facts, self.x.program.layouts))?;
                 let watch = Watch::read(watched.facts, self.x.program.layouts);
                 self.count_aside(watch.size() as isize);
                 Box::new(watch)
@@ -1275,7 +1497,7 @@ impl Vm {
         let Some(kind) = watch.kinds.get(kind as usize) else {
             return false;
         };
-        let has = |tag: usize| kind.allows & tag != 0;
+        let has = |tag: usize| kind.allows as usize & tag != 0;
         if value.is_num() {
             return has(HAS_NUMBER) && kind.allows_number(value.f());
         }
@@ -1284,14 +1506,16 @@ impl Vm {
                 .iter()
                 .find_map(|&(idx, planned)| (idx == value.at()).then_some(planned))
                 .unwrap_or_else(|| class_of(self.tables[value.at()].layout));
-            return has(HAS_TABLE) && (has(ANY_TABLE) || kind.tables.binary_search(&class).is_ok());
+            return has(HAS_TABLE)
+                && (has(ANY_TABLE)
+                    || kind.tables.of(&watch.numbers).binary_search(&class).is_ok());
         }
         if value.is_func() {
             return has(HAS_FUNCTION)
                 && (has(ANY_FUNCTION) || self.fits_function(watch, kind, value));
         }
         if value.is_str() {
-            return has(HAS_STRING) && self.fits_text(kind, value);
+            return has(HAS_STRING) && self.fits_text(watch, kind, value);
         }
         match value {
             NIL => has(HAS_NIL),
@@ -1305,11 +1529,11 @@ impl Vm {
     /// Returns the unique adoptable plain class expected by `kind`, if any.
     fn adoptable_class(&self, watch: &Watch, kind: u32) -> Option<u32> {
         let kind = watch.kinds.get(kind as usize)?;
-        if kind.allows & HAS_TABLE == 0 || kind.allows & ANY_TABLE != 0 {
+        if kind.allows as usize & (HAS_TABLE | ANY_TABLE) != HAS_TABLE {
             return None;
         }
         let mut found = None;
-        for &class in &kind.tables {
+        for &class in kind.tables.of(&watch.numbers) {
             let eligible = class != 0
                 && watch
                     .classes
@@ -1380,18 +1604,19 @@ impl Vm {
         {
             return false;
         }
+        let fields = watch.fields(class as usize);
         let size = table
             .arr
             .len()
             .saturating_add(table.entries().len())
-            .saturating_add(facts.fields.len());
+            .saturating_add(fields.len());
         if pending.len() >= LINKS || size > *room {
             return false;
         }
         *room -= size;
         let saved_len = pending.len();
         pending.push((idx, class));
-        let ok = self.can_adopt_contents(watch, table, facts, pending)
+        let ok = self.can_adopt_contents(watch, table, facts, fields, pending)
             && self.can_adopt_meta(watch, table, facts, pending, room);
         if !ok {
             pending.truncate(saved_len);
@@ -1404,6 +1629,7 @@ impl Vm {
         watch: &Watch,
         table: &super::table::Table,
         facts: &ClassFacts,
+        fields: &[Field],
         pending: &[(usize, u32)],
     ) -> bool {
         let (items, others) = (facts.own[ITEMS], facts.own[OTHERS]);
@@ -1432,10 +1658,8 @@ impl Vm {
                 return false;
             }
             if entry.key.is_str() {
-                if let Ok(at) = facts
-                    .fields
-                    .binary_search_by_key(&entry.key, |field| field.name)
-                    && !self.place_allows(watch, facts.fields[at].place, entry.value, pending)
+                if let Ok(at) = fields.binary_search_by_key(&entry.key, |field| field.name)
+                    && !self.place_allows(watch, fields[at].place, entry.value, pending)
                 {
                     return false;
                 }
@@ -1449,7 +1673,7 @@ impl Vm {
             }
         }
         // Check every watched field (including absent ones, e.g. born `__index` or absent `__newindex`).
-        facts.fields.iter().all(|field| {
+        fields.iter().all(|field| {
             let value = table.entry_of(field.name, self.seed).0;
             self.place_allows(watch, field.place, value, pending)
         })
@@ -1521,9 +1745,9 @@ impl Vm {
         true
     }
 
-    fn fits_text(&self, kind: &Kind, value: Value) -> bool {
-        let mut texts = kind.texts.iter();
-        if kind.allows & LISTED != 0 {
+    fn fits_text(&self, watch: &Watch, kind: &Kind, value: Value) -> bool {
+        let mut texts = kind.texts.of(&watch.texts).iter();
+        if kind.allows as usize & LISTED != 0 {
             return texts.any(|text| *text == value);
         }
         let begins = |text: &Value| {
@@ -1531,7 +1755,7 @@ impl Vm {
             let text = self.bytes(*text, &mut own);
             self.bytes(value, &mut other).starts_with(text)
         };
-        kind.allows & BEGINNING == 0 || texts.any(begins)
+        kind.allows as usize & BEGINNING == 0 || texts.any(begins)
     }
 
     fn fits_function(&self, watch: &Watch, kind: &Kind, value: Value) -> bool {
@@ -1543,7 +1767,10 @@ impl Vm {
             Some(index) => index * 2 + 1,
             None => func.proto * 2,
         };
-        kind.functions.binary_search(&number).is_ok()
+        kind.functions
+            .of(&watch.numbers)
+            .binary_search(&number)
+            .is_ok()
             && (number % 2 == 1 || self.is_ordinary(watch, value))
     }
 
@@ -1554,7 +1781,7 @@ impl Vm {
         let Some(facts) = watch.functions.get(func.proto as usize) else {
             return false;
         };
-        let reached = facts.flags & REACHED != 0;
+        let reached = usize::from(facts.flags) & REACHED != 0;
         !func.fresh && (!reached || self.fits(watch, facts.globals, Value::table(func.env)))
     }
 
@@ -1609,8 +1836,9 @@ impl Vm {
                 }
                 return;
             }
-            let field = facts.fields.binary_search_by_key(&key, |field| field.name);
-            let field = field.map_or(0, |at| facts.fields[at].place);
+            let fields = watch.fields(class);
+            let field = fields.binary_search_by_key(&key, |field| field.name);
+            let field = field.map_or(0, |at| fields[at].place);
             vm.hold_against(watch, if key.is_str() { field } else { others }, value);
             vm.hold_against(watch, all, value);
             if value != NIL {
@@ -1629,7 +1857,7 @@ impl Vm {
 
     /// From here on a place may hold anything: first of all this.
     fn give_up(&mut self, watch: &mut Watch, place: u32, value: Value) {
-        let relied_on = !watch.places[place as usize].needed.is_empty();
+        let relied_on = watch.places[place as usize].needed != NOBODY as u32;
         if watch.break_place(place) {
             self.note_break(watch);
         }
@@ -1666,14 +1894,14 @@ impl Vm {
             }
             let facts = &watch.classes[class];
             set[facts.own[META] as usize] |= self.tables[t].meta != 0;
-            for field in &facts.fields {
+            for field in watch.fields(class) {
                 let place = field.place as usize;
                 if watch.places[place].ordered && !set[place] {
                     set[place] = self.field_at(t, field) != NIL;
                 }
             }
         }
-        for (place, at) in &watch.variables {
+        for Variable { place, at, .. } in &watch.variables {
             let value = (*at as usize).checked_sub(1).map(|at| self.s[at]);
             set[*place as usize] |= value.is_some_and(|value| value != NIL);
         }
@@ -1776,8 +2004,8 @@ impl Vm {
             return;
         };
         let class = class_of(self.tables[t].layout) as usize;
-        for i in 0..watch.classes[class].fields.len() {
-            let field = watch.classes[class].fields[i];
+        for i in 0..watch.fields(class).len() {
+            let field = watch.fields(class)[i];
             let own = &watch.places[field.place as usize];
             let lost = !own.broken && self.field_at(t, &field) == NIL;
             if lost && !self.fits(&watch, own.kind, NIL) && watch.break_place(field.place) {
@@ -1794,8 +2022,8 @@ impl Vm {
             return Ok(());
         }
         self.watching(|vm, watch| {
-            for i in 0..watch.classes[class].fields.len() {
-                let place = watch.classes[class].fields[i].place;
+            for i in 0..watch.fields(class).len() {
+                let place = watch.fields(class)[i].place;
                 vm.hold_against(watch, place, NIL);
             }
         })
@@ -1804,7 +2032,7 @@ impl Vm {
     /// Code of the program that the evaluator runs is about to set a captured variable.
     pub fn stray_variable(&mut self, var: usize, value: Value) -> R<()> {
         self.watching(|vm, watch| {
-            let place = watch.variables.get(var).map_or(0, |own| own.0);
+            let place = watch.variable(var);
             vm.hold_against(watch, place, value);
         })
     }
@@ -1841,7 +2069,7 @@ impl Vm {
             let Some((reached, globals)) = watch
                 .functions
                 .get(proto as usize)
-                .map(|facts| (facts.flags & REACHED != 0, facts.globals))
+                .map(|facts| (usize::from(facts.flags) & REACHED != 0, facts.globals))
             else {
                 return;
             };
@@ -1849,7 +2077,7 @@ impl Vm {
                 if vm.try_adopt_table(watch, globals, env) {
                     return;
                 }
-                if watch.mark(vec![proto]) {
+                if watch.mark(proto) {
                     vm.note_break(watch);
                     if vm.x.explaining.is_on() {
                         let what = Broken {
@@ -1895,8 +2123,8 @@ impl Vm {
         let Some(facts) = watch.functions.get_mut(proto) else {
             return Way::Evaluated;
         };
-        let once = facts.flags & ONCE != 0;
-        let is_module = facts.flags & MODULE != 0;
+        let once = usize::from(facts.flags) & ONCE != 0;
+        let is_module = usize::from(facts.flags) & MODULE != 0;
         let first = once && if is_module { !facts.ran } else { vouched };
         if fresh || once && !first {
             self.lose_order(watch);
@@ -1907,7 +2135,7 @@ impl Vm {
             self.lose_order(watch);
             return Way::Evaluated;
         }
-        let may_wait = facts.flags & WAITS != 0;
+        let may_wait = usize::from(facts.flags) & WAITS != 0;
         if !self.runs(watch, &watch.functions[proto], f, a) {
             self.lose_order(watch);
             return Way::Evaluated;
@@ -1919,20 +2147,22 @@ impl Vm {
     }
 
     fn runs(&self, watch: &Watch, facts: &FunctionFacts, f: Value, a: Args) -> bool {
-        let compiled = facts.flags & (REACHED | ENTERED | ASKS_CALLER) == REACHED | ENTERED;
+        let compiled =
+            usize::from(facts.flags) & (REACHED | ENTERED | ASKS_CALLER) == REACHED | ENTERED;
         if !compiled || facts.unsound || !self.is_ordinary(watch, f) {
             return false;
         }
-        let count = facts.params.len();
-        let mut params = facts.params.iter().enumerate();
+        let params = facts.params.of(&watch.params);
+        let count = params.len();
+        let mut params = params.iter().enumerate();
         if !params.all(|(i, kind)| self.fits(watch, *kind, self.arg(a, i))) {
             return false;
         }
         let extra = a.n.saturating_sub(count);
-        let known = extra >= facts.extra_min
-            && (facts.extra_end == 0 || extra < facts.extra_end)
+        let known = extra >= facts.extra_min as usize
+            && (facts.extra_end == 0 || extra < facts.extra_end as usize)
             && (count..count + extra).all(|i| self.fits(watch, facts.extra, self.arg(a, i)));
-        facts.flags & VARARG == 0 || known
+        usize::from(facts.flags) & VARARG == 0 || known
     }
 
     /// Whether a finalizer may run in the middle of compiled code: that reckons with those the program has by itself, as
@@ -1946,7 +2176,8 @@ impl Vm {
         self.watching(|vm, watch| {
             let facts = watch.functions.get(vm.funcs[finalizer.at()].proto as usize);
             facts.is_some_and(|facts| {
-                facts.flags & (FINALIZES | ONCE) == FINALIZES && vm.runs(watch, facts, finalizer, a)
+                usize::from(facts.flags) & (FINALIZES | ONCE) == FINALIZES
+                    && vm.runs(watch, facts, finalizer, a)
             })
         })
     }
@@ -1960,7 +2191,7 @@ impl Vm {
     pub(crate) fn captures(&mut self, proto: u32) -> R<bool> {
         self.watching(|_, watch| {
             let facts = watch.functions.get(proto as usize);
-            facts.is_some_and(|facts| facts.flags & CAPTURES != 0)
+            facts.is_some_and(|facts| usize::from(facts.flags) & CAPTURES != 0)
         })
     }
 
@@ -1988,7 +2219,7 @@ impl Vm {
             watch
                 .functions
                 .get(proto as usize)
-                .is_none_or(|facts| facts.flags & FRAME_BLIND == 0)
+                .is_none_or(|facts| usize::from(facts.flags) & FRAME_BLIND == 0)
         })
         .unwrap_or(true)
     }
@@ -2522,7 +2753,12 @@ impl Vm {
             for t in 1..vm.tables.len() {
                 vm.check_table_facts(watch, t);
             }
-            for (var, (place, at)) in watch.variables.iter().enumerate() {
+            for Variable {
+                number: var,
+                place,
+                at,
+            } in &watch.variables
+            {
                 if let Some(at) = (*at as usize).checked_sub(1) {
                     let value = vm.s[at];
                     // It is nil before its declaration, where no code can name it.
@@ -2550,7 +2786,7 @@ impl Vm {
         let Some(func) = self.funcs.get(value.at()).filter(|_| value.is_func()) else {
             return false;
         };
-        let listed = &watch.kinds[kind as usize].functions;
+        let listed = watch.kinds[kind as usize].functions.of(&watch.numbers);
         let facts = watch.functions.get(func.proto as usize);
         !func.fresh
             && facts.is_some_and(|facts| facts.unsound)
@@ -2560,9 +2796,9 @@ impl Vm {
     /// What a table holds in a field of its class.
     fn field_at(&self, t: usize, field: &Field) -> Value {
         let table = &self.tables[t];
-        match table.has_slots() && field.slot != usize::MAX {
-            true if t == GLOBALS.at() => self.s[self.x.program.first_global + field.slot],
-            true => table.slot(field.slot),
+        match table.has_slots() && field.slot != u32::MAX {
+            true if t == GLOBALS.at() => self.s[self.x.program.first_global + field.slot as usize],
+            true => table.slot(field.slot as usize),
             false => table.entry_of(field.name, self.seed).0,
         }
     }
@@ -2583,7 +2819,7 @@ impl Vm {
                 assert!(holds(items, *item), "table {t} has the item {item:?}");
             }
         }
-        for field in &facts.fields {
+        for field in watch.fields(class) {
             let (name, value) = (field.name, self.field_at(t, field));
             assert!(
                 holds(field.place, value),
@@ -2610,7 +2846,7 @@ mod tests {
     #[test]
     fn a_kind_tells_whole_numbers_and_signs_apart() {
         let kind = Kind {
-            allows: HAS_NUMBER | BOUNDED,
+            allows: (HAS_NUMBER | BOUNDED) as u32,
             low: 0.0,
             high: 10.0,
             ..Kind::default()
@@ -2623,37 +2859,139 @@ mod tests {
 
     #[test]
     fn a_broken_place_marks_whoever_leads_to_a_function_that_relied_on_it() {
-        let written = |numbers: &[usize]| {
-            let mut out = Writer::default();
-            out.functions(numbers);
-            Reader::new(out.done().leak()).functions()
-        };
-        let function = |callers: &[usize]| FunctionFacts {
-            flags: REACHED,
-            callers: written(callers),
+        // 0 calls 1, which calls 2 and itself, and 2 is read by a list in a list; 3 has nothing to do with them.
+        let (functions, mut out) = (4, Writer::default());
+        let lists: [&[usize]; 5] = [&[], &[2], &[functions + 1], &[0, 1], &[1]];
+        let mut at = 0;
+        let lists = lists.map(|list| {
+            let mut own = Writer::default();
+            own.functions(list);
+            let own = own.done().split_off(1);
+            out.raw(&own);
+            let from = at;
+            at += own.len() as u32;
+            List {
+                at: Range { from, to: at },
+                marked: false,
+            }
+        });
+        let function = |callers: u32| FunctionFacts {
+            flags: REACHED as u16,
+            callers,
             ..FunctionFacts::default()
         };
         let mut watch = Watch {
+            facts: out.done().leak(),
+            lists: lists.to_vec(),
             places: vec![
                 Place::default(),
                 Place {
-                    needed: written(&[2]),
+                    needed: 2,
                     ..Place::default()
                 },
             ],
-            // 0 calls 1, which calls 2 and itself; 3 has nothing to do with them.
-            functions: vec![
-                function(&[]),
-                function(&[0, 1]),
-                function(&[1]),
-                function(&[]),
-            ],
+            functions: vec![function(0), function(3), function(4), function(0)],
             ..Watch::default()
         };
         assert!(watch.break_place(1));
         let unsound: Vec<bool> = watch.functions.iter().map(|f| f.unsound).collect();
         assert_eq!(unsound, [true, true, true, false]);
         assert!(!watch.break_place(1), "it is broken for good");
+    }
+
+    fn encode_full_sample_facts(room: Room) -> &'static [u8] {
+        let mut out = Writer::default();
+        room.write(&mut out);
+        // Kind 0: bounded number + 2 listed strings + 2 table classes + 1 function.
+        out.number(HAS_NUMBER | BOUNDED | HAS_STRING | LISTED | HAS_TABLE | HAS_FUNCTION);
+        out.float(-5.0);
+        out.float(10.0);
+        out.number(2);
+        out.wide(Value::short(b"a").0);
+        out.wide(Value::short(b"b").0);
+        out.list(&[1, 2]);
+        out.list(&[0]);
+        // Kind 1: 1 table class + 1 function.
+        out.number(HAS_TABLE | HAS_FUNCTION);
+        out.list(&[1]);
+        out.list(&[2]);
+        // 4 interned lists: empty, CALL_ANYONE=[0], THROUGH_ANYONE=[1], nested=[3 + CALL_ANYONE].
+        for list in [&[][..], &[0], &[1], &[3 + CALL_ANYONE]] {
+            out.functions(list);
+        }
+        // Class 1 with ITEMS place (1) and FIELD place (2), then end of classes + adoptable.
+        for n in [1, ITEMS * 2, 0, 2, FIELD * 2 + 1, 1, 3] {
+            out.number(n);
+        }
+        out.wide(Value::short(b"x").0);
+        for n in [0, 0, 0] {
+            out.number(n);
+        }
+        out.list(&[1]);
+        // Two captured variables (numbers 2 and 7) with places 3 and 4, then specials.
+        for (var, place_list, static_slot) in [(2usize, 1usize, 5usize), (7, 2, 0)] {
+            for n in [var + 1, VARIABLE * 2, 0, place_list, static_slot] {
+                out.number(n);
+            }
+        }
+        for _ in 0..=SPECIALS {
+            out.number(0);
+        }
+        // 3 functions: 0 unreached, 1 reached with 2 params + vararg + callers list 3, 2 unreached.
+        for n in [0, REACHED | VARARG | ENTERED, 1, 2, 0, 0, 1, 4, 1, 3, 0] {
+            out.number(n);
+        }
+        out.done().leak()
+    }
+
+    #[test]
+    fn room_bytes_matches_watch_size_across_all_encoded_sections() {
+        let room = Room {
+            kinds: 2,
+            texts: 2,
+            numbers: 5,
+            lists: 4,
+            places: 4,
+            fields: 1,
+            variables: 2,
+            functions: 3,
+            params: 2,
+        };
+        static LAYOUTS: &[&[Value]] = &[&[], &[], &[]];
+        let encoded = encode_full_sample_facts(room);
+        assert_eq!(Watch::room(encoded, LAYOUTS), room.bytes(LAYOUTS.len()));
+        let mut watch = Watch::read(encoded, LAYOUTS);
+        assert_eq!(watch.size(), room.bytes(LAYOUTS.len()));
+        assert!(watch.classes[1].adoptable);
+        assert_eq!(watch.fields(1).len(), 1);
+        assert_eq!(watch.variable(2), 3);
+        assert_eq!(watch.variable(7), 4);
+        assert_eq!(watch.variable(5), 0);
+        assert!(watch.break_place(1));
+        assert!(watch.functions[1].unsound);
+        assert!(watch.functions[0].unsound);
+        assert!(!watch.functions[2].unsound);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn inflated_room_count_is_caught_on_decode() {
+        let mut room = Room {
+            kinds: 2,
+            texts: 2,
+            numbers: 5,
+            lists: 4,
+            places: 4,
+            fields: 1,
+            variables: 2,
+            functions: 3,
+            params: 2,
+        };
+        room.params += 1;
+        static LAYOUTS: &[&[Value]] = &[&[], &[], &[]];
+        let encoded = encode_full_sample_facts(room);
+        let _ = Watch::read(encoded, LAYOUTS);
     }
 
     #[test]
@@ -2846,9 +3184,9 @@ mod tests {
             layouts: &[&[], &[]],
             ..crate::rt::empty_program(false)
         };
-        let kind = |allows: usize, tables: Vec<u32>| Kind {
-            allows,
-            tables,
+        let kind = |allows: usize| Kind {
+            allows: allows as u32,
+            tables: Range { from: 0, to: 1 },
             ..Kind::default()
         };
         let place = |kind: u32| Place {
@@ -2861,7 +3199,8 @@ mod tests {
         };
         (class.own[META], class.own[ITEMS]) = (1, 2);
         let watch = Watch {
-            kinds: vec![kind(HAS_TABLE | HAS_NIL, vec![1]), kind(HAS_TRUE, vec![])],
+            kinds: vec![kind(HAS_TABLE | HAS_NIL), kind(HAS_TRUE)],
+            numbers: vec![1],
             places: vec![Place::default(), place(0), place(1)],
             classes: vec![ClassFacts::default(), class],
             ..Watch::default()
@@ -2890,11 +3229,12 @@ mod tests {
     fn refused_empty_tables_also_charge_watched_fields() {
         let (mut vm, mut watch) = one_class();
         let key = vm.str(b"required");
-        watch.classes[1].fields = vec![Field {
+        watch.fields = vec![Field {
             name: key,
             place: 2,
-            slot: usize::MAX,
+            slot: u32::MAX,
         }];
+        watch.classes[1].fields = Range { from: 0, to: 1 };
         let table = vm.new_table(0);
         assert!(!vm.try_adopt_table(&mut watch, 0, table));
         assert_eq!(watch.refused, 1);

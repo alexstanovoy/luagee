@@ -56,8 +56,13 @@ pub struct Facts<'a, 'f> {
     minding: &'a [FuncId],
     /// By place: extra functions that `emit` noted looking at.
     looked: HashMap<LocId, Vec<FuncId>>,
-    /// Reached functions that call through `flow.anyone`, sorted.
-    through_anyone: Vec<FuncId>,
+    /// Lists of functions; those that are the same are written once.
+    lists: Vec<Vec<u8>>,
+    listed: HashMap<Vec<u8>, usize>,
+    has_call_anyone: bool,
+    has_through_anyone: bool,
+    /// What the runtime makes room for before it reads any of it.
+    room: told::Room,
     /// Scratch buffer reused across places to avoid repeated allocations.
     needed_buf: Vec<FuncId>,
     absent: BTreeMap<ClassId, BTreeMap<Name, BTreeSet<FuncId>>>,
@@ -82,12 +87,6 @@ pub fn told(
         let names = absent.entry(*c).or_default();
         names.entry(name.clone()).or_default().insert(*f);
     }
-    let through_anyone: Vec<FuncId> = flow
-        .through_anyone
-        .iter()
-        .copied()
-        .filter(|&f| flow.infos[f].reached)
-        .collect();
     let mut facts = Facts {
         flow,
         plan,
@@ -97,23 +96,30 @@ pub fn told(
         finalizers,
         minding,
         looked,
-        through_anyone,
+        lists: Vec::new(),
+        listed: HashMap::default(),
+        has_call_anyone: false,
+        has_through_anyone: false,
+        room: told::Room::default(),
         needed_buf: Vec::new(),
         absent,
         value_of,
     };
+    facts.common_lists();
     let mut rest = Writer::default();
     facts.classes(&mut rest);
     facts.adoptable(&mut rest);
     facts.variables(&mut rest);
     facts.specials(&mut rest);
     facts.functions(&mut rest);
+    facts.room.kinds = facts.kinds.len();
+    facts.room.lists = facts.lists.len();
     let mut all = Writer::default();
-    all.number(facts.kinds.len());
-    let mut bytes = all.done();
-    facts.kinds.iter().for_each(|kind| bytes.extend(kind));
-    bytes.extend(rest.done());
-    bytes
+    facts.room.write(&mut all);
+    facts.kinds.iter().for_each(|kind| all.raw(kind));
+    facts.lists.iter().for_each(|list| all.raw(list));
+    all.raw(&rest.done());
+    all.done()
 }
 
 /// The numbers of the classes whose tables compiled code may give a mode without knowing the name, in order.
@@ -126,20 +132,74 @@ pub fn moded_numbers(flow: &Flow<'_>, plan: &Plan) -> Vec<usize> {
 }
 
 impl Facts<'_, '_> {
+    // --- lists ----------------------------------------------------------------------------------------------
+
+    /// The number of a list of functions in ascending order, some of which may be lists by [`Facts::list_member`].
+    fn list(&mut self, functions: &[usize]) -> usize {
+        let mut out = Writer::default();
+        out.functions(functions);
+        let next = self.lists.len();
+        *self.listed.entry(out.done()).or_insert_with_key(|written| {
+            self.lists.push(written.clone());
+            next
+        })
+    }
+
+    /// The lists others refer to have fixed numbers. Nearly every function of a large program calls what may be any
+    /// function, and nearly every one may be called so: naming the callers with each would take the product of both.
+    fn common_lists(&mut self) {
+        let mut callers: Vec<FuncId> = self.flow.infos[self.flow.anyone]
+            .callers
+            .iter()
+            .map(|caller| caller.func)
+            .collect();
+        callers.sort_unstable();
+        callers.dedup();
+        let reached = |f: &FuncId| self.flow.infos[*f].reached;
+        let through: Vec<FuncId> = self
+            .flow
+            .through_anyone
+            .iter()
+            .copied()
+            .filter(reached)
+            .collect();
+        self.has_call_anyone = !callers.is_empty();
+        self.has_through_anyone = !through.is_empty();
+        self.lists = vec![Vec::new(); told::COMMON];
+        for (number, functions) in [
+            (told::NOBODY, &[][..]),
+            (told::CALL_ANYONE, &callers),
+            (told::THROUGH_ANYONE, &through),
+        ] {
+            let mut out = Writer::default();
+            out.functions(functions);
+            self.lists[number] = out.done();
+        }
+        self.listed
+            .insert(self.lists[told::NOBODY].clone(), told::NOBODY);
+    }
+
+    /// A list as a member of another: past all functions.
+    fn list_member(&self, list: usize) -> usize {
+        self.flow.hir.funcs.len() + list
+    }
+
     // --- kinds ----------------------------------------------------------------------------------------------
 
     /// The number of what a type allows; kinds that are the same are written once.
     fn kind(&mut self, ty: &Ty) -> usize {
-        let written = self.write_kind(ty);
+        let (written, room) = self.write_kind(ty);
         let next = self.kinds.len();
         *self.known.entry(written).or_insert_with_key(|written| {
+            self.room.texts += room.texts;
+            self.room.numbers += room.numbers;
             self.kinds.push(written.clone());
             next
         })
     }
 
-    fn write_kind(&mut self, ty: &Ty) -> Vec<u8> {
-        let mut out = Writer::default();
+    fn write_kind(&mut self, ty: &Ty) -> (Vec<u8>, told::Room) {
+        let (mut out, mut room) = (Writer::default(), told::Room::default());
         let strange = ty.classes().any(|c| self.flow.is_strange(c));
         let host = ty.functions().last().is_some_and(|f| *f >= HOST);
         let mut flags = usize::from(ty.tags);
@@ -166,6 +226,7 @@ impl Facts<'_, '_> {
             out.float(ty.num.hi);
         }
         if let Some(texts) = ty.strings().or(ty.stems()) {
+            room.texts += texts.len();
             out.number(texts.len());
             for text in texts {
                 let value = (self.value_of)(text);
@@ -180,6 +241,7 @@ impl Facts<'_, '_> {
                 .map(|c| self.plan.classes[c].layout)
                 .collect();
             numbers.sort_unstable();
+            room.numbers += numbers.len();
             out.list(&numbers);
         }
         if !host {
@@ -189,9 +251,10 @@ impl Facts<'_, '_> {
             };
             let mut numbers: Vec<usize> = ty.functions().iter().map(number).collect();
             numbers.sort_unstable();
+            room.numbers += numbers.len();
             out.list(&numbers);
         }
-        out.done()
+        (out.done(), room)
     }
 
     // --- places ---------------------------------------------------------------------------------------------
@@ -221,17 +284,26 @@ impl Facts<'_, '_> {
         if self.flow.holds_anything(&ty) {
             return false;
         }
+        let through = self
+            .has_through_anyone
+            .then(|| self.list_member(told::THROUGH_ANYONE));
         self.flow
-            .readers_into(place, &self.through_anyone, extra, &mut self.needed_buf);
+            .readers_into(place, through, extra, &mut self.needed_buf);
         if self.needed_buf.is_empty() {
             return false;
         }
-        let kind = self.kind(&ty);
         let ordered = self.flow.order.is_relied_on(loc);
-        out.number(tag * 2 + usize::from(ordered));
-        out.number(kind);
-        out.functions(&self.needed_buf);
+        let needed = std::mem::take(&mut self.needed_buf);
+        self.fact(out, tag * 2 + usize::from(ordered), &ty, &needed);
+        self.needed_buf = needed;
         true
+    }
+
+    fn fact(&mut self, out: &mut Writer, tag: usize, ty: &Ty, needed: &[usize]) {
+        out.number(tag);
+        out.number(self.kind(ty));
+        out.number(self.list(needed));
+        self.room.places += 1;
     }
 
     fn classes(&mut self, out: &mut Writer) {
@@ -302,10 +374,8 @@ impl Facts<'_, '_> {
         let named = self.flow.locs[class.named].ty.clone();
         for (name, needed) in self.absent.get(&c).cloned().unwrap_or_default() {
             if self.flow.find_field(c, &name).is_none() {
-                let kind = self.kind(&named.clone().or(&Ty::NIL));
-                out.number(told::FIELD * 2);
-                out.number(kind);
-                out.functions(&needed.into_iter().collect::<Vec<_>>());
+                let needed: Vec<FuncId> = needed.into_iter().collect();
+                self.fact(out, told::FIELD * 2, &named.clone().or(&Ty::NIL), &needed);
                 self.name(out, c, &name);
             }
         }
@@ -326,6 +396,7 @@ impl Facts<'_, '_> {
     /// The name of a field, and one more than its slot; 0 for a hash entry.
     fn name(&mut self, out: &mut Writer, c: ClassId, name: &Name) {
         let value = (self.value_of)(name);
+        self.room.fields += 1;
         out.wide(value);
         out.number(self.slot(c, name).map_or(0, |slot| slot + 1));
     }
@@ -346,6 +417,7 @@ impl Facts<'_, '_> {
             let nil = own.starts_nil && !self.flow.order.is_relied_on(loc);
             let mut fact = Writer::default();
             if self.place(&mut fact, told::VARIABLE, loc, nil) {
+                self.room.variables += 1;
                 out.number(var + 1);
                 out.raw(&fact.done());
                 out.number(match self.plan.vars[var].store {
@@ -368,24 +440,19 @@ impl Facts<'_, '_> {
         if self.minding.is_empty() {
             return out.number(0);
         }
-        out.number((told::SPECIAL + told::OBSERVERS) * 2);
-        let nothing = self.kind(&Ty::NIL);
-        out.number(nothing);
-        out.functions(self.minding);
+        self.fact(
+            out,
+            (told::SPECIAL + told::OBSERVERS) * 2,
+            &Ty::NIL,
+            self.minding,
+        );
     }
 
     // --- functions ------------------------------------------------------------------------------------------
 
     /// What each function may be given, and who calls it.
     fn functions(&mut self, out: &mut Writer) {
-        let mut anyone_callers: Vec<FuncId> = self.flow.infos[self.flow.anyone]
-            .callers
-            .iter()
-            .map(|caller| caller.func)
-            .collect();
-        anyone_callers.sort_unstable();
-        anyone_callers.dedup();
-        out.number(self.flow.hir.funcs.len());
+        self.room.functions = self.flow.hir.funcs.len();
         for (f, func) in self.flow.hir.funcs.iter().enumerate() {
             let info = &self.flow.infos[f];
             let mut flags = 0;
@@ -411,6 +478,7 @@ impl Facts<'_, '_> {
             if !info.reached {
                 continue;
             }
+            self.room.params += func.params.len();
             for param in &func.params {
                 let kind = self.param(*param);
                 out.number(kind);
@@ -428,20 +496,21 @@ impl Facts<'_, '_> {
             let kind = self.kind(&env);
             out.number(kind);
             self.needed_buf.clear();
-            let mut saw_anyone = false;
+            let call_anyone = self.list_member(told::CALL_ANYONE);
             for caller in &info.callers {
                 if caller.func == self.flow.anyone {
-                    saw_anyone = true;
+                    if self.has_call_anyone {
+                        self.needed_buf.push(call_anyone);
+                    }
                 } else {
                     self.needed_buf.push(caller.func);
                 }
             }
-            if saw_anyone {
-                self.needed_buf.extend_from_slice(&anyone_callers);
-            }
             self.needed_buf.sort_unstable();
             self.needed_buf.dedup();
-            out.functions(&self.needed_buf);
+            let callers = std::mem::take(&mut self.needed_buf);
+            out.number(self.list(&callers));
+            self.needed_buf = callers;
         }
     }
 
@@ -461,4 +530,172 @@ fn is_bounded(ty: &Ty) -> bool {
 pub fn library_numbers(plan: &Plan) -> Vec<usize> {
     let numbers = plan.classes[..lib::TABLES].iter();
     numbers.map(super::plan::ClassPlan::number).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Folders;
+    use super::super::hir::Hir;
+    use super::*;
+    use crate::rt::codec::{Functions, Reader};
+
+    fn expand_list(lists: &[&'static [u8]], func_count: usize, list_id: usize) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        let mut seen = vec![false; lists.len()];
+        let mut stack = vec![list_id];
+        let mut members = Vec::new();
+        while let Some(id) = stack.pop() {
+            if std::mem::replace(&mut seen[id], true) {
+                continue;
+            }
+            members.clear();
+            Functions::new(lists[id]).read_into(&mut members);
+            for &m in &members {
+                let m = m as usize;
+                if m < func_count {
+                    out.insert(m);
+                } else {
+                    stack.push(m - func_count);
+                }
+            }
+        }
+        out
+    }
+
+    fn skip_kinds(from: &mut Reader, kinds: usize) {
+        for _ in 0..kinds {
+            let allows = from.number();
+            if allows & told::BOUNDED != 0 {
+                let _ = (from.float(), from.float());
+            }
+            if allows & (told::LISTED | told::BEGINNING) != 0 {
+                for _ in 0..from.number() {
+                    let _ = from.wide();
+                }
+            }
+            if allows & told::ANY_TABLE == 0 {
+                let _ = from.list();
+            }
+            if allows & told::ANY_FUNCTION == 0 {
+                let _ = from.list();
+            }
+        }
+    }
+
+    fn decode_callers(encoded: &'static [u8]) -> (told::Room, Vec<BTreeSet<usize>>) {
+        let mut from = Reader::new(encoded);
+        let room = told::Room::read(&mut from);
+        skip_kinds(&mut from, room.kinds);
+        let mut lists = Vec::with_capacity(room.lists);
+        for _ in 0..room.lists {
+            let count = from.number();
+            let begin = encoded.len() - from.left();
+            from.skip(count);
+            lists.push(&encoded[begin..begin + count]);
+        }
+        while from.number() != 0 {
+            loop {
+                let tag = from.number();
+                if tag == 0 {
+                    break;
+                }
+                let _ = (from.number(), from.number());
+                if tag / 2 == told::FIELD {
+                    let _ = (from.wide(), from.number());
+                }
+            }
+        }
+        let _ = from.list();
+        while from.number() != 0 {
+            let _ = (from.number(), from.number(), from.number(), from.number());
+        }
+        for _ in 0..told::SPECIALS {
+            if from.number() != 0 {
+                let _ = (from.number(), from.number());
+            }
+        }
+        let mut callers = Vec::with_capacity(room.functions);
+        for _ in 0..room.functions {
+            let flags = from.number();
+            if flags & told::REACHED == 0 {
+                callers.push(BTreeSet::new());
+                continue;
+            }
+            while from.number() != 0 {}
+            if flags & told::VARARG != 0 {
+                let _ = (from.number(), from.number(), from.number());
+            }
+            let _ = from.number();
+            let list_id = from.number();
+            callers.push(expand_list(&lists, room.functions, list_id));
+        }
+        (room, callers)
+    }
+
+    #[test]
+    fn interned_facts_stay_linear_and_expand_to_exact_callers() {
+        const N: usize = 300;
+        let mut src = String::from(
+            "shared = 1\nlocal fns = { tostring, tonumber, type, next, pairs, ipairs, select, \
+             math.abs, math.floor, math.ceil }\n",
+        );
+        for i in 0..N {
+            src.push_str(&format!(
+                "function f{i}(k) return k and fns[k](nil) or shared + {i} end\nfns[#fns + 1] = f{i}\n"
+            ));
+        }
+        src.push_str(
+            "assert(loadstring('return 1 --' .. tostring(1)))()\n\
+             for i = 11, #fns do fns[i](i == 11 and 12 or nil) end\n",
+        );
+
+        let mut hir = Hir::default();
+        let main = hir.add_chunk(src.as_bytes(), b"=many").expect("parse");
+        let mut folders = Folders::default();
+        let mut flow = Flow::new(hir, main, &mut folders);
+        flow.meet_strangers(&[], false);
+        flow.run();
+        let (plan, looks) = (Plan::new(&flow), Looks::default());
+        let (entered, finalizers) = (HashSet::default(), HashSet::default());
+        let mut next_str = 0u64;
+        let bytes = told(
+            &flow,
+            &plan,
+            &looks,
+            (&entered, &finalizers, &[]),
+            &mut |_| {
+                next_str += 1;
+                next_str
+            },
+        );
+        let leaked: &'static [u8] = bytes.leak();
+        let (room, decoded_callers) = decode_callers(leaked);
+        assert!(leaked.len() < 40_000, "facts len: {}", leaked.len());
+        assert!(
+            room.bytes(plan.layouts.len()) < 200_000,
+            "room bytes: {}",
+            room.bytes(plan.layouts.len())
+        );
+
+        let anyone_callers: BTreeSet<usize> = flow.infos[flow.anyone]
+            .callers
+            .iter()
+            .map(|c| c.func)
+            .collect();
+        assert!(anyone_callers.len() >= N);
+        for f in 0..flow.hir.funcs.len() {
+            let info = &flow.infos[f];
+            let mut expected = BTreeSet::new();
+            if info.reached {
+                for caller in &info.callers {
+                    if caller.func == flow.anyone {
+                        expected.extend(&anyone_callers);
+                    } else {
+                        expected.insert(caller.func);
+                    }
+                }
+            }
+            assert_eq!(decoded_callers[f], expected, "caller mismatch on func {f}");
+        }
+    }
 }
