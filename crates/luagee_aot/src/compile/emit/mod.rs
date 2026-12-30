@@ -29,7 +29,7 @@ use super::plan::{Plan, Repr, Ret, Store};
 use super::ty::{self, FALSE, HEAP, NIL, NUM, Num, STR, Ty};
 use crate::rt::dynamic::own::{self, Code};
 use crate::rt::{SHORT_MAX, Value, lib};
-use exits::{Exits, Step};
+use exits::{ExitTables, Exits, Step};
 
 /// Weighted frame size covered by a single tail-call stack unit (small and typical dispatchers cost 1 unit).
 const TAIL_BASE_WEIGHT: u32 = 20;
@@ -234,6 +234,8 @@ pub struct Emit<'a, 'f> {
     observer_safe: HashSet<FuncId>,
     /// Where the function being printed can be left for the evaluator, and what it holds for that.
     leaving: Exits,
+    /// Compact static exit-frame tables shared across all deoptimization sites.
+    exit_tables: ExitTables,
     /// The operation being printed, when it is not what its expression comes to.
     step: Option<Step>,
     /// The last call after which the function was left if it must be.
@@ -352,6 +354,7 @@ impl<'a, 'f> Emit<'a, 'f> {
             pure: Default::default(),
             observer_safe: HashSet::default(),
             leaving: Exits::default(),
+            exit_tables: ExitTables::default(),
             step: None,
             asked: None,
             units: vec![Code::default(); flow.hir.funcs.len()],
@@ -2141,6 +2144,7 @@ impl Emit<'_, '_> {
             }
         }
         self.find_single(&texts);
+        self.exit_tables.compact();
         let mut shards = vec![String::new()];
         for &f in reached {
             let is_full = shards.last().is_some_and(|shard| shard.len() > SHARD);
@@ -2752,6 +2756,7 @@ impl Emit<'_, '_> {
             .ok();
         }
         out.push_str("];\n\n");
+        self.emit_exit_table(&mut out);
         for (i, data) in self.datas.iter().enumerate() {
             writeln!(
                 out,
@@ -2767,6 +2772,22 @@ impl Emit<'_, '_> {
         writeln!(out, "fn open(vm: &mut Vm) {{\n{start}}}\n").ok();
         out.push_str(functions);
         out
+    }
+
+    fn emit_exit_table(&self, out: &mut String) {
+        if self.exit_tables.is_empty() {
+            return;
+        }
+        out.push_str("static E: luagee_aot_rt::ExitTable = luagee_aot_rt::ExitTable {\nops: ");
+        out.push_str(&bytes(&self.exit_tables.ops));
+        out.push_str(",\nconsts: &[");
+        for (i, bits) in self.exit_tables.final_consts.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write!(out, "Value({bits:#x})").ok();
+        }
+        out.push_str("],\n};\n\n");
     }
 
     /// Replaces the marks of a body, now that every function's needs are known.
@@ -2871,6 +2892,10 @@ impl Emit<'_, '_> {
                 ("k", _) if own.throws => out.push(')'),
                 ("l", _) if own.framed => out.push_str("vm.top = fp;\n"),
                 ("h", _) => out.push_str(if own.framed { "fp" } else { "usize::MAX" }),
+                ("x", _) => {
+                    let (start, end) = self.exit_tables.range(f.parse().unwrap_or(0));
+                    _ = write!(out, "{start}, {end}");
+                }
                 ("C", _) if own.slots > 0 || own.vararg => {
                     let mut parts = Vec::new();
                     if own.slots > 0 {

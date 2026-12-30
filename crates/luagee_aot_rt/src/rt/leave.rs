@@ -6,23 +6,141 @@
 //! it gets something like an error, takes the results from where they wait, and hands over as well, because what called
 //! a function that relied on something relied on it, too. Whoever calls through the function's value sees nothing.
 
+use crate::ExitFrame;
+
 use super::call::Args;
 use super::dynamic::Rest;
 use super::error::{Kind, R, Site, Thrown};
-use super::value::{NIL, Value};
+use super::value::{FALSE, NIL, TRUE, Value};
 use super::{CALL, Vm};
 
 const NO_ARGS: Args = Args { base: 0, n: 0 };
+/// Inline staging buffer size for reconstructing compacted exit frames before writing to `Vm::stack`.
+const INLINE_FRAME_CAP: usize = 64;
 
 #[inline(always)]
 fn extra_or_empty(extra: Option<Args>) -> Args {
     extra.unwrap_or(NO_ARGS)
 }
 
+#[inline]
+fn decode_varint(ops: &[u8], cursor: &mut usize) -> u32 {
+    let (mut val, mut shift) = (0u32, 0u32);
+    loop {
+        let byte = ops[*cursor];
+        *cursor += 1;
+        val |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return val;
+        }
+        shift += 7;
+    }
+}
+
+#[inline]
+fn decode_slot(
+    vm: &Vm,
+    fp: usize,
+    consts: &[Value],
+    extras: &[Value],
+    extra_i: &mut usize,
+    op: u32,
+) -> Value {
+    match op {
+        0 => NIL,
+        1 => {
+            let v = extras[*extra_i];
+            *extra_i += 1;
+            v
+        }
+        2 => FALSE,
+        3 => TRUE,
+        n if n & 1 == 0 => {
+            debug_assert!(
+                fp != usize::MAX,
+                "shadow-stack exit op requires a framed function"
+            );
+            vm.stack[fp + ((n - 4) >> 1) as usize]
+        }
+        n => consts[((n - 5) >> 1) as usize],
+    }
+}
+
 impl Vm {
     #[inline(always)]
     fn leave_home(&self, home: usize) -> usize {
         if home == usize::MAX { self.top } else { home }
+    }
+
+    /// Reconstructs a compacted exit frame from `frame` and hands it over to the evaluator.
+    #[cold]
+    #[inline(never)]
+    fn hand_over_frame(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: ExitFrame<'_>,
+        given: R<Args>,
+    ) -> R<Rest> {
+        let base_home = self.leave_home(home);
+        let given = match given {
+            Ok(given) => given,
+            Err(thrown) => {
+                self.top = base_home;
+                return Err(thrown);
+            }
+        };
+        let ops = &frame.table.ops[frame.start as usize..frame.end as usize];
+        let consts = frame.table.consts;
+        let (mut cursor, mut extra_i) = (0usize, 0usize);
+        let mut inline_buf = [NIL; INLINE_FRAME_CAP];
+        let mut len = 0usize;
+        while cursor < ops.len() && len < INLINE_FRAME_CAP {
+            let op = decode_varint(ops, &mut cursor);
+            inline_buf[len] = decode_slot(self, home, consts, frame.extras, &mut extra_i, op);
+            len += 1;
+        }
+        if cursor == ops.len() {
+            debug_assert_eq!(extra_i, frame.extras.len());
+            self.top = base_home;
+            return self.hand_over(at, extra_or_empty(extra), &inline_buf[..len], Ok(given));
+        }
+        let mut spill_buf = Vec::with_capacity(len + (ops.len() - cursor));
+        spill_buf.extend_from_slice(&inline_buf[..len]);
+        while cursor < ops.len() {
+            let op = decode_varint(ops, &mut cursor);
+            spill_buf.push(decode_slot(
+                self,
+                home,
+                consts,
+                frame.extras,
+                &mut extra_i,
+                op,
+            ));
+        }
+        debug_assert_eq!(extra_i, frame.extras.len());
+        self.top = base_home;
+        self.hand_over(at, extra_or_empty(extra), &spill_buf, Ok(given))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leave_frame(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: ExitFrame<'_>,
+        given: R<Args>,
+    ) -> Thrown {
+        let base_home = self.leave_home(home);
+        let rest = self.hand_over_frame(at, extra, home, frame, given);
+        let done = rest.and_then(|rest| match self.x.program.loading {
+            Some(loading) => (loading.go_on)(self, rest),
+            None => unreachable!("only a program that loads code is left"),
+        });
+        self.end_left(base_home, done)
     }
 
     /// Calls what may be anybody's function from a traced non-tail site.
@@ -77,10 +195,9 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
     ) -> Thrown {
-        self.top = self.leave_home(home);
-        self.leave(at, extra_or_empty(extra), frame, Ok(NO_ARGS))
+        self.leave_frame(at, extra, home, frame, Ok(NO_ARGS))
     }
 
     /// [`Vm::leave`] with the single value an operation produced.
@@ -91,12 +208,11 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         given: Value,
     ) -> Thrown {
         let given = self.args(&[given]);
-        self.top = self.leave_home(home);
-        self.leave(at, extra_or_empty(extra), frame, given)
+        self.leave_frame(at, extra, home, frame, given)
     }
 
     /// [`Vm::leave`] with a list of values an operation produced.
@@ -107,12 +223,11 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         given: &[Value],
     ) -> Thrown {
         let given = self.args(given);
-        self.top = self.leave_home(home);
-        self.leave(at, extra_or_empty(extra), frame, given)
+        self.leave_frame(at, extra, home, frame, given)
     }
 
     /// [`Vm::leave`] with all results already on the stack at `given`.
@@ -123,11 +238,10 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         given: Args,
     ) -> Thrown {
-        self.top = self.leave_home(home);
-        self.leave(at, extra_or_empty(extra), frame, Ok(given))
+        self.leave_frame(at, extra, home, frame, Ok(given))
     }
 
     /// [`Vm::leave`] with the outcome of a direct call, popping its trace frame when it did not fail.
@@ -138,15 +252,14 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         given: R<Args>,
         traced: bool,
     ) -> Thrown {
         if traced {
             self.trace_given(&given);
         }
-        self.top = self.leave_home(home);
-        self.leave(at, extra_or_empty(extra), frame, given)
+        self.leave_frame(at, extra, home, frame, given)
     }
 
     /// [`Vm::leave`] after a direct stack-returning call whose outcome is `given.0` at `given.1`.
@@ -157,7 +270,7 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         (outcome, base): (R<usize>, usize),
         (site, traced): (&Site, bool),
     ) -> Thrown {
@@ -176,10 +289,9 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
     ) -> R<Rest> {
-        self.top = self.leave_home(home);
-        self.hand_over(at, extra_or_empty(extra), frame, Ok(NO_ARGS))
+        self.hand_over_frame(at, extra, home, frame, Ok(NO_ARGS))
     }
 
     /// [`Vm::hand_over`] with the single value an operation produced.
@@ -190,12 +302,11 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         given: Value,
     ) -> R<Rest> {
         let given = self.args(&[given]);
-        self.top = self.leave_home(home);
-        self.hand_over(at, extra_or_empty(extra), frame, given)
+        self.hand_over_frame(at, extra, home, frame, given)
     }
 
     /// [`Vm::hand_over`] with a list of values an operation produced.
@@ -206,12 +317,11 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         given: &[Value],
     ) -> R<Rest> {
         let given = self.args(given);
-        self.top = self.leave_home(home);
-        self.hand_over(at, extra_or_empty(extra), frame, given)
+        self.hand_over_frame(at, extra, home, frame, given)
     }
 
     /// [`Vm::hand_over`] with all results already on the stack at `given`.
@@ -222,11 +332,10 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         given: Args,
     ) -> R<Rest> {
-        self.top = self.leave_home(home);
-        self.hand_over(at, extra_or_empty(extra), frame, Ok(given))
+        self.hand_over_frame(at, extra, home, frame, Ok(given))
     }
 
     /// [`Vm::hand_over`] with the outcome of a direct call, popping its trace frame when it did not fail.
@@ -237,15 +346,14 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         given: R<Args>,
         traced: bool,
     ) -> R<Rest> {
         if traced {
             self.trace_given(&given);
         }
-        self.top = self.leave_home(home);
-        self.hand_over(at, extra_or_empty(extra), frame, given)
+        self.hand_over_frame(at, extra, home, frame, given)
     }
 
     /// [`Vm::hand_over`] after a direct stack-returning call whose outcome is `given.0` at `given.1`.
@@ -256,7 +364,7 @@ impl Vm {
         at: (u32, u32, u64),
         extra: Option<Args>,
         home: usize,
-        frame: &[Value],
+        frame: ExitFrame<'_>,
         (outcome, base): (R<usize>, usize),
         (site, traced): (&Site, bool),
     ) -> R<Rest> {
