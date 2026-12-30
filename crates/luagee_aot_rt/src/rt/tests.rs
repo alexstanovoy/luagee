@@ -8,7 +8,10 @@ use luagee_core::{Limit, Limits};
 use super::async_rt::Status;
 use super::gc::Observers;
 use super::value::NIL;
-use super::{GLOBALS, HOLLOW, Site, TableEntry, TableReads, Thrown, Tm, UserData, Value, Vm, lib};
+use super::{
+    EVAL_PROGRAM, GLOBALS, HOLLOW, Site, TableEntry, TableReads, Thrown, Tm, UserData, Value, Vm,
+    lib,
+};
 
 /// A state that may hold so many bytes more than it does.
 fn with_room(room: isize) -> Vm {
@@ -1238,4 +1241,52 @@ fn observed_read_dead_thread_sweep_work_is_linear_in_active_misses() {
         vm.finish_observed_miss(m, false);
     }
     assert!(vm.x.in_flight_misses.is_empty());
+}
+
+// --- the calls under way -------------------------------------------------------------------------------------
+
+#[test]
+fn the_lists_of_calls_are_counted_whenever_they_grow_and_only_then() {
+    let mut vm = Vm::new(&EVAL_PROGRAM, 0);
+    let lua = vm.new_func(super::Func::new(super::call::unset, super::spill, 0));
+    let library = function("_G", "print");
+    vm.collect(&[lua]).expect("little is held");
+    assert_eq!(vm.held(), vm.measure());
+    let rest = vm.held();
+    let mut sizes = vec![0];
+    // Runs of either kind: the list of Lua functions grows at other calls than the list of all.
+    for i in 0..1000 {
+        vm.trace_call(if i / 7 % 3 == 0 { library } else { lua }, &LINE);
+        assert_eq!(vm.held(), vm.measure(), "after call {i}");
+        let size = vm.held() - rest;
+        if sizes.last() != Some(&size) {
+            sizes.push(size);
+        }
+    }
+    let lists = |calls: isize, lua_calls: isize| 32 * calls + 4 * lua_calls;
+    assert_eq!(sizes[..4], [0, lists(4, 0), lists(8, 0), lists(8, 4)]);
+    assert_eq!(sizes.last(), Some(&lists(1024, 1024)));
+
+    for _ in 0..1000 {
+        vm.trace_return();
+    }
+    vm.trace_call(lua, &LINE);
+    assert_eq!(vm.held() - rest, lists(1024, 1024), "the room is kept");
+    assert_eq!(vm.held(), vm.measure());
+}
+
+#[test]
+fn a_list_of_calls_that_grows_past_the_limit_makes_a_collection_due() {
+    let mut vm = Vm::new(&EVAL_PROGRAM, 0);
+    vm.set_limits(&Limits::DEFAULT.with_memory(Limits::MIN_MEMORY));
+    let library = function("_G", "print");
+    let calls = (0..).take_while(|_| {
+        vm.trace_call(library, &LINE);
+        vm.poll(&[]).is_ok()
+    });
+    let most = Limits::MIN_MEMORY / 32;
+    assert!(
+        calls.count() <= most,
+        "no more calls than there is room for"
+    );
 }

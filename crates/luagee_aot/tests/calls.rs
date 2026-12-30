@@ -272,3 +272,69 @@ fn library_calls_that_count_fuel_give_the_same() {
 fn the_same_programs_end_the_same_when_they_are_loaded_at_run_time() {
     Batch::launcher(false).check(&programs(), Program::interpret, &[PLAIN]);
 }
+
+/// Calls of every kind inside each other, to depths around those at which the lists that keep them grow.
+const NESTED_CALLS: &str = "
+local function at(level) local info = debug.getinfo(level, 'Sl') return info and info.currentline or 'none' end
+local function bottom()
+  local calls = debug.traceback('', 1):gsub('\\n%s*', ';')
+  return at(1) .. ' ' .. at(2) .. ' ' .. at(3) .. calls
+end
+local function deep(n, how)
+  if n == 0 then return (bottom()) end
+  local found
+  if how == 1 or n % 3 ~= 0 then
+    found = deep(n - 1, how)
+  elseif how == 2 then
+    table.sort({ 2, 1 }, function(a, b) found = found or deep(n - 1, how) return a < b end)
+  elseif how == 3 then
+    local _, inner = pcall(deep, n - 1, how)
+    found = inner
+  else
+    found = ('x'):gsub('x', function() return '<' .. deep(n - 1, how) .. '>' end)
+  end
+  return found
+end
+for how = 1, 4 do
+  for _, n in ipairs({ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 64, 65, 130 }) do print(how, n, deep(n, how)) end
+end
+-- What failed is taken off the lists at once, and they fill again from there.
+local function fails(n) if n == 0 then error('bottom') end local r = fails(n - 1) return r end
+local function seen(e) return e .. debug.traceback('', 2):gsub('\\n%s*', ';') end
+for _, n in ipairs({ 3, 4, 200, 5, 1000, 2 }) do print(n, xpcall(function() return fails(n) end, seen)) print(at(1), at(2)) end
+-- Every coroutine has lists of its own.
+local all = {}
+for i = 1, 4 do all[i] = coroutine.wrap(function(n) while true do n = coroutine.yield(deep(n, i)) end end) end
+for _, n in ipairs({ 4, 9, 40, 1 }) do for i = 1, 4 do print(i, n, all[i](n)) end end
+-- Handlers of calls and events are calls, too.
+local called = setmetatable({}, { __call = function(self, n, ...) if n == 0 then return bottom() end local r = self(n - 1, ...) return r end })
+local read = setmetatable({}, { __index = function(t, n) if n == 0 then return bottom() end return (t[n - 1]) end })
+for _, n in ipairs({ 0, 3, 4, 8, 20 }) do print(n, called(n)) print(n, read[n]) end
+";
+
+#[test]
+fn tracebacks_show_the_same_calls_however_deep_they_nest_and_how_often_they_fail() {
+    let program = Program {
+        name: "nested_calls".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "nested.lua".to_owned(),
+        text: NESTED_CALLS.as_bytes().to_vec(),
+    };
+    let (expected, spent) = program.interpret_counting();
+    assert_eq!(expected.error, None);
+    for (name, open) in [("nested_calls_closed", false), ("nested_calls_open", true)] {
+        let options = Options {
+            fuel: true,
+            trace: true,
+            open,
+            closed: !open,
+            ..Options::default()
+        };
+        let batch = Batch::build(name, std::slice::from_ref(&program), &options);
+        for settings in [PLAIN, support::STRESS] {
+            let (ended, units) = batch.run_counting(&program, settings);
+            assert_eq!(expected.difference(&ended), None, "{name} {settings:?}");
+            assert_eq!(units, spent, "{name} {settings:?}");
+        }
+    }
+}

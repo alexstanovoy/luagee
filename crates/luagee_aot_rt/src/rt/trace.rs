@@ -50,6 +50,35 @@ impl Trace {
         let calls = self.calls.iter();
         gray.extend(calls.flat_map(|call| [call.function, call.replaced]));
     }
+
+    /// Whether a call can be noted without more room for it.
+    #[inline(always)]
+    fn has_room(&self, is_lua: bool) -> bool {
+        self.calls.len() < self.calls.capacity()
+            && (!is_lua || self.lua_calls.len() < self.lua_calls.capacity())
+    }
+
+    #[inline(always)]
+    fn push(&mut self, function: Value, site: &Site, is_lua: bool) {
+        let at = self.calls.len() as u32;
+        self.calls.push(Call {
+            function,
+            site: *site,
+            replaced: NIL,
+        });
+        if is_lua {
+            self.lua_calls.push(at);
+        }
+    }
+
+    /// Takes the innermost call off.
+    #[inline(always)]
+    fn pop(&mut self) -> Option<Call> {
+        let call = self.calls.pop()?;
+        let at = self.calls.len() as u32;
+        self.lua_calls.pop_if(|last| *last == at);
+        Some(call)
+    }
 }
 
 /// A Lua function under way: its prototype, the line it is at, and the name it was called by, if any.
@@ -62,38 +91,39 @@ struct Active<'a> {
 impl Vm {
     /// Goes into what is called at a site.
     pub fn trace_call(&mut self, called: Value, site: &Site) {
-        let function = if called.is_func() {
-            called
+        if !called.is_func() {
+            return self.trace_handler(called, site);
+        }
+        let is_lua = self.is_lua_func(called);
+        let trace = &mut self.x.trace;
+        if trace.has_room(is_lua) {
+            trace.push(called, site, is_lua);
         } else {
-            self.function_of(called)
-        };
+            self.push_growing(called, site, is_lua);
+        }
+    }
+
+    /// The same for what is no function: its handler is called.
+    #[inline(never)]
+    fn trace_handler(&mut self, called: Value, site: &Site) {
+        let function = self.function_of(called);
         if function == NIL {
             // Non-callable targets fail at the caller site without entering a callee frame.
             self.trace_here(site);
             return;
         }
-        let is_lua = function.is_func() && self.funcs[function.at()].proto < NATIVE;
-        let idx = self.x.trace.calls.len() as u32;
-        let before = self.x.trace.size();
-        self.x.trace.calls.push(Call {
-            function,
-            site: *site,
-            replaced: NIL,
-        });
-        if is_lua {
-            self.x.trace.lua_calls.push(idx);
-        }
-        let after = self.x.trace.size();
-        if after > before {
-            self.count_calls(after - before);
-        }
+        self.trace_call(function, site);
     }
 
-    /// Counts what the list of calls grew by, among what the state holds: it goes with its coroutine, and no collection
-    /// has to find it.
+    /// Makes room for one more call, and counts what the lists grew by among what the state holds: it goes with its
+    /// coroutine, and no collection has to find it. Nothing else makes them grow.
     #[cold]
     #[inline(never)]
-    fn count_calls(&mut self, grown: isize) {
+    fn push_growing(&mut self, function: Value, site: &Site, is_lua: bool) {
+        let trace = &mut self.x.trace;
+        let before = trace.size();
+        trace.push(function, site, is_lua);
+        let grown = trace.size() - before;
         self.count_aside(grown);
         if self.is_over() {
             self.fall_due();
@@ -116,11 +146,7 @@ impl Vm {
             // The call itself fails (`NotCallable` / `CallsLoop`): keep the caller's frame.
             return;
         }
-        if let Some(call) = self.x.trace.calls.pop() {
-            let popped_idx = self.x.trace.calls.len() as u32;
-            if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
-                self.x.trace.lua_calls.pop();
-            }
+        if let Some(call) = self.x.trace.pop() {
             self.trace_call(target, &call.site);
             if self.x.trace.calls.len() == 1 && !self.releases_tail(target) {
                 self.x.trace.calls[0].replaced = call.function;
@@ -158,11 +184,7 @@ impl Vm {
     }
 
     pub fn trace_return(&mut self) {
-        if let Some(call) = self.x.trace.calls.pop() {
-            let popped_idx = self.x.trace.calls.len() as u32;
-            if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
-                self.x.trace.lua_calls.pop();
-            }
+        if let Some(call) = self.x.trace.pop() {
             self.x.trace.here = call.site.unnamed();
         }
     }
@@ -266,24 +288,13 @@ impl Vm {
             // Non-callable metamethod fails inside `wrapper`; keep `wrapper`'s C frame on the trace.
             return None;
         }
-        if self
-            .x
-            .trace
-            .calls
-            .last()
-            .is_some_and(|c| c.function == wrapper)
-        {
-            let prev = self.x.trace.calls.pop().expect("checked");
-            let popped_idx = self.x.trace.calls.len() as u32;
-            if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
-                self.x.trace.lua_calls.pop();
-            }
-            self.trace_call(target, &prev.site.unnamed());
-            Some(prev)
-        } else {
+        if self.top_traced_function() != Some(wrapper) {
             self.entered(target);
-            None
+            return None;
         }
+        let prev = self.x.trace.pop()?;
+        self.trace_call(target, &prev.site.unnamed());
+        Some(prev)
     }
 
     /// Restores the entry replaced by [`Vm::entered_replacing`] on normal return.
@@ -296,17 +307,10 @@ impl Vm {
             return;
         }
         if let Some(prev) = prev {
-            if self.x.trace.calls.pop().is_some() {
-                let popped_idx = self.x.trace.calls.len() as u32;
-                if self.x.trace.lua_calls.last().copied() == Some(popped_idx) {
-                    self.x.trace.lua_calls.pop();
-                }
-            }
-            let idx = self.x.trace.calls.len() as u32;
-            let is_lua = prev.function.is_func() && self.funcs[prev.function.at()].proto < NATIVE;
-            self.x.trace.calls.push(prev);
-            if is_lua {
-                self.x.trace.lua_calls.push(idx);
+            self.x.trace.pop();
+            self.trace_call(prev.function, &prev.site);
+            if let Some(call) = self.x.trace.calls.last_mut() {
+                call.replaced = prev.replaced;
             }
         } else {
             self.trace_return();

@@ -712,6 +712,60 @@ fn a_program_fits_into_about_as_much_memory_as_on_the_interpreter() {
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+/// Calls that are kept for tracebacks take memory as deep as they nest: with less than that a program ends, protected
+/// calls or not, and it is the same to the program where they are not kept.
+#[test]
+fn calls_kept_for_tracebacks_run_out_of_memory_as_everything_else_does() {
+    const DEPTH: usize = 6000;
+    let deep = format!(
+        "\
+local last
+local function deep(n) if n == 0 then last = {{ n }} return 0 end local r = deep(n - 1) return r + 1 end
+print(pcall(deep, {DEPTH}))
+"
+    );
+    let waiting = format!(
+        "\
+local function wait(n) if n == 0 then return coroutine.yield(0) end local r = wait(n - 1) return r + 1 end
+local all, sum = {{}}, 0
+for i = 1, 60 do all[i] = coroutine.create(wait) assert(coroutine.resume(all[i], {DEPTH} / 60)) end
+for i = 1, 60 do local _, r = coroutine.resume(all[i], i) sum = sum + r end
+print(sum)
+"
+    );
+    let programs = [named("deep_calls", deep), named("waiting_calls", waiting)];
+    let needs = |name: &str, trace: bool| {
+        let options = Options {
+            trace,
+            closed: true,
+            ..counting_fuel()
+        };
+        let batch = Batch::build(name, &programs, &options);
+        support::each(&programs, |program| {
+            least(|memory| {
+                let limit = memory.to_string();
+                let ended = batch.run(program, &[("LUAGEE_AOT_MEMORY", &limit)]);
+                if ended.error.is_none() {
+                    assert_eq!(ended.printed, program.interpret().printed);
+                    return true;
+                }
+                assert_eq!(ended.error.as_deref(), Some("out of memory"));
+                assert_eq!(ended.printed, b"", "nothing goes on after that");
+                false
+            })
+        })
+    };
+    let (kept, not_kept) = (needs("calls_kept", true), needs("calls_not_kept", false));
+    for ((program, kept), not_kept) in programs.iter().zip(kept).zip(not_kept) {
+        let calls = kept.saturating_sub(not_kept);
+        assert!(
+            (16 * DEPTH..80 * DEPTH).contains(&calls),
+            "{}: {kept} bytes with its calls and {not_kept} without",
+            program.name
+        );
+    }
+}
+
 /// Programs that make far more than they keep, each in a place of its own.
 const WASTERS: [(&str, &str); 15] = [
     (
