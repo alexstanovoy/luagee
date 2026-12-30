@@ -80,11 +80,13 @@ impl Text {
 
 impl Vm {
     /// Runs code that puts a text together, in storage that is kept for that: most are short, and need none of their own.
+    #[inline]
     pub fn with_text<T>(&mut self, work: impl FnOnce(&mut Vm, &mut Text) -> R<T>) -> R<T> {
         self.with_text_up_to(self.longest(), work)
     }
 
     /// The same for a text that has a limit of its own.
+    #[inline]
     pub(super) fn with_text_up_to<T>(
         &mut self,
         longest: usize,

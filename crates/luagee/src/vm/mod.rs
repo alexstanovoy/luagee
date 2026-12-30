@@ -722,15 +722,9 @@ pub(crate) fn push_root_vec(
 }
 
 impl RootGuard<'_> {
-    /// Roots `value` for the lifetime of this guard and returns its slot index for [`set_root`](Self::set_root).
+    /// Roots `value` for the lifetime of this guard and returns its slot index.
     pub(crate) fn push_root(&mut self, value: SlotVal) -> Result<usize, LuaError> {
         push_root_vec(&mut self.vm.heap, &mut self.vm.temp_roots, value, false)
-    }
-
-    /// Replaces a previously pushed temporary root slot, maintaining the GC write barrier.
-    pub(crate) fn set_root(&mut self, slot: usize, value: SlotVal) {
-        self.vm.heap.barrier(value);
-        self.vm.temp_roots[slot] = value;
     }
 }
 

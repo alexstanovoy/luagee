@@ -5,6 +5,7 @@
 
 pub mod base;
 pub mod bit;
+pub mod buffer;
 pub mod debug;
 pub mod error;
 pub mod format;
