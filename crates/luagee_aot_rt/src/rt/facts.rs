@@ -48,6 +48,13 @@ pub const FIELD: usize = 6;
 pub const VARIABLE: usize = 7;
 pub const SPECIAL: usize = 8;
 
+/// How many entries of tables are looked at in vain in the life of a state: some milliseconds of work.
+const REFUSALS: usize = 1 << 20;
+
+/// How many tables are looked at for one: its metatable, the metatable of that, and so on. A script can make such a chain
+/// of any length, and each takes native stack.
+const LINKS: usize = 8;
+
 /// The integers the compiler counts on to be exact end there.
 pub const EXACT: f64 = 2_251_799_813_685_248.0;
 
@@ -909,6 +916,9 @@ pub struct Watch {
     variables: Vec<(u32, u32)>,
     specials: [u32; SPECIALS],
     functions: Vec<FunctionFacts>,
+    /// How many entries of tables have been looked at in vain for whether a table is one the program knows. No fuel
+    /// pays for that, and a script may offer the same table again and again.
+    refused: usize,
 }
 
 impl Watch {
@@ -1321,14 +1331,30 @@ impl Vm {
         found
     }
 
+    fn place_allows(
+        &self,
+        watch: &Watch,
+        place: u32,
+        value: Value,
+        pending: &[(usize, u32)],
+    ) -> bool {
+        if place == 0 {
+            return true;
+        }
+        let own = &watch.places[place as usize];
+        own.broken || self.fits_with_pending(watch, own.kind, value, pending)
+    }
+
     /// Read-only validation that `table_val` (layout 0) satisfies every watched invariant of plain
-    /// adoptable `class`, recursively planning adoption for its metatable when required.
+    /// adoptable `class`, recursively planning adoption for its metatable when required. `room`: how many
+    /// entries and watched fields may still be looked at.
     fn can_adopt_table(
         &self,
         watch: &Watch,
         table_val: Value,
         class: u32,
         pending: &mut Vec<(usize, u32)>,
+        room: &mut usize,
     ) -> bool {
         if !table_val.is_table() || table_val.at() == 0 || table_val == GLOBALS {
             return false;
@@ -1354,20 +1380,36 @@ impl Vm {
         {
             return false;
         }
+        let size = table
+            .arr
+            .len()
+            .saturating_add(table.entries().len())
+            .saturating_add(facts.fields.len());
+        if pending.len() >= LINKS || size > *room {
+            return false;
+        }
+        *room -= size;
         let saved_len = pending.len();
         pending.push((idx, class));
-        let place_allows = |place: u32, value: Value, pending: &[(usize, u32)]| -> bool {
-            if place == 0 {
-                return true;
-            }
-            let own = &watch.places[place as usize];
-            own.broken || self.fits_with_pending(watch, own.kind, value, pending)
-        };
+        let ok = self.can_adopt_contents(watch, table, facts, pending)
+            && self.can_adopt_meta(watch, table, facts, pending, room);
+        if !ok {
+            pending.truncate(saved_len);
+        }
+        ok
+    }
+
+    fn can_adopt_contents(
+        &self,
+        watch: &Watch,
+        table: &super::table::Table,
+        facts: &ClassFacts,
+        pending: &[(usize, u32)],
+    ) -> bool {
         let (items, others) = (facts.own[ITEMS], facts.own[OTHERS]);
         let (all, keys) = (facts.own[ANY_NAME], facts.own[KEYS]);
         for &val in &table.arr {
-            if val != NIL && !place_allows(items, val, pending) {
-                pending.truncate(saved_len);
+            if val != NIL && !self.place_allows(watch, items, val, pending) {
                 return false;
             }
         }
@@ -1376,87 +1418,87 @@ impl Vm {
                 continue;
             }
             if entry.key.is_num() {
-                if !place_allows(items, entry.value, pending)
-                    || (!is_plain_index(entry.key.f()) && !place_allows(keys, entry.key, pending))
+                if !self.place_allows(watch, items, entry.value, pending)
+                    || (!is_plain_index(entry.key.f())
+                        && !self.place_allows(watch, keys, entry.key, pending))
                 {
-                    pending.truncate(saved_len);
                     return false;
                 }
                 continue;
             }
-            if observes(entry.key) && !place_allows(watch.specials[OBSERVERS], entry.value, pending)
+            if observes(entry.key)
+                && !self.place_allows(watch, watch.specials[OBSERVERS], entry.value, pending)
             {
-                pending.truncate(saved_len);
                 return false;
             }
             if entry.key.is_str() {
                 if let Ok(at) = facts
                     .fields
                     .binary_search_by_key(&entry.key, |field| field.name)
-                    && !place_allows(facts.fields[at].place, entry.value, pending)
+                    && !self.place_allows(watch, facts.fields[at].place, entry.value, pending)
                 {
-                    pending.truncate(saved_len);
                     return false;
                 }
-            } else if !place_allows(others, entry.value, pending) {
-                pending.truncate(saved_len);
+            } else if !self.place_allows(watch, others, entry.value, pending) {
                 return false;
             }
-            if !place_allows(all, entry.value, pending) || !place_allows(keys, entry.key, pending) {
-                pending.truncate(saved_len);
+            if !self.place_allows(watch, all, entry.value, pending)
+                || !self.place_allows(watch, keys, entry.key, pending)
+            {
                 return false;
             }
         }
         // Check every watched field (including absent ones, e.g. born `__index` or absent `__newindex`).
-        for field in &facts.fields {
+        facts.fields.iter().all(|field| {
             let value = table.entry_of(field.name, self.seed).0;
-            if !place_allows(field.place, value, pending) {
-                pending.truncate(saved_len);
-                return false;
-            }
-        }
+            self.place_allows(watch, field.place, value, pending)
+        })
+    }
+
+    fn can_adopt_meta(
+        &self,
+        watch: &Watch,
+        table: &super::table::Table,
+        facts: &ClassFacts,
+        pending: &mut Vec<(usize, u32)>,
+        room: &mut usize,
+    ) -> bool {
         let meta = match table.meta {
             0 => NIL,
             meta => Value::table(meta),
         };
         if meta != NIL {
             let mode = self.metamethod_of(table.meta, Tm::Mode);
-            if mode != NIL && !place_allows(watch.specials[OBSERVERS], mode, pending) {
-                pending.truncate(saved_len);
+            if mode != NIL && !self.place_allows(watch, watch.specials[OBSERVERS], mode, pending) {
                 return false;
             }
-            if self.may_be_moded(meta) && !place_allows(watch.specials[OBSERVERS], TRUE, pending) {
-                pending.truncate(saved_len);
+            if self.may_be_moded(meta)
+                && !self.place_allows(watch, watch.specials[OBSERVERS], TRUE, pending)
+            {
                 return false;
             }
         }
         let meta_place = facts.own[META];
-        if meta_place != 0 && !watch.places[meta_place as usize].broken {
-            let meta_kind = watch.places[meta_place as usize].kind;
-            if !self.fits_with_pending(watch, meta_kind, meta, pending) {
-                let adopted = self
-                    .adoptable_class(watch, meta_kind)
-                    .filter(|&meta_class| {
-                        let moded = self
-                            .watched()
-                            .is_some_and(|w| w.moded.binary_search(&meta_class).is_ok());
-                        !moded || place_allows(watch.specials[OBSERVERS], TRUE, pending)
-                    })
-                    .is_some_and(|meta_class| {
-                        self.can_adopt_table(watch, meta, meta_class, pending)
-                    });
-                if !adopted {
-                    pending.truncate(saved_len);
-                    return false;
-                }
-            }
+        if meta_place == 0 || watch.places[meta_place as usize].broken {
+            return true;
         }
-        true
+        let meta_kind = watch.places[meta_place as usize].kind;
+        if self.fits_with_pending(watch, meta_kind, meta, pending) {
+            return true;
+        }
+        self.adoptable_class(watch, meta_kind)
+            .filter(|&meta_class| {
+                let moded = self
+                    .watched()
+                    .is_some_and(|w| w.moded.binary_search(&meta_class).is_ok());
+                !moded || self.place_allows(watch, watch.specials[OBSERVERS], TRUE, pending)
+            })
+            .is_some_and(|meta_class| self.can_adopt_table(watch, meta, meta_class, pending, room))
     }
 
     /// Adopts a fresh layout-0 host table (and its metatable if needed) into the unique adoptable plain
     /// class expected by `kind`, atomically stamping `class | PLAIN` only if every invariant holds.
-    fn try_adopt_table(&mut self, watch: &Watch, kind: u32, value: Value) -> bool {
+    fn try_adopt_table(&mut self, watch: &mut Watch, kind: u32, value: Value) -> bool {
         if !value.is_table()
             || value.at() == 0
             || value == GLOBALS
@@ -1468,7 +1510,9 @@ impl Vm {
             return false;
         };
         let mut pending = Vec::new();
-        if !self.can_adopt_table(watch, value, class, &mut pending) {
+        let mut room = REFUSALS.saturating_sub(watch.refused);
+        if !self.can_adopt_table(watch, value, class, &mut pending, &mut room) {
+            watch.refused = REFUSALS - room;
             return false;
         }
         for (idx, adopted) in pending {
@@ -1664,20 +1708,21 @@ impl Vm {
             }
             let place = watch.classes[class].own[META];
             if place != 0 {
-                let own = &watch.places[place as usize];
-                if !own.broken && !vm.fits(watch, own.kind, meta) {
-                    let moded_ok = vm
-                        .adoptable_class(watch, own.kind)
-                        .is_none_or(|meta_class| {
-                            let moded = vm
-                                .watched()
-                                .is_some_and(|w| w.moded.binary_search(&meta_class).is_ok());
-                            !moded
-                                || watch.specials[OBSERVERS] == 0
-                                || watch.places[watch.specials[OBSERVERS] as usize].broken
-                        });
+                let (broken, kind) = {
+                    let own = &watch.places[place as usize];
+                    (own.broken, own.kind)
+                };
+                if !broken && !vm.fits(watch, kind, meta) {
+                    let moded_ok = vm.adoptable_class(watch, kind).is_none_or(|meta_class| {
+                        let moded = vm
+                            .watched()
+                            .is_some_and(|w| w.moded.binary_search(&meta_class).is_ok());
+                        !moded
+                            || watch.specials[OBSERVERS] == 0
+                            || watch.places[watch.specials[OBSERVERS] as usize].broken
+                    });
                     if moded_ok {
-                        vm.try_adopt_table(watch, own.kind, meta);
+                        vm.try_adopt_table(watch, kind, meta);
                     }
                 }
             }
@@ -1793,12 +1838,15 @@ impl Vm {
             return Ok(());
         }
         self.watching(|vm, watch| {
-            let Some(facts) = watch.functions.get(proto as usize) else {
+            let Some((reached, globals)) = watch
+                .functions
+                .get(proto as usize)
+                .map(|facts| (facts.flags & REACHED != 0, facts.globals))
+            else {
                 return;
             };
-            let reached = facts.flags & REACHED != 0;
-            if reached && !vm.fits(watch, facts.globals, env) {
-                if vm.try_adopt_table(watch, facts.globals, env) {
+            if reached && !vm.fits(watch, globals, env) {
+                if vm.try_adopt_table(watch, globals, env) {
                     return;
                 }
                 if watch.mark(vec![proto]) {
@@ -2790,5 +2838,90 @@ mod tests {
         );
         map.reset(IndexBuildHasher::new(7));
         assert_eq!(map.bytes(ORDER_MAP_ENTRY_BYTES), 0);
+    }
+
+    /// Class 1 may have a metatable of class 1 or none, and booleans `true` for items.
+    fn one_class() -> (Vm, Watch) {
+        static PROGRAM: crate::rt::Program = crate::rt::Program {
+            layouts: &[&[], &[]],
+            ..crate::rt::empty_program(false)
+        };
+        let kind = |allows: usize, tables: Vec<u32>| Kind {
+            allows,
+            tables,
+            ..Kind::default()
+        };
+        let place = |kind: u32| Place {
+            kind,
+            ..Place::default()
+        };
+        let mut class = ClassFacts {
+            adoptable: true,
+            ..ClassFacts::default()
+        };
+        (class.own[META], class.own[ITEMS]) = (1, 2);
+        let watch = Watch {
+            kinds: vec![kind(HAS_TABLE | HAS_NIL, vec![1]), kind(HAS_TRUE, vec![])],
+            places: vec![Place::default(), place(0), place(1)],
+            classes: vec![ClassFacts::default(), class],
+            ..Watch::default()
+        };
+        (Vm::new(&PROGRAM, 0), watch)
+    }
+
+    #[test]
+    fn tables_looked_at_in_vain_use_up_the_room_for_that_with_their_metatables() {
+        let (mut vm, mut watch) = one_class();
+        let mut items = vec![TRUE; 1000];
+        items[999] = FALSE;
+        let (table, meta) = (vm.new_table(0), vm.table_of(&items));
+        vm.tables[table.at()].meta = meta.at() as u32;
+
+        assert!(!vm.try_adopt_table(&mut watch, 0, table));
+        assert_eq!(watch.refused, 1000);
+        watch.refused = REFUSALS - 1500;
+        for left in [500, 500] {
+            assert!(!vm.try_adopt_table(&mut watch, 0, table));
+            assert_eq!(REFUSALS - watch.refused, left);
+        }
+    }
+
+    #[test]
+    fn refused_empty_tables_also_charge_watched_fields() {
+        let (mut vm, mut watch) = one_class();
+        let key = vm.str(b"required");
+        watch.classes[1].fields = vec![Field {
+            name: key,
+            place: 2,
+            slot: usize::MAX,
+        }];
+        let table = vm.new_table(0);
+        assert!(!vm.try_adopt_table(&mut watch, 0, table));
+        assert_eq!(watch.refused, 1);
+    }
+
+    #[test]
+    fn a_table_that_fits_is_adopted_with_its_metatable_and_uses_up_nothing() {
+        let (mut vm, mut watch) = one_class();
+        let (table, meta) = (vm.table_of(&[TRUE; 10]), vm.table_of(&[TRUE; 20]));
+        vm.tables[table.at()].meta = meta.at() as u32;
+
+        assert!(vm.try_adopt_table(&mut watch, 0, table));
+        assert_eq!(watch.refused, 0);
+        let layouts = [table, meta].map(|t| class_of(vm.tables[t.at()].layout));
+        assert_eq!(layouts, [1, 1]);
+    }
+
+    #[test]
+    fn a_long_chain_of_metatables_is_refused_without_following_it() {
+        let (mut vm, mut watch) = one_class();
+        let mut table = vm.new_table(0);
+        for _ in 0..200_000 {
+            let next = vm.new_table(0);
+            vm.tables[next.at()].meta = table.at() as u32;
+            table = next;
+        }
+        assert!(!vm.try_adopt_table(&mut watch, 0, table));
+        assert_eq!(vm.tables[table.at()].layout, 0);
     }
 }

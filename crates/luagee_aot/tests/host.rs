@@ -4900,3 +4900,280 @@ fn hosted_load_enforces_runtime_compile_limits_on_precompiled_chunks() {
         "host load limits parity test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+const ADOPTION_BOUNDS_SCRIPT: &str = r#"
+Count = 0
+function Bump()
+  Count = Count + 1
+  return Count
+end
+local meta = getmetatable(getfenv(1))
+if meta then
+  setmetatable(meta, meta)
+end
+Bump()
+"#;
+
+const ADOPTION_BOUNDS_RUNNER: &str = r##"
+mod open_prog;
+
+use std::time::{Duration, Instant};
+
+const HASH: [u64; 2] = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
+const SCRIPT: &str = include_str!("scripts/target.lua");
+
+const CHAIN_ATTACK: &[u8] = br#"
+local f, meta, n = ...
+local G = meta.__index
+local t = { __index = G }
+for i = 1, n do
+  t = setmetatable({ __index = G }, t)
+end
+setfenv(f, setmetatable({ Count = 10, Bump = f }, t))
+return f()
+"#;
+
+const REFUSAL_LOOP_ATTACK: &[u8] = br#"
+local f, entries, rounds = ...
+local big = {}
+for i = 1, entries do
+  big["k" .. i] = i
+end
+big.Count = "bad"
+for i = 1, rounds do
+  setfenv(f, big)
+end
+local ok = pcall(f)
+return ok
+"#;
+
+#[derive(Debug, PartialEq)]
+struct AttackRecord {
+    chain_result: i64,
+    chain_fuel: u64,
+    loop_ok: bool,
+    loop_fuel: u64,
+}
+
+macro_rules! run_adoption_bounds {
+    ($engine:path, $make_lua:expr, $check_explain:expr) => {{
+        use $engine as engine;
+
+        let setup = |lua: &mut engine::Lua| {
+            let chunk = lua.load("target", SCRIPT.as_bytes()).expect("load target");
+            let env = lua.vm().new_table().expect("env");
+            let meta = lua.vm().new_table().expect("meta");
+            let globals = lua.globals();
+            lua.vm()
+                .raw_set_field(meta, b"__index", engine::Value::Table(globals))
+                .expect("__index");
+            lua.vm().set_metatable(env, Some(meta)).expect("set_metatable");
+            lua.pin(engine::Value::Table(env)).expect("pin env");
+            lua.pin(engine::Value::Table(meta)).expect("pin meta");
+            lua.set_env(chunk, env).expect("set_env");
+            lua.begin_tick();
+            lua.call(chunk, &[]).expect("init target");
+            let bump = lua.vm().raw_get_field(env, b"Bump").expect("Bump");
+            (bump, meta)
+        };
+
+        // 1. Deep 200,000-table metatable chain passed to setfenv must never overflow native stack.
+        let mut lua1 = ($make_lua)();
+        let (bump1, meta1) = setup(&mut lua1);
+        $check_explain(&mut lua1, true, "chain setup adopts env and meta");
+        let chain = lua1.load("chain_attack", CHAIN_ATTACK).expect("load chain");
+        lua1.begin_tick();
+        let before_chain = lua1.tick_fuel_left();
+        let chain_out = lua1
+            .call(
+                chain,
+                &[
+                    bump1,
+                    engine::Value::Table(meta1),
+                    engine::Value::Number(200_000.0),
+                ],
+            )
+            .expect("chain attack finishes cleanly");
+        let chain_fuel = before_chain - lua1.tick_fuel_left();
+        let chain_result = match chain_out[0] {
+            engine::Value::Number(n) => n as i64,
+            other => panic!("expected number, got {other:?}"),
+        };
+        $check_explain(&mut lua1, false, "deep metatable chain refuses adoption");
+
+        // 2. Repeated refused setfenv calls with a 200,000-entry table must stay bounded in wall time.
+        let mut lua2 = ($make_lua)();
+        let (bump2, _) = setup(&mut lua2);
+        $check_explain(&mut lua2, true, "loop setup adopts env and meta");
+        let loop_fn = lua2
+            .load("refusal_loop", REFUSAL_LOOP_ATTACK)
+            .expect("load refusal loop");
+        lua2.begin_tick();
+        let before_loop = lua2.tick_fuel_left();
+        let loop_start = Instant::now();
+        let loop_out = lua2
+            .call(
+                loop_fn,
+                &[
+                    bump2,
+                    engine::Value::Number(200_000.0),
+                    engine::Value::Number(60_000.0),
+                ],
+            )
+            .expect("refusal loop finishes cleanly");
+        let loop_elapsed = loop_start.elapsed();
+        let loop_fuel = before_loop - lua2.tick_fuel_left();
+        let loop_ok = match loop_out[0] {
+            engine::Value::Boolean(b) => b,
+            other => panic!("expected bool, got {other:?}"),
+        };
+        $check_explain(&mut lua2, false, "refused large table triggers deopt");
+
+        (
+            AttackRecord {
+                chain_result,
+                chain_fuel,
+                loop_ok,
+                loop_fuel,
+            },
+            loop_elapsed,
+        )
+    }};
+}
+
+fn main() {
+    let i_limits = luagee::Limits::DEFAULT
+        .with_memory(256 << 20)
+        .with_fuel_per_call(20_000_000)
+        .with_fuel_per_tick(20_000_000);
+    let (interp_rec, _) = run_adoption_bounds!(
+        luagee,
+        || {
+            luagee::Lua::new(
+                i_limits,
+                luagee::Keys {
+                    hash: HASH,
+                    random: 0,
+                },
+            )
+            .expect("interp")
+        },
+        |_lua: &mut luagee::Lua, _expect_empty: bool, _label: &str| {}
+    );
+
+    let a_limits = luagee_aot_rt::host::Limits::DEFAULT
+        .with_memory(256 << 20)
+        .with_fuel_per_call(20_000_000)
+        .with_fuel_per_tick(20_000_000);
+    let stack = luagee_aot_rt::host::stack_size(&a_limits);
+    let (aot_rec, aot_loop_elapsed) = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            run_adoption_bounds!(
+                luagee_aot_rt::host,
+                || {
+                    let mut lua = luagee_aot_rt::host::Lua::open(
+                        &open_prog::PROGRAM,
+                        a_limits,
+                        luagee_aot_rt::host::Keys {
+                            hash: HASH,
+                            random: 0,
+                        },
+                    );
+                    lua.explain(true);
+                    lua
+                },
+                |lua: &mut luagee_aot_rt::host::Lua, expect_empty: bool, label: &str| {
+                    let notes = lua.explained();
+                    if expect_empty {
+                        assert!(notes.is_empty(), "{label}: unexpected deopt: {notes:?}");
+                    } else {
+                        assert!(!notes.is_empty(), "{label}: expected deopt, got none");
+                    }
+                }
+            )
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    assert_eq!(aot_rec, interp_rec, "adoption bounds diverged from interpreter");
+    assert_eq!(aot_rec.chain_result, 11);
+    assert!(!aot_rec.loop_ok);
+    assert!(
+        aot_loop_elapsed < Duration::from_secs(10),
+        "repeated refused setfenv took too long: {aot_loop_elapsed:?}"
+    );
+    println!("ADOPTION_BOUNDS_OK");
+}
+"##;
+
+#[test]
+fn hosted_open_adoption_bounds_prevent_stack_overflow_and_unpaid_refusal_work() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_adoption_bounds");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(folder.join("src/scripts")).expect("create adoption_bounds dir");
+    for (file, content) in [
+        ("src/scripts/target.lua", ADOPTION_BOUNDS_SCRIPT),
+        ("src/main.rs", ADOPTION_BOUNDS_RUNNER),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write test source");
+        }
+    }
+
+    let host = Host {
+        loads_more: true,
+        takes: vec!["Bump".to_owned()],
+        ..Host::default()
+    };
+    let entries = [Entry {
+        source: Source {
+            name: b"@target".to_vec(),
+            text: ADOPTION_BOUNDS_SCRIPT.as_bytes().to_vec(),
+        },
+        own_globals: true,
+    }];
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let compiled = compile_hosted(&host, None, &entries, &mut Folders::default(), &options)
+        .unwrap_or_else(|e| panic!("adoption bounds program failed to compile: {e:#?}"));
+    let prog_path = folder.join("src/open_prog.rs");
+    if std::fs::read_to_string(&prog_path).ok().as_deref() != Some(compiled.text.as_str()) {
+        std::fs::write(&prog_path, &compiled.text).expect("write open_prog");
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-adoption-bounds\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee = {{ path = {:?}, default-features = false }}\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"open\", \"fuel\"] }}\n\n\
+         [profile.dev]\nopt-level = 1\ndebug = false\n",
+        own.join("../luagee"),
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_adoption_bounds"))
+        .output()
+        .expect("run adoption bounds binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("ADOPTION_BOUNDS_OK"),
+        "host adoption bounds test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
