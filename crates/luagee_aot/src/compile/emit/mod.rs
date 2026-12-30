@@ -2548,13 +2548,39 @@ impl Emit<'_, '_> {
             let own_chunk = &flow.hir.chunks[flow.hir.funcs[f].chunk];
             let text = own_chunk.fingerprint;
             let compile_fuel = own_chunk.compile_fuel;
-            let max_upvalues = own_chunk.max_upvalues;
-            let upvalues_line = own_chunk.upvalues_line;
-            let max_syntax_depth = own_chunk.max_syntax_depth;
-            let max_string = own_chunk.max_string;
+            let mut limits_code = String::new();
+            for event in &own_chunk.limits {
+                match *event {
+                    luagee_syntax::LimitEvent::StringLen { len, line } => {
+                        write!(
+                            limits_code,
+                            "ChunkLimit::StringLen {{ len: {len}, line: {line} }}, "
+                        )
+                        .ok();
+                    }
+                    luagee_syntax::LimitEvent::SyntaxDepth { depth, line } => {
+                        write!(
+                            limits_code,
+                            "ChunkLimit::SyntaxDepth {{ depth: {depth}, line: {line} }}, "
+                        )
+                        .ok();
+                    }
+                    luagee_syntax::LimitEvent::Upvalues {
+                        count,
+                        line,
+                        defined,
+                    } => {
+                        write!(
+                            limits_code,
+                            "ChunkLimit::Upvalues {{ count: {count}, line: {line}, defined: {defined} }}, "
+                        )
+                        .ok();
+                    }
+                }
+            }
             let entries = self.entries(f).replacen(", ", ", quick: ", 1);
             format!(
-                "Chunk {{ name: {name:?}, text: {text:#x}, entry: {entries}, proto: {f}, compile_fuel: {compile_fuel}, max_upvalues: {max_upvalues}, upvalues_line: {upvalues_line}, max_syntax_depth: {max_syntax_depth}, max_string: {max_string} }},\n"
+                "Chunk {{ name: {name:?}, text: {text:#x}, entry: {entries}, proto: {f}, compile_fuel: {compile_fuel}, limits: &[{limits_code}] }},\n"
             )
         };
         let shown = |f: FuncId| &flow.hir.chunks[flow.hir.funcs[f].chunk].shown;

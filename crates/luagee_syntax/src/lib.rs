@@ -17,7 +17,7 @@ pub use check::{
 pub use lexer::{Lexer, SyntaxError, Token};
 pub use luagee_core::Fuel;
 pub use parser::{
-    CaptureMode, ParseError, ParsedChunk, StackGuard, TOKEN_FUEL, parse, parse_with_work,
-    parse_with_work_and_stack_guard,
+    CaptureMode, LimitEvent, ParseError, ParsedChunk, StackGuard, TOKEN_FUEL, parse,
+    parse_with_work, parse_with_work_and_stack_guard,
 };
 pub use scope::ScopeIndex;

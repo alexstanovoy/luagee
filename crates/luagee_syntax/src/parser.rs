@@ -15,6 +15,23 @@ use crate::scope::ScopeIndex;
 /// current native stack pointer has crossed `floor`.
 pub type StackGuard = Option<(usize, fn(usize) -> bool)>;
 
+/// A compile-time limit frontier step observed in execution order while lexing, parsing, or
+/// validating a chunk.
+///
+/// Entries are recorded chronologically: Phase-1 (`parse`: string length and parser syntax depth)
+/// steps precede Phase-2 (`validate`: checker syntax depth and function upvalues) steps. Within
+/// each phase and kind, thresholds strictly increase, so scanning for the first entry exceeding a
+/// tighter runtime `Limits` reproduces the exact error message and line number of a full re-parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitEvent {
+    /// Lexer identifier or string literal byte length exceeding all prior lengths.
+    StringLen { len: usize, line: u32 },
+    /// Parser or checker effective `syntax_depth` exceeding all prior depths in that phase.
+    SyntaxDepth { depth: u32, line: u32 },
+    /// Function upvalue count exceeding all prior upvalue counts across the chunk.
+    Upvalues { count: u8, line: u32, defined: u32 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseError {
     Syntax(SyntaxError),
@@ -165,6 +182,7 @@ struct Parser<'a, 'f, W: WorkSink> {
     depth: u32,
     max_depth: u32,
     max_depth_seen: u32,
+    limit_events: Vec<LimitEvent>,
     stack_guard: StackGuard,
     /// Bytes of tree the parser may still build.
     budget: usize,
@@ -193,6 +211,8 @@ pub struct ParsedChunk {
     pub max_depth: u32,
     /// Peak byte length of any identifier or string literal scanned in this chunk.
     pub max_string: usize,
+    /// Ordered compile-time limit frontier (Phase-1 lex/parse steps, extended by Phase-2 check steps).
+    pub limit_events: Vec<LimitEvent>,
 }
 
 /// Parses a chunk and resolves the locals captured by nested functions.
@@ -232,6 +252,8 @@ pub fn parse_with_work_and_stack_guard<W: WorkSink>(
     let token = read_token(&mut lexer, fuel, &mut work)?;
     let line = lexer.line;
     let text = lexer.text();
+    let mut limit_events = Vec::new();
+    push_string_events(&mut limit_events, &mut lexer);
     let mut parser = Parser {
         lexer,
         fuel,
@@ -243,6 +265,7 @@ pub fn parse_with_work_and_stack_guard<W: WorkSink>(
         depth: 0,
         max_depth,
         max_depth_seen: 0,
+        limit_events,
         stack_guard,
         budget,
         captures: CaptureTracker::new(),
@@ -260,7 +283,23 @@ pub fn parse_with_work_and_stack_guard<W: WorkSink>(
         size: budget - parser.budget,
         max_depth: parser.max_depth_seen,
         max_string: parser.lexer.max_string_seen,
+        limit_events: parser.limit_events,
     })
+}
+
+fn push_string_events(events: &mut Vec<LimitEvent>, lexer: &mut Lexer<'_>) {
+    for (len, line) in lexer.take_string_events() {
+        if let Some(LimitEvent::StringLen {
+            len: prev,
+            line: prev_line,
+        }) = events.last_mut()
+            && *prev_line == line
+        {
+            *prev = len;
+        } else {
+            events.push(LimitEvent::StringLen { len, line });
+        }
+    }
 }
 
 /// The next token, its price paid before the lexer reads it: a source that the call cannot pay for stops being read
@@ -304,6 +343,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
             }
             None => {
                 self.token = read_token(&mut self.lexer, self.fuel, &mut self.work)?;
+                push_string_events(&mut self.limit_events, &mut self.lexer);
                 self.line = self.lexer.line;
                 self.text = self.lexer.text();
             }
@@ -314,6 +354,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
     fn peek(&mut self) -> Parse<&Token> {
         if self.ahead.is_none() {
             let token = read_token(&mut self.lexer, self.fuel, &mut self.work)?;
+            push_string_events(&mut self.limit_events, &mut self.lexer);
             self.ahead = Some((token, self.lexer.line, self.lexer.text()));
         }
         Ok(&self.ahead.as_ref().expect("a token ahead").0)
@@ -391,6 +432,20 @@ impl<W: WorkSink> Parser<'_, '_, W> {
         self.depth += 1;
         if self.depth > self.max_depth_seen {
             self.max_depth_seen = self.depth;
+            let line = self.depth_line();
+            if let Some(LimitEvent::SyntaxDepth {
+                depth: prev,
+                line: prev_line,
+            }) = self.limit_events.last_mut()
+                && *prev_line == line
+            {
+                *prev = self.depth;
+            } else {
+                self.limit_events.push(LimitEvent::SyntaxDepth {
+                    depth: self.depth,
+                    line,
+                });
+            }
         }
         if self.depth > self.max_depth {
             return Err(ParseError::Syntax(SyntaxError {

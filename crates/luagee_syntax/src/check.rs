@@ -16,7 +16,7 @@ use luagee_core::{Fuel, Limit, Limits, shown};
 use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
 use crate::lexer::SyntaxError;
 use crate::parser::{
-    CaptureMode, ParseError, ParsedChunk, StackGuard, parse_with_work_and_stack_guard,
+    CaptureMode, LimitEvent, ParseError, ParsedChunk, StackGuard, parse_with_work_and_stack_guard,
 };
 use crate::scope::ScopeIndex;
 
@@ -96,7 +96,7 @@ pub fn parse_and_check_with_stack_guard(
     if source.first() == Some(&0x1b) {
         return Err(CheckError::Bytecode);
     }
-    let chunk = parse_with_work_and_stack_guard(
+    let mut chunk = parse_with_work_and_stack_guard(
         source,
         limits.syntax_depth,
         limits.string_length,
@@ -105,13 +105,15 @@ pub fn parse_and_check_with_stack_guard(
         NoWork,
         stack_guard,
     )?;
-    validate_with_stack_guard(
+    let check_events = validate_inner(
         &chunk,
         limits.syntax_depth,
         limits.function_upvalues,
         fuel,
         stack_guard,
+        chunk.max_depth,
     )?;
+    chunk.limit_events.extend(check_events);
     Ok(chunk)
 }
 
@@ -134,6 +136,17 @@ pub fn validate_with_stack_guard(
     fuel: &mut Fuel,
     stack_guard: StackGuard,
 ) -> Result<(), CheckError> {
+    validate_inner(chunk, max_depth, max_upvalues, fuel, stack_guard, 0).map(|_| ())
+}
+
+fn validate_inner(
+    chunk: &ParsedChunk,
+    max_depth: u32,
+    max_upvalues: u8,
+    fuel: &mut Fuel,
+    stack_guard: StackGuard,
+    initial_syntax_depth: u32,
+) -> Result<Vec<LimitEvent>, CheckError> {
     let mut checker = Checker {
         functions: Vec::new(),
         scope: ScopeIndex::new(),
@@ -142,6 +155,9 @@ pub fn validate_with_stack_guard(
         depth: 0,
         max_depth,
         max_upvalues: usize::from(max_upvalues),
+        max_syntax_depth_seen: initial_syntax_depth,
+        max_upvalues_seen: 0,
+        limit_events: Vec::new(),
         stack_guard,
         goto_order: 0,
         fuel,
@@ -152,7 +168,7 @@ pub fn validate_with_stack_guard(
         checker.captured.len(),
         "capture tracker matched every declaration"
     );
-    Ok(())
+    Ok(checker.limit_events)
 }
 
 struct LocalVar {
@@ -227,6 +243,9 @@ struct Checker<'c, 'f> {
     depth: u32,
     max_depth: u32,
     max_upvalues: usize,
+    max_syntax_depth_seen: u32,
+    max_upvalues_seen: u8,
+    limit_events: Vec<LimitEvent>,
     stack_guard: StackGuard,
     goto_order: usize,
     fuel: &'f mut Fuel,
@@ -275,6 +294,24 @@ impl Checker<'_, '_> {
             && below(floor)
         {
             return Err(CheckError::StackOverflow);
+        }
+        let effective = self.depth.div_ceil(2);
+        if effective > self.max_syntax_depth_seen {
+            self.max_syntax_depth_seen = effective;
+            let line = self.functions.last().map_or(0, |f| f.line);
+            if let Some(LimitEvent::SyntaxDepth {
+                depth: prev,
+                line: prev_line,
+            }) = self.limit_events.last_mut()
+                && *prev_line == line
+            {
+                *prev = effective;
+            } else {
+                self.limit_events.push(LimitEvent::SyntaxDepth {
+                    depth: effective,
+                    line,
+                });
+            }
         }
         Ok(())
     }
@@ -360,6 +397,28 @@ impl Checker<'_, '_> {
         }
         if self.functions[function].upvalues.len() >= self.max_upvalues {
             return Err(self.limit(function, self.max_upvalues, "upvalues"));
+        }
+        let next_count = (self.functions[function].upvalues.len() + 1) as u8;
+        if next_count > self.max_upvalues_seen {
+            self.max_upvalues_seen = next_count;
+            let line = self.functions.last().expect("a function").line;
+            let defined = self.functions[function].defined;
+            if let Some(LimitEvent::Upvalues {
+                count: prev,
+                line: prev_line,
+                defined: prev_defined,
+            }) = self.limit_events.last_mut()
+                && *prev_line == line
+                && *prev_defined == defined
+            {
+                *prev = next_count;
+            } else {
+                self.limit_events.push(LimitEvent::Upvalues {
+                    count: next_count,
+                    line,
+                    defined,
+                });
+            }
         }
         self.fuel
             .spend(compile_capture())

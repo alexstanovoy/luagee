@@ -1033,65 +1033,43 @@ impl Lua {
             self.vm.x.loads.scripts_loaded = next_scripts;
             self.vm.x.loads.modules_loaded = saved_modules + 1;
 
-            if let Some(loading) = program.loading {
-                let needs_check = found.max_upvalues > self.limits.function_upvalues
-                    || found.max_string > self.limits.string_length
-                    || found.max_syntax_depth > self.limits.syntax_depth
-                    || self.limits.syntax_depth < program.limits.syntax_depth;
-                if needs_check {
-                    let check = |lua: &mut Lua| {
-                        lua.gives(|vm| {
-                            let res = (loading.validate)(vm.vm, source, chunk);
-                            vm.spent(res)
-                        })
-                    };
-                    let validated = match check(self) {
-                        Err(Error::Limit(Limit::Memory)) => {
-                            self.vm.x.loads.scripts_loaded = saved_scripts;
-                            self.vm.x.loads.modules_loaded = saved_modules;
-                            self.gives(|vm| {
-                                let collected = vm.vm.collect_without_finalizers(&[]);
-                                vm.spent(collected)
-                            })?;
-                            self.vm.x.loads.scripts_loaded = next_scripts;
-                            self.vm.x.loads.modules_loaded = saved_modules + 1;
-                            check(self)
-                        }
-                        other => other,
-                    }?;
-                    if let Err(fault) = validated {
+            for event in found.limits {
+                match *event {
+                    rt::ChunkLimit::StringLen { len, line } if len > self.limits.string_length => {
                         return Err(Error::Syntax {
                             chunk: chunk.to_owned(),
-                            line: fault.line,
-                            message: fault.message,
+                            line,
+                            message: format!("{chunk}:{line}: string too long"),
                         });
                     }
-                }
-            } else {
-                if found.max_string > self.limits.string_length {
-                    return Err(Error::Syntax {
-                        chunk: chunk.to_owned(),
-                        line: 1,
-                        message: format!("{chunk}:1: string too long"),
-                    });
-                }
-                if found.max_syntax_depth > self.limits.syntax_depth {
-                    return Err(Error::Syntax {
-                        chunk: chunk.to_owned(),
-                        line: 1,
-                        message: format!("{chunk}:1: chunk has too many syntax levels"),
-                    });
-                }
-                if found.max_upvalues > self.limits.function_upvalues {
-                    let line = found.upvalues_line;
-                    let max = self.limits.function_upvalues;
-                    return Err(Error::Syntax {
-                        chunk: chunk.to_owned(),
+                    rt::ChunkLimit::SyntaxDepth { depth, line }
+                        if depth > self.limits.syntax_depth =>
+                    {
+                        return Err(Error::Syntax {
+                            chunk: chunk.to_owned(),
+                            line,
+                            message: format!("{chunk}:{line}: chunk has too many syntax levels"),
+                        });
+                    }
+                    rt::ChunkLimit::Upvalues {
+                        count,
                         line,
-                        message: format!(
-                            "{chunk}:{line}: function at line {line} has more than {max} upvalues"
-                        ),
-                    });
+                        defined,
+                    } if count > self.limits.function_upvalues => {
+                        let max = self.limits.function_upvalues;
+                        let what = match defined {
+                            0 => format!("main function has more than {max} upvalues"),
+                            defined => {
+                                format!("function at line {defined} has more than {max} upvalues")
+                            }
+                        };
+                        return Err(Error::Syntax {
+                            chunk: chunk.to_owned(),
+                            line,
+                            message: format!("{chunk}:{line}: {what}"),
+                        });
+                    }
+                    _ => {}
                 }
             }
 

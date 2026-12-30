@@ -360,14 +360,8 @@ pub struct Chunk {
     pub fingerprint: u64,
     /// Canonical load + parse fuel for compiling this source at runtime.
     pub compile_fuel: u64,
-    /// Peak upvalues captured by any function in this chunk.
-    pub max_upvalues: u8,
-    /// Start line of the first function in this chunk reaching `max_upvalues`.
-    pub upvalues_line: u32,
-    /// Peak parser nesting depth reached by this chunk.
-    pub max_syntax_depth: u32,
-    /// Peak identifier or string literal byte length in this chunk.
-    pub max_string: usize,
+    /// Ordered compile-time limit frontier recorded by `luagee_syntax::parse_and_check`.
+    pub limits: Vec<ast::LimitEvent>,
 }
 
 #[derive(Debug, Default)]
@@ -405,18 +399,13 @@ impl Hir {
         let parse_fuel = u64::MAX - fuel.left;
         let compile_fuel =
             luagee_core::fuel::base_load_source(source.len()).saturating_add(parse_fuel);
-        let max_syntax_depth = tree.max_depth;
-        let max_string = tree.max_string;
         let chunk_idx = self.chunks.len();
         self.chunks.push(Chunk {
             source: name.into(),
             shown,
             fingerprint: crate::rt::fingerprint(source),
             compile_fuel,
-            max_upvalues: 0,
-            upvalues_line: 0,
-            max_syntax_depth,
-            max_string,
+            limits: tree.limit_events,
         });
         let body = FunctionBody {
             params: Vec::new(),
@@ -433,17 +422,6 @@ impl Hir {
             fuel,
         };
         let f = lower.function(&body, None);
-        let mut max_upvalues = 0u8;
-        let mut upvalues_line = 0u32;
-        for func in &self.funcs[f..] {
-            let count = u8::try_from(func.captures.len()).unwrap_or(u8::MAX);
-            if count > max_upvalues {
-                max_upvalues = count;
-                upvalues_line = func.line;
-            }
-        }
-        self.chunks[chunk_idx].max_upvalues = max_upvalues;
-        self.chunks[chunk_idx].upvalues_line = upvalues_line;
         for var in &mut self.vars {
             var.starts_nil &= var.captured && var.writes > 0;
         }

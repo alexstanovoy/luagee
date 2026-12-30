@@ -77,6 +77,8 @@ pub struct Lexer<'a> {
     max_string: usize,
     /// Peak byte length of any identifier or string literal scanned so far.
     pub max_string_seen: usize,
+    /// Pending `(len, line)` frontier entries since the parser last drained them.
+    string_events: Vec<(usize, u32)>,
 }
 
 fn keyword(name: &[u8]) -> Option<Token> {
@@ -133,6 +135,26 @@ impl<'a> Lexer<'a> {
             start: at,
             max_string,
             max_string_seen: 0,
+            string_events: Vec::new(),
+        }
+    }
+
+    /// Drains any new string-length frontier `(len, line)` entries recorded since the last drain.
+    pub fn take_string_events(&mut self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.string_events.drain(..)
+    }
+
+    fn record_string_len(&mut self, len: usize) {
+        if len > self.max_string_seen {
+            self.max_string_seen = len;
+            let line = self.line;
+            if let Some(last) = self.string_events.last_mut()
+                && last.1 == line
+            {
+                last.0 = len;
+            } else {
+                self.string_events.push((len, line));
+            }
         }
     }
 
@@ -226,7 +248,7 @@ impl<'a> Lexer<'a> {
                     if name.len() > self.max_string {
                         return Err(self.error("string too long"));
                     }
-                    self.max_string_seen = self.max_string_seen.max(name.len());
+                    self.record_string_len(name.len());
                     return Ok(keyword(name).unwrap_or_else(|| Token::Name(name.into())));
                 }
                 _ => return self.symbol(),
@@ -306,7 +328,6 @@ impl<'a> Lexer<'a> {
                 && self.peek_at(1 + level) == b']'
             {
                 self.at += level + 2;
-                self.max_string_seen = self.max_string_seen.max(out.len());
                 return Ok(out);
             }
             if c == b'\n' || c == b'\r' {
@@ -323,6 +344,7 @@ impl<'a> Lexer<'a> {
             if out.len() > self.max_string {
                 return Err(self.error("string too long"));
             }
+            self.record_string_len(out.len());
         }
     }
 
@@ -340,17 +362,18 @@ impl<'a> Lexer<'a> {
             match c {
                 c if c == quote => {
                     self.at += 1;
-                    self.max_string_seen = self.max_string_seen.max(out.len());
                     return Ok(out);
                 }
                 b'\n' | b'\r' => return Err(self.error("unfinished string")),
                 b'\\' => {
                     self.at += 1;
                     self.escape(&mut out)?;
+                    self.record_string_len(out.len());
                 }
                 _ => {
                     out.push(c);
                     self.at += 1;
+                    self.record_string_len(out.len());
                 }
             }
         }

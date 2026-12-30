@@ -4106,6 +4106,55 @@ function LongStrFn()
 end
 "#;
 
+const LOAD_LIMITS_MULTILINE_STR_SCRIPT: &str = "local a = 1\nlocal s = [[\n12345678901234567890\n12345678901234567890\n12345678901234567890\n]]\nfunction MultiStrFn()\n  return #s\nend\n";
+
+const LOAD_LIMITS_SHORT_CONT_SCRIPT: &str = "local x = 1\nlocal y = 2\nlocal z = \"1234567890123456\\\n1234567890123456\\\n1234567890123456\"\nfunction ShortContFn()\n  return #z\nend\n";
+
+const LOAD_LIMITS_DEPTH_BEFORE_STR_SCRIPT: &str = r#"
+function DepthFirstFn()
+  local a = ((((((((((1 + 2))))))))))
+  local b = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  return a, b
+end
+"#;
+
+const LOAD_LIMITS_STR_BEFORE_DEPTH_SCRIPT: &str = r#"
+function StrFirstFn()
+  local b = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  local a = ((((((((((1 + 2))))))))))
+  return a, b
+end
+"#;
+
+fn eq_chain_150_script() -> String {
+    let mut s = String::from("function EqChainFn(x)\n  return x");
+    for _ in 1..150 {
+        s.push_str(" == x");
+    }
+    s.push_str("\nend\n");
+    s
+}
+
+fn two_upvalue_fns_script() -> String {
+    let mut s = String::new();
+    for i in 1..=90 {
+        s.push_str(&format!("local v{i} = {i}\n"));
+    }
+    // Line 91: first over-limit function (70 upvalues, capture on line 93).
+    s.push_str("function FirstOver()\n  local pad = 1\n  return v1");
+    for i in 2..=70 {
+        s.push_str(&format!(" + v{i}"));
+    }
+    s.push_str("\nend\n");
+    // Line 95: second over-limit function (90 upvalues, capture on line 97).
+    s.push_str("function SecondOver()\n  local pad = 2\n  return v1");
+    for i in 2..=90 {
+        s.push_str(&format!(" + v{i}"));
+    }
+    s.push_str("\nend\n");
+    s
+}
+
 const LOAD_LIMITS_PARITY_RUNNER: &str = r##"
 #![forbid(unsafe_code)]
 
@@ -4118,6 +4167,12 @@ const UPVALUES_90_SRC: &str = include_str!("scripts/upvalues90.lua");
 const SMALL_SRC: &str = include_str!("scripts/small.lua");
 const NESTED_SRC: &str = include_str!("scripts/nested.lua");
 const LONG_STR_SRC: &str = include_str!("scripts/longstr.lua");
+const EQ_CHAIN_SRC: &str = include_str!("scripts/eqchain.lua");
+const MULTILINE_STR_SRC: &str = include_str!("scripts/multilinestr.lua");
+const SHORT_CONT_SRC: &str = include_str!("scripts/shortcont.lua");
+const TWO_UPVAL_SRC: &str = include_str!("scripts/twoupval.lua");
+const DEPTH_FIRST_SRC: &str = include_str!("scripts/depthfirst.lua");
+const STR_FIRST_SRC: &str = include_str!("scripts/strfirst.lua");
 
 fn main() {
     let run_interp = |limits: luagee::Limits, name: &str, src: &[u8]| {
@@ -4168,10 +4223,7 @@ fn main() {
     let c_err = run_closed(a_up60, "upvalues90", UPVALUES_90_SRC.as_bytes())
         .expect_err("closed AOT must reject 90 upvalues under limit 60");
     assert_eq!(o_err, i_err, "open AOT 90-upvalue error must match luagee exactly");
-    assert!(
-        matches!(&c_err, luagee_aot_rt::host::Error::Syntax { message, .. } if message.contains("has more than 60 upvalues")),
-        "closed AOT 90-upvalue error unexpected: {c_err:?}"
-    );
+    assert_eq!(c_err, i_err, "closed AOT 90-upvalue error must match luagee exactly");
 
     // 2. Same 90-upvalue chunk succeeds under function_upvalues = 120 with exact output, fuel, and zero deopts!
     let i_up120 = luagee::Limits::DEFAULT.with_function_upvalues(120);
@@ -4232,13 +4284,31 @@ fn main() {
     let o_sd_err = run_open(a_sd, "nested", NESTED_SRC.as_bytes()).expect_err("open syntax_depth");
     let c_sd_err = run_closed(a_sd, "nested", NESTED_SRC.as_bytes()).expect_err("closed syntax_depth");
     assert_eq!(o_sd_err, i_sd_err, "open syntax_depth mismatch");
-    assert!(
-        matches!(&c_sd_err, luagee_aot_rt::host::Error::Syntax { message, .. } if message.contains("syntax levels")),
-        "closed syntax_depth unexpected: {c_sd_err:?}"
-    );
+    assert_eq!(c_sd_err, i_sd_err, "closed syntax_depth mismatch");
     // Simple chunk passes under syntax_depth = 5 in both open and closed!
     run_open(a_sd, "small", SMALL_SRC.as_bytes()).expect("open small passes syntax_depth=5");
     run_closed(a_sd, "small", SMALL_SRC.as_bytes()).expect("closed small passes syntax_depth=5");
+
+    // 4b. Left-associative `x == x == ...` (150 terms): Checker::enter enforces 2*syntax_depth.
+    for depth in [0u32, 20, 100, 140, 200] {
+        let i_res = run_interp(
+            luagee::Limits::DEFAULT.with_syntax_depth(depth),
+            "eqchain",
+            EQ_CHAIN_SRC.as_bytes(),
+        );
+        let o_res = run_open(
+            luagee_aot_rt::host::Limits::DEFAULT.with_syntax_depth(depth),
+            "eqchain",
+            EQ_CHAIN_SRC.as_bytes(),
+        );
+        let c_res = run_closed(
+            luagee_aot_rt::host::Limits::DEFAULT.with_syntax_depth(depth),
+            "eqchain",
+            EQ_CHAIN_SRC.as_bytes(),
+        );
+        assert_eq!(o_res, i_res, "open eqchain mismatch at syntax_depth={depth}");
+        assert_eq!(c_res, i_res, "closed eqchain mismatch at syntax_depth={depth}");
+    }
 
     // 5. Tighter string_length rejects long string literal AND long chunk name identically!
     let i_sl = luagee::Limits::DEFAULT.with_string_length(32);
@@ -4247,16 +4317,81 @@ fn main() {
     let o_sl_err = run_open(a_sl, "longstr", LONG_STR_SRC.as_bytes()).expect_err("open string_length");
     let c_sl_err = run_closed(a_sl, "longstr", LONG_STR_SRC.as_bytes()).expect_err("closed string_length");
     assert_eq!(o_sl_err, i_sl_err, "open string_length mismatch");
-    assert!(
-        matches!(&c_sl_err, luagee_aot_rt::host::Error::Syntax { message, .. } if message.contains("string too long")),
-        "closed string_length unexpected: {c_sl_err:?}"
-    );
+    assert_eq!(c_sl_err, i_sl_err, "closed string_length mismatch");
     let long_name = "a".repeat(32); // '@' + 32 = 33 > 32
     let i_cn_err = run_interp(i_sl, &long_name, b"return 1").expect_err("interp chunk name");
     let o_cn_err = run_open(a_sl, &long_name, b"return 1").expect_err("open chunk name");
     let c_cn_err = run_closed(a_sl, &long_name, b"return 1").expect_err("closed chunk name");
     assert_eq!(o_cn_err, i_cn_err, "open chunk name error mismatch");
     assert_eq!(c_cn_err, i_cn_err, "closed chunk name error mismatch");
+
+    // 5b. Multiline long string & backslash-newline short string report exact overflow line!
+    for len in [16usize, 20, 21, 35, 41, 42, 55, 62, 63] {
+        let i_lim = luagee::Limits::DEFAULT.with_string_length(len);
+        let a_lim = luagee_aot_rt::host::Limits::DEFAULT.with_string_length(len);
+        assert_eq!(
+            run_open(a_lim, "multilinestr", MULTILINE_STR_SRC.as_bytes()),
+            run_interp(i_lim, "multilinestr", MULTILINE_STR_SRC.as_bytes()),
+            "open multilinestr mismatch at string_length={len}"
+        );
+        assert_eq!(
+            run_closed(a_lim, "multilinestr", MULTILINE_STR_SRC.as_bytes()),
+            run_interp(i_lim, "multilinestr", MULTILINE_STR_SRC.as_bytes()),
+            "closed multilinestr mismatch at string_length={len}"
+        );
+        assert_eq!(
+            run_open(a_lim, "shortcont", SHORT_CONT_SRC.as_bytes()),
+            run_interp(i_lim, "shortcont", SHORT_CONT_SRC.as_bytes()),
+            "open shortcont mismatch at string_length={len}"
+        );
+        assert_eq!(
+            run_closed(a_lim, "shortcont", SHORT_CONT_SRC.as_bytes()),
+            run_interp(i_lim, "shortcont", SHORT_CONT_SRC.as_bytes()),
+            "closed shortcont mismatch at string_length={len}"
+        );
+    }
+
+    // 5c. Two over-limit functions name the FIRST over-limit function and exact capture line!
+    for up in [0u8, 1, 60, 69, 70, 80, 89, 90] {
+        let i_lim = luagee::Limits::DEFAULT.with_function_upvalues(up);
+        let a_lim = luagee_aot_rt::host::Limits::DEFAULT.with_function_upvalues(up);
+        let i_res = run_interp(i_lim, "twoupval", TWO_UPVAL_SRC.as_bytes());
+        assert_eq!(
+            run_open(a_lim, "twoupval", TWO_UPVAL_SRC.as_bytes()),
+            i_res,
+            "open twoupval mismatch at function_upvalues={up}"
+        );
+        assert_eq!(
+            run_closed(a_lim, "twoupval", TWO_UPVAL_SRC.as_bytes()),
+            i_res,
+            "closed twoupval mismatch at function_upvalues={up}"
+        );
+    }
+
+    // 5d. Simultaneous depth + string_length violations match exact source-order precedence!
+    let i_both = luagee::Limits::DEFAULT
+        .with_syntax_depth(5)
+        .with_string_length(32);
+    let a_both = luagee_aot_rt::host::Limits::DEFAULT
+        .with_syntax_depth(5)
+        .with_string_length(32);
+    for (name, src) in [
+        ("depthfirst", DEPTH_FIRST_SRC),
+        ("strfirst", STR_FIRST_SRC),
+    ] {
+        let i_res = run_interp(i_both, name, src.as_bytes());
+        assert!(i_res.is_err(), "{name} should fail under combined limits");
+        assert_eq!(
+            run_open(a_both, name, src.as_bytes()),
+            i_res,
+            "open {name} precedence mismatch"
+        );
+        assert_eq!(
+            run_closed(a_both, name, src.as_bytes()),
+            i_res,
+            "closed {name} precedence mismatch"
+        );
+    }
 
     // 6. module_size, scripts_size, and module_count enforced on precompiled chunks identically!
     let i_ms = luagee::Limits::DEFAULT.with_module_size(10);
@@ -4331,11 +4466,28 @@ fn hosted_load_enforces_runtime_compile_limits_on_precompiled_chunks() {
     std::fs::create_dir_all(&scripts_dir).expect("create load limits parity dir");
 
     let upvalues90 = upvalues_90_script();
+    let eq_chain = eq_chain_150_script();
+    let two_upval = two_upvalue_fns_script();
     for (file, content) in [
         ("src/scripts/upvalues90.lua", upvalues90.as_str()),
         ("src/scripts/small.lua", LOAD_LIMITS_SMALL_SCRIPT),
         ("src/scripts/nested.lua", LOAD_LIMITS_NESTED_SCRIPT),
         ("src/scripts/longstr.lua", LOAD_LIMITS_LONG_STR_SCRIPT),
+        ("src/scripts/eqchain.lua", eq_chain.as_str()),
+        (
+            "src/scripts/multilinestr.lua",
+            LOAD_LIMITS_MULTILINE_STR_SCRIPT,
+        ),
+        ("src/scripts/shortcont.lua", LOAD_LIMITS_SHORT_CONT_SCRIPT),
+        ("src/scripts/twoupval.lua", two_upval.as_str()),
+        (
+            "src/scripts/depthfirst.lua",
+            LOAD_LIMITS_DEPTH_BEFORE_STR_SCRIPT,
+        ),
+        (
+            "src/scripts/strfirst.lua",
+            LOAD_LIMITS_STR_BEFORE_DEPTH_SCRIPT,
+        ),
         ("src/main.rs", LOAD_LIMITS_PARITY_RUNNER),
     ] {
         let path = folder.join(file);
@@ -4373,13 +4525,64 @@ fn hosted_load_enforces_runtime_compile_limits_on_precompiled_chunks() {
             },
             own_globals: false,
         },
+        Entry {
+            source: Source {
+                name: b"@eqchain".to_vec(),
+                text: eq_chain.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@multilinestr".to_vec(),
+                text: LOAD_LIMITS_MULTILINE_STR_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@shortcont".to_vec(),
+                text: LOAD_LIMITS_SHORT_CONT_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@twoupval".to_vec(),
+                text: two_upval.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@depthfirst".to_vec(),
+                text: LOAD_LIMITS_DEPTH_BEFORE_STR_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@strfirst".to_vec(),
+                text: LOAD_LIMITS_STR_BEFORE_DEPTH_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
     ];
-    let compile_limits = luagee_core::Limits::DEFAULT.with_function_upvalues(120);
+    let compile_limits = luagee_core::Limits::DEFAULT
+        .with_function_upvalues(120)
+        .with_syntax_depth(2_000);
     let takes = vec![
         "SumUpvalues".to_owned(),
         "SmallFn".to_owned(),
         "NestedFn".to_owned(),
         "LongStrFn".to_owned(),
+        "EqChainFn".to_owned(),
+        "MultiStrFn".to_owned(),
+        "ShortContFn".to_owned(),
+        "FirstOver".to_owned(),
+        "SecondOver".to_owned(),
+        "DepthFirstFn".to_owned(),
+        "StrFirstFn".to_owned(),
     ];
     let host_closed = Host {
         limits: compile_limits,

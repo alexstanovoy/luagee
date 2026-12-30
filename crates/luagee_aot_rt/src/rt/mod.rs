@@ -217,6 +217,18 @@ pub enum Globals {
     Own,
 }
 
+/// A compile-time limit frontier entry for a precompiled chunk (recorded in exact execution order:
+/// Phase-1 lex/parse steps followed by Phase-2 checker steps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkLimit {
+    /// Identifier or string literal byte length exceeding all prior lengths.
+    StringLen { len: usize, line: u32 },
+    /// Parser or checker effective `syntax_depth` exceeding all prior depths in that phase.
+    SyntaxDepth { depth: u32, line: u32 },
+    /// Function upvalue count exceeding all prior upvalue counts across the chunk.
+    Upvalues { count: u8, line: u32, defined: u32 },
+}
+
 /// A chunk a host loads by its name and text.
 #[derive(Debug)]
 pub struct Chunk {
@@ -228,14 +240,8 @@ pub struct Chunk {
     pub proto: u32,
     /// Canonical load + parse fuel for compiling this chunk's source at runtime.
     pub compile_fuel: u64,
-    /// Peak upvalues captured by any function in this chunk.
-    pub max_upvalues: u8,
-    /// Source line of the first function in this chunk reaching `max_upvalues`.
-    pub upvalues_line: u32,
-    /// Peak parser nesting depth reached by this chunk.
-    pub max_syntax_depth: u32,
-    /// Peak identifier or string literal byte length in this chunk.
-    pub max_string: usize,
+    /// Ordered compile-time limit frontier used by `host::Lua::load` to match interpreter errors.
+    pub limits: &'static [ChunkLimit],
 }
 
 /// A module compiled with the program, for `require` calls that go through the library or dynamic loader.

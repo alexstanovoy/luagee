@@ -60,9 +60,6 @@ pub(crate) struct Fault {
 /// The function a source makes.
 pub(crate) type Loaded = Result<Value, Fault>;
 
-/// Whether a source satisfies the runtime's compile-time limits.
-pub(crate) type Validated = Result<(), Fault>;
-
 /// All there is to loading code at run time.
 #[derive(Debug)]
 pub struct Loading {
@@ -70,8 +67,6 @@ pub struct Loading {
     pub(super) open: fn(&mut Vm) -> R<()>,
     /// Makes a function of a source with a name.
     pub(crate) load: fn(&mut Vm, &[u8], Value) -> R<Loaded>,
-    /// Validates a source against current runtime syntax/compile limits without allocating a unit.
-    pub(crate) validate: fn(&mut Vm, &[u8], &str) -> R<Validated>,
     pub(super) call: fn(&mut Vm, Loader, Args) -> R<usize>,
     pub(super) resumable: async_rt::Entry,
     /// Runs one of the program's own functions without its compiled code, here or in a coroutine; or what is left of a
@@ -90,7 +85,6 @@ impl Loading {
         Loading {
             open: load::open,
             load: load::load,
-            validate: load::validate,
             call: load::call,
             resumable: run::enter_suspendable,
             evaluate: run::evaluate,
