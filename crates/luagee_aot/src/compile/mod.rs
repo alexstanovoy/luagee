@@ -205,6 +205,8 @@ pub struct Entry {
 pub struct Compiled {
     /// The source of a module, whose `PROGRAM` the runtime starts or a host opens.
     pub text: String,
+    /// The files that go with it, by name, if `Options::files` asked for them: they belong in the same folder.
+    pub files: Vec<(String, String)>,
     /// Why the program loads code only a run can tell, if it does: it brings along what runs that.
     pub loads: Vec<Error>,
     /// Whether the program was compiled in open mode and needs feature `open` of `luagee_aot_rt`.
@@ -320,14 +322,15 @@ enum World {
 fn in_world(
     world: World,
     resolver: &mut dyn Resolver,
-    attempt: impl Fn(&mut dyn Resolver, bool) -> Result<String, Vec<Error>>,
+    attempt: impl Fn(&mut dyn Resolver, bool) -> Result<emit::Printed, Vec<Error>>,
 ) -> Result<Compiled, Vec<Error>> {
     let mut loads = Vec::new();
     if world != World::Open {
         match attempt(resolver, false) {
-            Ok(text) => {
+            Ok(emit::Printed { text, files }) => {
                 return Ok(Compiled {
                     text,
+                    files,
                     loads,
                     open: false,
                 });
@@ -336,15 +339,16 @@ fn in_world(
             Err(refused) => loads = refused,
         }
     }
-    let text = attempt(resolver, true)?;
+    let emit::Printed { text, files } = attempt(resolver, true)?;
     Ok(Compiled {
         text,
+        files,
         loads,
         open: true,
     })
 }
 
-fn finish(mut flow: flow::Flow<'_>, options: &emit::Options) -> Result<String, Vec<Error>> {
+fn finish(mut flow: flow::Flow<'_>, options: &emit::Options) -> Result<emit::Printed, Vec<Error>> {
     flow.vouched.clone_from(&options.unreached);
     flow.run();
     if !flow.failures.is_empty() {

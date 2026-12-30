@@ -81,6 +81,17 @@ pub struct Options {
     pub exits_everywhere: bool,
     /// How many bytes of Rust a function may have before it is split; as many as rustc takes well if not given.
     pub longest: Option<usize>,
+    /// Begins the names of the files a large program's functions go to, besides the one that names them; all is in that
+    /// one if not given. rustc compiles a module as one unit however large it is, and some of what it does for each
+    /// statement takes as long as the file is large: so large programs want both modules and files.
+    pub files: Option<String>,
+}
+
+/// A program in Rust: its module, and the files of the modules in it, by their names. Those lie in the same folder.
+#[derive(Default)]
+pub struct Printed {
+    pub text: String,
+    pub files: Vec<(String, String)>,
 }
 
 /// A value the generated code holds: pure code for it, good until the statement ends.
@@ -135,6 +146,9 @@ struct Text {
     repeats: bool,
     is_async: bool,
 }
+
+/// How many bytes of Rust a file of functions has before the next one begins.
+const SHARD: usize = 1 << 20;
 
 /// The longest code of a function that is unrolled into itself.
 const UNROLLED: usize = 3000;
@@ -265,7 +279,7 @@ impl Default for Wanted {
 type Site = (usize, u32, usize, usize);
 
 /// Prints a program.
-pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
+pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> Printed {
     let mut emit = Emit::new(flow, plan, options);
     emit.find_pure();
     emit.find_observer_safe();
@@ -2097,7 +2111,7 @@ impl Emit<'_, '_> {
 
     // --- the module -----------------------------------------------------------------------------------------
 
-    fn finish(mut self, reached: &[FuncId], mut texts: HashMap<(FuncId, bool), Text>) -> String {
+    fn finish(mut self, reached: &[FuncId], mut texts: HashMap<(FuncId, bool), Text>) -> Printed {
         // An effect of a function is one of its callers'.
         let mut changed = true;
         while changed {
@@ -2127,16 +2141,22 @@ impl Emit<'_, '_> {
             }
         }
         self.find_single(&texts);
-        let mut out = String::new();
+        let mut shards = vec![String::new()];
         for &f in reached {
+            let is_full = shards.last().is_some_and(|shard| shard.len() > SHARD);
+            if is_full && self.options.files.is_some() {
+                shards.push(String::new());
+            }
             for twin in [false, true] {
-                if let Some(text) = texts.get(&(f, twin)) {
-                    self.print_function(&mut out, f, text, &texts);
+                if let (Some(text), Some(out)) = (texts.get(&(f, twin)), shards.last_mut()) {
+                    self.print_function(out, f, text, &texts);
                 }
             }
         }
         let frames = self.frames(reached, &texts);
-        self.print_program(&out, &frames)
+        let (functions, files) = in_files(shards, self.options.files.as_deref());
+        let text = self.print_program(&functions, &frames);
+        Printed { text, files }
     }
 
     /// How many bytes the code of each function that may be suspended is taken to need for its variables, with those of
@@ -2937,6 +2957,27 @@ fn negative(literal: String) -> String {
     }
 }
 
+/// The functions of a program in files of their own if there are several, and what names those.
+fn in_files(mut shards: Vec<String>, name: Option<&str>) -> (String, Vec<(String, String)>) {
+    let Some(name) = name.filter(|_| shards.len() > 1) else {
+        return (shards.pop().unwrap_or_default(), Vec::new());
+    };
+    let (mut named, mut files) = (String::new(), Vec::new());
+    for (i, shard) in shards.into_iter().enumerate() {
+        let file = format!("{name}_{i}.rs");
+        writeln!(named, "#[path = {file:?}]\nmod s{i};\nuse s{i}::*;").ok();
+        let mut text = String::from("use super::*;\n");
+        for line in shard.split_inclusive('\n') {
+            if line.starts_with("fn ") || line.starts_with("async fn ") {
+                text.push_str("pub(super) ");
+            }
+            text.push_str(line);
+        }
+        files.push((file, text));
+    }
+    (named, files)
+}
+
 fn bytes(s: &[u8]) -> String {
     format!("b\"{}\"", s.escape_ascii())
 }
@@ -3084,5 +3125,53 @@ fn seeded(name: &[u8]) -> Option<Value> {
     match name {
         "_G" => Some(crate::rt::GLOBALS),
         _ => lib::function("_G", name).or_else(|| lib::library(name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Folders, Source, compile};
+    use super::*;
+
+    #[test]
+    fn functions_go_to_files_only_if_there_are_several_and_a_name_for_them() {
+        let shard = |f: u32| format!("/// main:1\nfn f{f}() {{\n}}\nasync fn a{f}() {{\n}}\n");
+        assert_eq!(
+            in_files(vec![shard(1)], Some("pack")),
+            (shard(1), Vec::new())
+        );
+        assert_eq!(in_files(vec![shard(1)], None), (shard(1), Vec::new()));
+        let (named, files) = in_files(vec![shard(1), shard(2)], Some("pack"));
+        assert_eq!(
+            named,
+            "#[path = \"pack_0.rs\"]\nmod s0;\nuse s0::*;\n#[path = \"pack_1.rs\"]\nmod s1;\nuse s1::*;\n"
+        );
+        assert_eq!(files[1].0, "pack_1.rs");
+        assert_eq!(
+            files[1].1,
+            "use super::*;\n/// main:1\npub(super) fn f2() {\n}\npub(super) async fn a2() {\n}\n"
+        );
+    }
+
+    #[test]
+    fn small_program_with_files_option_is_byte_identical_to_default() {
+        let source = Source {
+            name: b"@small.lua".to_vec(),
+            text: b"local function add(a, b) return a + b end\nprint(add(2, 3))\n".to_vec(),
+        };
+        let plain =
+            compile(&source, &mut Folders::default(), &Options::default()).expect("compile plain");
+        let named = compile(
+            &source,
+            &mut Folders::default(),
+            &Options {
+                files: Some("small".to_owned()),
+                ..Options::default()
+            },
+        )
+        .expect("compile named");
+        assert!(plain.files.is_empty());
+        assert!(named.files.is_empty());
+        assert_eq!(plain.text, named.text);
     }
 }

@@ -104,3 +104,118 @@ fn programs_that_count_fuel_end_as_on_the_interpreter() {
     };
     check("programs_fuel", &options);
 }
+
+fn sharded_source() -> String {
+    let mut lua = String::from("local total = 0\ncfg = { scale = 2 }\n");
+    let step = "s = s + (x * cfg.scale + i) % 97\nt[i % 5 + 1] = s\n";
+    let body = step.repeat(14);
+    for i in 0..380 {
+        let prev = if i > 0 && i % 20 == 0 {
+            format!("s = s + f{}(x % 3)\n", i - 1)
+        } else {
+            String::new()
+        };
+        lua.push_str(&format!(
+            "function f{i}(x)\nlocal s, t = {i}, {{ 1, 2, 3, 4, 5 }}\n\
+             for i = 1, 4 do\n{body}end\n{prev}return s + t[1]\nend\n"
+        ));
+    }
+    for i in 0..380 {
+        lua.push_str(&format!("total = total + f{i}({i})\n"));
+    }
+    lua.push_str("assert(loadstring('cfg.scale = 3 --' .. tostring(1)))()\n");
+    lua.push_str("print(total, f0(5), f160(5), f379(5))\n");
+    lua
+}
+
+fn build_and_run_sharded(folder: &Path, sharded: &luagee_aot::compile::Compiled) -> Vec<u8> {
+    use std::process::Command;
+
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(folder.join("src")).expect("mkdir");
+    std::fs::write(folder.join("src/pack.rs"), &sharded.text).expect("write pack.rs");
+    for (file, content) in &sharded.files {
+        std::fs::write(folder.join("src").join(file), content).expect("write shard");
+    }
+    let main_rs = "#![forbid(unsafe_code)]\n#[path = \"pack.rs\"]\nmod pack;\n\
+                   fn main() -> std::process::ExitCode {\n\
+                   \tluagee_aot_rt::rt::run_compact(&pack::PROGRAM, std::iter::empty())\n\
+                   }\n";
+    std::fs::write(folder.join("src/main.rs"), main_rs).expect("write main.rs");
+    let manifest = format!(
+        "[package]\nname = \"sharded-multi-file\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"open\", \"fuel\", \"fs\"] }}\n\n\
+         [profile.dev]\nopt-level = 1\ndebug = false\n",
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    std::fs::write(&manifest_path, manifest).expect("write manifest");
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_sharded_multi_file"))
+        .output()
+        .expect("run sharded binary");
+    assert!(
+        output.status.success(),
+        "sharded build/run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
+fn sharded_multi_file_program_compiles_and_matches_interpreter() {
+    use luagee_aot::compile::{Folders, Source, compile};
+
+    let program = Program {
+        name: "sharded".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "sharded.lua".to_owned(),
+        text: sharded_source().into_bytes(),
+    };
+    let source = Source {
+        name: b"@sharded.lua".to_vec(),
+        text: program.text.clone(),
+    };
+    let base_opts = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let unsharded = compile(&source, &mut Folders::default(), &base_opts).expect("unsharded");
+    let unsharded_again =
+        compile(&source, &mut Folders::default(), &base_opts).expect("unsharded deterministic");
+    assert!(unsharded.files.is_empty());
+    assert_eq!(unsharded.text, unsharded_again.text);
+
+    let sharded = compile(
+        &source,
+        &mut Folders::default(),
+        &Options {
+            files: Some("pack".to_owned()),
+            ..base_opts
+        },
+    )
+    .expect("sharded");
+    assert!(
+        sharded.files.len() >= 2,
+        "expected >= 2 shard files, got {} (unsharded {} bytes)",
+        sharded.files.len(),
+        unsharded.text.len()
+    );
+    assert_eq!(sharded.files[0].0, "pack_0.rs");
+    assert_eq!(sharded.files[1].0, "pack_1.rs");
+
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("sharded_multi_file");
+    let stdout = build_and_run_sharded(&folder, &sharded);
+    let expected = program.interpret();
+    assert_eq!(expected.error, None);
+    assert_eq!(stdout, expected.printed);
+}
