@@ -7,6 +7,7 @@
 use std::fmt::Write;
 
 use super::super::map::{HashMap, HashSet};
+use super::exits::epoch;
 use super::{Emit, REBORROW_VM, Text};
 use crate::rt::Value;
 
@@ -121,6 +122,7 @@ impl Emit<'_, '_> {
                     name: format!("{name}_{count}"),
                     throws: own.throws,
                     apart: false,
+                    exits: own.exits,
                     suspends: own.is_async,
                 };
                 part.print(out, &mut parts, run, &known, |name| last[name] >= to);
@@ -139,6 +141,8 @@ pub(super) struct Part {
     pub throws: bool,
     /// Where it is called is not where the compiler should expect to be.
     pub apart: bool,
+    /// The function it is a part of can be left.
+    pub exits: bool,
     /// A coroutine may be suspended in it.
     pub suspends: bool,
 }
@@ -251,6 +255,11 @@ impl Part {
             .ok();
         } else {
             writeln!(parts, "{attributes}\nfn {name}({params}) -> {result} {{").ok();
+        }
+        if self.exits
+            && let Some(epoch) = run.iter().find_map(|piece| epoch(piece.text))
+        {
+            parts.push_str(epoch);
         }
         run.iter().for_each(|piece| parts.push_str(piece.text));
         writeln!(parts, "{open}({back_list}){close}\n}}").ok();

@@ -325,6 +325,8 @@ impl<'a> Loops<'a> {
             name: format!("{}_l{number}", self.name),
             throws: self.throws,
             apart,
+            // A loop with a place where the function is left stays where it is.
+            exits: false,
             suspends: false,
         };
         part.print(

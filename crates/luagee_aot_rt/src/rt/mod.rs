@@ -753,8 +753,9 @@ pub struct Cold {
     observers: gc::Observers,
     /// Whether the program did something as it never does by itself, so that nothing is certain about when.
     unordered: bool,
-    /// Whether a compiled function may have to be left at all; and for tests, that one is at every so many places.
-    wary: bool,
+    /// How often functions became unsound, counted from [`facts::UNMARKED`]; and for tests, that compiled code is left
+    /// at every so many places.
+    marks: u32,
     leave_every: u32,
     pub(crate) stack_floor: usize,
     /// Bytes of native stack reserved per unit of `d`'s upper half (`0` when disabled or direct-floor mode).
@@ -960,7 +961,7 @@ impl Vm {
             broken: false,
             observers: gc::Observers::Expected,
             unordered: false,
-            wary: false,
+            marks: facts::UNMARKED,
             leave_every: 0,
             stack_floor: 0,
             stack_unit: 0,

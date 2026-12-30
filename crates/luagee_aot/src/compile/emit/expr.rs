@@ -178,8 +178,8 @@ impl Emit<'_, '_> {
         };
         let left = self.leave_with(self.step_of(id), given, false);
         format!(
-            "{{ let r = {code};\nif vm.leaves({}) {{\n{left}\n}}\nr }}",
-            self.cur
+            "{{ let r = {code};\nif {} {{\n{left}\n}}\nr }}",
+            self.must_leave()
         )
     }
 

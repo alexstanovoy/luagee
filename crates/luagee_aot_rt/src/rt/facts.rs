@@ -48,6 +48,12 @@ pub const FIELD: usize = 6;
 pub const VARIABLE: usize = 7;
 pub const SPECIAL: usize = 8;
 
+/// The count of marks in a state where no function is unsound. Each function is marked once at most, so the count never
+/// gets around to a value it had.
+pub const UNMARKED: u32 = 1;
+/// No count of marks: who holds it asks again at every place.
+const ASK_AGAIN: u32 = 0;
+
 /// How many entries of tables are looked at in vain in the life of a state: some milliseconds of work.
 const REFUSALS: usize = 1 << 20;
 
@@ -1273,7 +1279,8 @@ impl Watch {
     }
 
     /// A place's fact is true no more: the functions that rely on it and all that lead to them are unsound. Each is
-    /// marked once in the life of a program. True if any was.
+    /// marked once in the life of a program. True if any was: that has to be counted ([`Vm::count_mark`]).
+    #[must_use]
     fn break_place(&mut self, place: u32) -> bool {
         let own = &mut self.places[place as usize];
         if std::mem::replace(&mut own.broken, true) {
@@ -1284,7 +1291,8 @@ impl Watch {
     }
 
     /// Marks a function, or by a number past them all a list of some, and all that lead there. Each list is read once in
-    /// the life of a program.
+    /// the life of a program. True if any function was marked: that has to be counted ([`Vm::count_mark`]).
+    #[must_use]
     fn mark(&mut self, first: u32) -> bool {
         let (mut any, mut next) = (false, vec![first]);
         while let Some(f) = next.pop() {
@@ -1869,8 +1877,15 @@ impl Vm {
 
     /// Some function is unsound from here on.
     fn note_break(&mut self, watch: &mut Watch) {
-        (self.x.wary, self.x.broken) = (true, true);
+        self.count_mark();
         self.lose_order(watch);
+    }
+
+    /// Functions were marked: every compiled function under way asks at its next check whether it is one of them.
+    fn count_mark(&mut self) {
+        let marks = self.x.marks.checked_add(1);
+        self.x.marks = marks.expect("each function is marked once at most");
+        self.x.broken = true;
     }
 
     /// The order in which the program does things is not certain any more: what is unsound does others, and so does a
@@ -1907,7 +1922,7 @@ impl Vm {
         }
         for place in unset {
             if !set[place as usize] && watch.break_place(place) {
-                (self.x.wary, self.x.broken) = (true, true);
+                self.count_mark();
             }
         }
     }
@@ -2224,30 +2239,45 @@ impl Vm {
         .unwrap_or(true)
     }
 
-    /// Whether a compiled function must be left: strangers may just have run.
+    /// Whether a compiled function must be left: strangers may just have run. `epoch` is the function's own, for as long
+    /// as one call of it runs: the count of marks when it was last found sound, which it is until the next mark. Calls
+    /// under way, suspended ones too, each find out by themselves that the count went on.
     #[inline(always)]
-    pub fn leaves(&mut self, f: u32) -> bool {
-        self.x.wary && self.must_leave(f)
+    pub fn leaves(&mut self, f: u32, epoch: &mut u32) -> bool {
+        if *epoch == self.x.marks {
+            return false;
+        }
+        match self.sound_since(f) {
+            Some(marks) => {
+                *epoch = marks;
+                false
+            }
+            None => true,
+        }
     }
 
+    /// The count of marks at which a compiled function is sound, for its next check; None if it must be left.
     #[cold]
     #[inline(never)]
-    fn must_leave(&mut self, f: u32) -> bool {
-        if self.x.leave_every != 0 {
+    fn sound_since(&mut self, f: u32) -> Option<u32> {
+        let forced = self.x.leave_every != 0;
+        if forced {
             self.x.until_left = self.x.until_left.saturating_sub(1);
             if self.x.until_left == 0 {
                 self.x.until_left = self.x.leave_every;
-                return true;
+                return None;
             }
         }
-        self.is_unsound(f)
+        (!self.is_unsound(f)).then_some(if forced { ASK_AGAIN } else { self.x.marks })
     }
 
     /// From here on every so many places where a function might have to be left, it is, as if something had changed. 0:
     /// none.
     pub(super) fn leave_every(&mut self, count: u32) {
         (self.x.leave_every, self.x.until_left) = (count, count);
-        self.x.wary = count != 0;
+        if count != 0 {
+            self.count_mark();
+        }
         self.x.broken = count != 0 && !FUEL;
     }
 
@@ -2899,6 +2929,43 @@ mod tests {
         assert!(!watch.break_place(1), "it is broken for good");
     }
 
+    /// A state whose program has two functions, each of which relies on a place of its own.
+    fn two_functions() -> Vm {
+        let mut out = Writer::default();
+        for list in [&[][..], &[0], &[1]] {
+            out.functions(list);
+        }
+        let facts = out.done().leak();
+        let place = |needed: u32| Place {
+            needed,
+            ..Place::default()
+        };
+        let sound = || FunctionFacts {
+            flags: REACHED as u16,
+            ..FunctionFacts::default()
+        };
+        let mut from = Reader::new(facts);
+        let lists = [(); 3].map(|()| {
+            let count = from.number();
+            let begin = (facts.len() - from.left()) as u32;
+            from.skip(count);
+            let to = begin + count as u32;
+            List {
+                at: Range { from: begin, to },
+                marked: false,
+            }
+        });
+        let mut vm = Vm::new(&crate::rt::EVAL_PROGRAM, 0);
+        vm.x.watch = Some(Box::new(Watch {
+            facts,
+            lists: lists.to_vec(),
+            places: vec![Place::default(), place(1), place(2)],
+            functions: vec![sound(), sound()],
+            ..Watch::default()
+        }));
+        vm
+    }
+
     fn encode_full_sample_facts(room: Room) -> &'static [u8] {
         let mut out = Writer::default();
         room.write(&mut out);
@@ -2971,6 +3038,50 @@ mod tests {
         assert!(watch.functions[1].unsound);
         assert!(watch.functions[0].unsound);
         assert!(!watch.functions[2].unsound);
+    }
+
+    fn break_place_of(vm: &mut Vm, place: u32) {
+        let mut watch = vm.x.watch.take().expect("the facts were read");
+        vm.give_up(&mut watch, place, NIL);
+        vm.x.watch = Some(watch);
+    }
+
+    #[test]
+    fn a_function_asks_once_after_a_mark_that_is_not_its_own() {
+        let mut vm = two_functions();
+        let (mut early, mut late) = (UNMARKED, UNMARKED);
+        assert!(!vm.leaves(0, &mut early));
+        assert_eq!(early, vm.x.marks, "nothing was marked yet");
+
+        break_place_of(&mut vm, 2);
+        assert_ne!(early, vm.x.marks, "it has to ask");
+        assert!(!vm.leaves(0, &mut early));
+        assert_eq!(early, vm.x.marks, "it need not ask again");
+        assert!(vm.leaves(1, &mut late));
+        assert!(vm.leaves(1, &mut late), "it is unsound for good");
+    }
+
+    #[test]
+    fn every_call_under_way_finds_out_by_itself_that_its_function_was_marked() {
+        let mut vm = two_functions();
+        let (mut outer, mut waiting) = (UNMARKED, UNMARKED);
+        break_place_of(&mut vm, 2);
+        assert!(!vm.leaves(0, &mut outer));
+
+        break_place_of(&mut vm, 1);
+        let mut begun_since = UNMARKED;
+        for epoch in [&mut begun_since, &mut outer, &mut waiting] {
+            assert!(vm.leaves(0, epoch));
+        }
+    }
+
+    #[test]
+    fn places_to_leave_at_are_counted_though_nothing_was_marked() {
+        let mut vm = two_functions();
+        vm.leave_every(3);
+        let mut epoch = UNMARKED;
+        let left: Vec<bool> = (0..7).map(|_| vm.leaves(0, &mut epoch)).collect();
+        assert_eq!(left, [false, false, true, false, false, true, false]);
     }
 
     #[cfg(debug_assertions)]

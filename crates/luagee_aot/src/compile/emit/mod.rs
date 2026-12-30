@@ -144,6 +144,8 @@ struct Text {
     vararg: bool,
     /// It calls itself in tail position: a loop.
     repeats: bool,
+    /// It can be left.
+    exits: bool,
     is_async: bool,
 }
 
@@ -445,6 +447,7 @@ impl Emit<'_, '_> {
         self.self_slot = None;
         (self.peak, self.most_slots) = (self.slots, self.slots);
         self.text = Text {
+            exits: self.exits(),
             is_async: twin,
             ..Text::default()
         };
@@ -2322,6 +2325,9 @@ impl Emit<'_, '_> {
                 .map(|statement| loops.rewrite(statement))
                 .collect();
             let mut parts = loops.functions;
+            if text.exits {
+                out.push_str(exits::epoch(&body).unwrap_or_default());
+            }
             if text.repeats || body.len() < self.longest() {
                 statements
                     .iter()
@@ -2892,6 +2898,7 @@ impl Emit<'_, '_> {
                 ("k", _) if own.throws => out.push(')'),
                 ("l", _) if own.framed => out.push_str("vm.top = fp;\n"),
                 ("h", _) => out.push_str(if own.framed { "fp" } else { "usize::MAX" }),
+                ("m", _) => out.push_str(", &mut epoch"),
                 ("x", _) => {
                     let (start, end) = self.exit_tables.range(f.parse().unwrap_or(0));
                     _ = write!(out, "{start}, {end}");
@@ -3094,7 +3101,7 @@ fn frame_weight(body: &str, unrolls: bool) -> u32 {
     let mut slice_elems = 0u32;
     let mut allocs = 0u32;
     for line in body.lines() {
-        if line.contains("vm.leaves(")
+        if line.contains(exits::ASKS)
             || line.contains("vm.leave_")
             || line.contains("vm.hand_over")
             || line.starts_with("let given: R<Args> = ")

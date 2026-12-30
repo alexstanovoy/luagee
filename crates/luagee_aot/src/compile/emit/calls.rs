@@ -1316,8 +1316,8 @@ impl Emit<'_, '_> {
                 format!("r => {},", left.trim_end_matches(';'))
             };
             self.line(&format!(
-                "let {name} = match {MARK}r{f}{END}r{MARK}e{f}{END} {{\nOk(r) if !vm.leaves({}) => r,\n{arm}\n}};",
-                self.cur
+                "let {name} = match {MARK}r{f}{END}r{MARK}e{f}{END} {{\nOk(r) if !{} => r,\n{arm}\n}};",
+                self.must_leave()
             ));
             return;
         }
@@ -1340,8 +1340,8 @@ impl Emit<'_, '_> {
         let given = format!("match r {{ Ok(r) => {results}, Err(e) => {err} }}");
         let left = self.leave_with(step, &given, recorded);
         self.line(&format!(
-            "let {name} = match {MARK}r{f}{END}r{MARK}e{f}{END} {{\nOk(r) if !vm.leaves({}) => r,\nr => {{\n{left}\n}}\n}};",
-            self.cur
+            "let {name} = match {MARK}r{f}{END}r{MARK}e{f}{END} {{\nOk(r) if !{} => r,\nr => {{\n{left}\n}}\n}};",
+            self.must_leave()
         ));
     }
 

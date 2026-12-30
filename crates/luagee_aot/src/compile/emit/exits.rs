@@ -7,7 +7,7 @@
 use super::super::hir::{Block, VarId};
 use super::super::map::HashMap;
 use super::super::plan::Store;
-use super::{Emit, REBORROW_VM, Val, Values};
+use super::{END, Emit, MARK, REBORROW_VM, Val, Values};
 use crate::rt::dynamic::unit::Target;
 use crate::rt::{self, Value};
 
@@ -32,6 +32,15 @@ pub(super) struct ExitTables {
     pub ops: Vec<u8>,
     pub final_consts: Vec<u64>,
     ranges: Vec<(u32, u32)>,
+}
+
+/// Asks whether the function must be left.
+pub(super) const ASKS: &str = "vm.leaves(";
+
+/// What some code of a function that can be left needs before it: when it last knew that it need not be.
+pub(super) fn epoch(code: &str) -> Option<&'static str> {
+    code.contains(ASKS)
+        .then_some("let mut epoch = facts::UNMARKED;\n")
 }
 
 impl ExitTables {
@@ -262,11 +271,17 @@ impl Emit<'_, '_> {
                 self.leave_call(step, "all", &format!(", Args {{ base: {base}, n: {n} }}"))
             }
         };
+        let leaves = self.must_leave();
         if self.twin {
-            self.line(&format!("if vm.leaves({}) {{\n{left}\n}}", self.cur));
+            self.line(&format!("if {leaves} {{\n{left}\n}}"));
         } else {
-            self.line(&format!("if vm.leaves({}) {{ {left} }}", self.cur));
+            self.line(&format!("if {leaves} {{ {left} }}"));
         }
+    }
+
+    /// The code that asks whether the function being printed must be left.
+    pub(super) fn must_leave(&self) -> String {
+        format!("{ASKS}{}{MARK}m{END})", self.cur)
     }
 
     /// The code that leaves the function after a direct stack-returning call (`r: R<usize>` at `base`).
@@ -307,8 +322,8 @@ impl Emit<'_, '_> {
             true => "Some(va)",
             false => "None",
         };
-        let home = format!("{}h{}", super::MARK, super::END);
-        let range = format!("{}x{frame_id}{}", super::MARK, super::END);
+        let home = format!("{MARK}h{END}");
+        let range = format!("{MARK}x{frame_id}{END}");
         let frame = if extras.is_empty() {
             format!("E.get({range})")
         } else {

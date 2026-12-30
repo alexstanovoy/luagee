@@ -394,6 +394,92 @@ print(call_twice(read_level))
     );
 }
 
+/// Whether a part of a split function asks whether the function must be left.
+fn has_part_that_asks(code: &str) -> bool {
+    let lines: Vec<&str> = code.lines().collect();
+    lines.windows(2).any(|pair| {
+        let name = pair[0]
+            .strip_prefix("fn f")
+            .and_then(|rest| rest.split('(').next());
+        name.is_some_and(|name| name.contains('_')) && pair[1].starts_with("let mut epoch = ")
+    })
+}
+
+/// The cases in which facts break one after another, with functions as long as they are and in many parts: every call
+/// under way finds out in time, spends what the interpreter does, and those that go by none of it stay compiled.
+#[test]
+fn calls_under_way_notice_each_of_many_changes_in_whole_and_split_functions() {
+    let file = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/changed/marks.lua"
+    ));
+    let cases = split(&Program::read(file));
+    let expected: Vec<_> = cases.iter().map(Program::interpret_counting).collect();
+    for (name, longest) in [("changed_marks", None), ("changed_marks_split", Some(400))] {
+        let options = Options {
+            fuel: true,
+            trace: true,
+            longest,
+            ..Options::default()
+        };
+        let asks_in_parts = cases
+            .iter()
+            .any(|case| has_part_that_asks(&case.translate(&options).expect("compiles")));
+        assert_eq!(asks_in_parts, longest.is_some());
+        let batch = Batch::build(name, &cases, &options);
+        for (case, (ended, spent)) in cases.iter().zip(&expected) {
+            for settings in [PLAIN, SEEDS[1], STRESS, &[("LUAGEE_AOT_LEAVE", "2")]] {
+                let (other, units) = batch.run_counting(case, settings);
+                assert_eq!(ended.difference(&other), None, "{name} {}", case.name);
+                assert_eq!(units, *spent, "{name} {} {settings:?}", case.name);
+            }
+        }
+    }
+}
+
+/// A change of what a function does not go by costs it one look: it stays compiled, however often others change.
+#[test]
+fn a_loop_stays_compiled_while_facts_of_others_break_one_by_one() {
+    let text = "\
+local function run(text) return assert(loadstring(text .. ' --' .. tostring(1), '@mod.lua'))() end
+first, second, own = 1, 1, 1
+function reads_first() return first + 1 end
+function reads_second() return second + 1 end
+function loop(n, f)
+  local sum = 0
+  for i = 1, n do
+    if i == 10 then run('first = true') end
+    if i == 20 then run('second = true') end
+    sum = sum + own + f(i)
+  end
+  return sum
+end
+for i = 1, 2 do reads_first() reads_second() end
+print(loop(30, run('return function(x) return x end')))
+run('own = true')
+print(pcall(loop, 1, run('return function(x) return x end')))
+";
+    let program = Program {
+        name: "others".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    };
+    let programs = [program];
+    let batch = Batch::build("changed_others", &programs, &Options::default());
+    let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(programs[0].interpret().difference(&ended), None);
+    assert_eq!(
+        told.lines().collect::<Vec<_>>(),
+        [
+            "luagee: global `first` was 1, set to a boolean at mod.lua:1; 2 functions now run in the evaluator",
+            "luagee: global `second` was 1, set to a boolean at mod.lua:1; 3 functions now run in the evaluator",
+            "luagee: global `own` was 1, set to a boolean at mod.lua:1; 4 functions now run in the evaluator",
+        ],
+        "the loop is the last to go"
+    );
+}
+
 const ADVERSARIAL_TOLERANT_LUA: &str = "\
 Cfg = { level = 1 }
 Other = { tag = 10 }
