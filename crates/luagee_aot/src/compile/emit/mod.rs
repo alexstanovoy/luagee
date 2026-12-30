@@ -530,6 +530,9 @@ impl Emit<'_, '_> {
         text.slots = self.most_slots;
         text.vararg = func.vararg;
         text.body.insert_str(0, &head);
+        if self.checks_depth(f) && text.body.len() > STACK_BACKSTOP_MIN_BODY {
+            text.vm = true;
+        }
         text.head = params;
         text
     }
@@ -2233,22 +2236,31 @@ impl Emit<'_, '_> {
             if text.depth && extra > 0 {
                 writeln!(out, "{d_bind}d = d.saturating_add(({extra}u64) << 32);").ok();
             }
-            if self.checks_depth(f)
+            let adjusted = self.checks_depth(f)
                 && copy == 0
                 && (text.vm || text.is_async)
-                && body.len() > STACK_BACKSTOP_MIN_BODY
-            {
+                && body.len() > STACK_BACKSTOP_MIN_BODY;
+            if adjusted {
                 writeln!(out, "{d_bind}d = vm.adjust_stack_depth(d);").ok();
             }
             if self.checks_depth(f) {
-                if self.has_xpcall && text.vm {
-                    out.push_str(
-                        "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT { vm.note_err_depth(if (d as u32) > CALL_DEPTH { CALL_DEPTH as u64 } else { d }); return Err(Thrown); }\n",
-                    );
+                let floor_check = if !adjusted && copy == 0 && (text.vm || text.is_async) {
+                    " || vm.stack_below_floor()"
                 } else {
-                    out.push_str(
-                        "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT { return Err(Thrown); }\n",
-                    );
+                    ""
+                };
+                if self.has_xpcall && text.vm {
+                    writeln!(
+                        out,
+                        "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT{floor_check} {{ vm.note_err_depth(if (d as u32) > CALL_DEPTH {{ CALL_DEPTH as u64 }} else {{ d }}); return Err(Thrown); }}"
+                    )
+                    .ok();
+                } else {
+                    writeln!(
+                        out,
+                        "if (d as u32) > CALL_DEPTH || (d >> 32) as u32 > STACK_LIMIT{floor_check} {{ return Err(Thrown); }}"
+                    )
+                    .ok();
                 }
             }
             if unrolls && copy == 0 {

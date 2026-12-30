@@ -167,7 +167,7 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     let at = vm.funcs[me.at()].up[0].f() as usize;
     let function = vm.x.hosted.get(at);
     let (depth, stack_depth) = (vm.depth, vm.stack_depth);
-    if stack_depth >= STACK_LIMIT {
+    if stack_depth >= STACK_LIMIT || vm.stack_below_floor() {
         return Err(rt::Thrown);
     }
     vm.enter_c()?;
@@ -588,9 +588,7 @@ impl Vm<'_> {
         };
         let call_site = self.vm.traced_at().unnamed();
         let prev_here = self.vm.save_here();
-        let prev_floor = self
-            .vm
-            .ensure_stack_floor(stack_size(&self.vm.x.limits), CALL_STACK);
+        let prev_floor = self.vm.ensure_host_stack_floor();
         let called = self.vm.native_nested(f, a);
         self.vm.restore_stack_floor(prev_floor);
         self.vm.restore_here(prev_here);
@@ -918,6 +916,25 @@ impl Lua {
         Ok(())
     }
 
+    /// Sets the native thread stack size available to Lua calls on this state, in bytes.
+    ///
+    /// By default, the runtime computes its native stack guard from [`stack_size`]`(&limits)`,
+    /// which assumes the thread was spawned with that full stack reservation. Hosts running on
+    /// smaller fixed-size worker threads (for example 8 MiB or 16 MiB) call `set_stack_bytes` with
+    /// the thread's real stack size so compiled and dynamic recursion raises Lua's catchable
+    /// `"stack overflow"` error before reaching the OS stack guard page.
+    ///
+    /// Passing `0` restores the default [`stack_size`]`(&limits)` behavior.
+    pub fn set_stack_bytes(&mut self, bytes: usize) {
+        self.vm.x.host_stack_bytes = (bytes != 0).then_some(bytes);
+    }
+
+    /// The host-supplied native stack budget configured by [`Lua::set_stack_bytes`], if any.
+    #[must_use]
+    pub fn stack_bytes(&self) -> Option<usize> {
+        self.vm.x.host_stack_bytes
+    }
+
     /// The chunk that was compiled from this name and text, or a new one if the program may load more. As with the
     /// interpreter, what the host holds without a pin may be collected: here that happens after a call that ran out of
     /// memory. It spends no fuel.
@@ -1108,9 +1125,7 @@ impl Lua {
         self.vm.x.resume_base = u64::from(lua_base) | (u64::from(stack_base) << 32);
         self.vm.x.c_depth = 0;
         let top = self.vm.top;
-        let prev_floor = self
-            .vm
-            .set_stack_floor(stack_size(&self.limits), CALL_STACK);
+        let prev_floor = self.vm.set_host_stack_floor(&self.limits);
         let result = f(&mut self.unarmed_vm());
         self.vm.restore_stack_floor(prev_floor);
         self.vm.top = top;
@@ -1371,6 +1386,23 @@ mod tests {
     fn stack_size_with_saturates_instead_of_overflowing() {
         assert_eq!(stack_size_with(&Limits::DEFAULT, usize::MAX), usize::MAX);
         assert_eq!(stack_size_with(&Limits::DEFAULT, 0), 0);
+    }
+
+    #[test]
+    fn lua_set_stack_bytes_stores_and_resets_budget() {
+        static EMPTY: Program = rt::empty_program(false);
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+        let mut lua = Lua::open(&EMPTY, Limits::DEFAULT, keys);
+        assert_eq!(lua.stack_bytes(), None);
+        lua.set_stack_bytes(16 << 20);
+        assert_eq!(lua.stack_bytes(), Some(16 << 20));
+        lua.set_stack_bytes(8 << 20);
+        assert_eq!(lua.stack_bytes(), Some(8 << 20));
+        lua.set_stack_bytes(0);
+        assert_eq!(lua.stack_bytes(), None);
     }
 
     #[test]

@@ -390,7 +390,11 @@ impl Vm {
     fn run_protected<T>(&mut self, f: Value, body: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let (depth, stack_depth) = (self.depth, self.stack_depth);
         let is_lua = self.is_lua_func(f);
-        if (is_lua && depth >= CALL_DEPTH) || depth > CALL_DEPTH || stack_depth >= STACK_LIMIT {
+        if (is_lua && depth >= CALL_DEPTH)
+            || depth > CALL_DEPTH
+            || stack_depth >= STACK_LIMIT
+            || self.stack_below_floor()
+        {
             return Err(Thrown);
         }
         self.depth = depth + CALL;
@@ -420,7 +424,8 @@ impl Vm {
     ) -> R<T> {
         let (depth, stack_depth) = (self.depth, self.stack_depth);
         let is_lua = self.resolves_to_lua(f);
-        if (is_lua && depth >= CALL_DEPTH) || stack_depth >= STACK_LIMIT {
+        if (is_lua && depth >= CALL_DEPTH) || stack_depth >= STACK_LIMIT || self.stack_below_floor()
+        {
             return Err(Thrown);
         }
         self.depth = depth;
@@ -448,7 +453,7 @@ impl Vm {
 
     /// A protected call (`pcall`/`xpcall`), counting one extra frame for the protected boundary matching the interpreter.
     pub fn nested_protected(&mut self, f: Value, a: Args) -> R<usize> {
-        if self.depth > CALL_DEPTH || self.stack_depth >= STACK_LIMIT {
+        if self.depth > CALL_DEPTH || self.stack_depth >= STACK_LIMIT || self.stack_below_floor() {
             return Err(Thrown);
         }
         let (f, a) = if f.is_func() {

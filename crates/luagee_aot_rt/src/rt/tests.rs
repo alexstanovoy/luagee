@@ -470,6 +470,47 @@ fn ensure_stack_floor_replaces_other_thread_floor_and_restores_it() {
     assert_eq!(vm.x.stack_thread, None);
 }
 
+#[test]
+fn host_stack_bytes_installs_tight_floor_and_direct_guard() {
+    if cfg!(target_family = "wasm") {
+        return;
+    }
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let high_depth = Limits::DEFAULT.with_call_depth(10_000);
+    vm.set_limits(&high_depth);
+    vm.x.host_stack_bytes = Some(16 << 20);
+
+    let saved = vm.set_host_stack_floor(&high_depth);
+    let floor = vm.x.stack_floor;
+    assert_ne!(floor, 0);
+    // Tight host stack uses direct floor checking (stack_unit == 0) so deep non-overflowing
+    // recursion is not prematurely capped by per-call CALL_STACK estimates.
+    assert_eq!(vm.x.stack_unit, 0);
+    assert!(!vm.stack_below_floor());
+
+    let d_base = (u64::from(super::STACK_LIMIT - 500) << 32) | 42;
+    assert_eq!(vm.adjust_stack_depth(d_base), d_base);
+
+    // Nested ensure_host_stack_floor on the same thread preserves the outer floor.
+    let nested = vm.ensure_host_stack_floor();
+    assert_eq!(vm.x.stack_floor, floor);
+    vm.restore_stack_floor(nested);
+    assert_eq!(vm.x.stack_floor, floor);
+
+    // Crossing the floor immediately signals overflow while preserving logical depth.
+    let here = 0u8;
+    let sp = std::ptr::from_ref(&here).addr();
+    vm.x.stack_floor = sp.saturating_add(4096);
+    assert!(vm.stack_below_floor());
+    let overflowed = vm.adjust_stack_depth(d_base);
+    assert_eq!(overflowed as u32, 42);
+    assert_eq!((overflowed >> 32) as u32, super::STACK_LIMIT + 1);
+
+    vm.restore_stack_floor(saved);
+    assert_eq!(vm.x.stack_floor, 0);
+    assert_eq!(vm.x.stack_unit, 0);
+}
+
 // --- slotted table scans -------------------------------------------------------------------------------------
 
 static SLOTTED_LAYOUT: [Value; 2] = [Value::short(b"x"), Value::short(b"y")];

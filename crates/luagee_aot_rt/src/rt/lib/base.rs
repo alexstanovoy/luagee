@@ -867,7 +867,7 @@ impl Vm {
 fn pcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let f = vm.check_any(a, 0)?;
     vm.pay(1_u64)?;
-    if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT {
+    if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT || vm.stack_below_floor() {
         return Err(Thrown);
     }
     if vm.releases_tail(f) {
@@ -948,7 +948,7 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         return Err(vm.type_error(a, 1, "function"));
     }
     vm.pay(1 + fuel::copy_values(a.n.saturating_sub(2)))?;
-    if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT {
+    if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT || vm.stack_below_floor() {
         return Err(Thrown);
     }
     if vm.releases_tail(f) {

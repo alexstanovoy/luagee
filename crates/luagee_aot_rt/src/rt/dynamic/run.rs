@@ -249,7 +249,7 @@ impl Activation {
         stack_depth: u32,
         way: Way,
     ) -> R<Activation> {
-        if depth > CALL_DEPTH || stack_depth > STACK_LIMIT {
+        if depth > CALL_DEPTH || stack_depth > STACK_LIMIT || vm.stack_below_floor() {
             return Err(Thrown);
         }
         let (unit, function) = unit_of(vm, me)?;

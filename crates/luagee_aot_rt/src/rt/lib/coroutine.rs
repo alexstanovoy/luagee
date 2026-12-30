@@ -69,7 +69,7 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
                 return Err(vm.type_error(a, 1, "function"));
             }
             vm.pay(1 + luagee_core::fuel::copy_values(a.n.saturating_sub(2)))?;
-            if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT {
+            if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT || vm.stack_below_floor() {
                 return Err(Thrown);
             }
             if vm.releases_tail(f) {

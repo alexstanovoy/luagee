@@ -508,8 +508,10 @@ pub struct Cold {
     wary: bool,
     leave_every: u32,
     pub(crate) stack_floor: usize,
-    /// Bytes of native stack reserved per unit of `d`'s upper half (`0` when disabled).
+    /// Bytes of native stack reserved per unit of `d`'s upper half (`0` when disabled or direct-floor mode).
     pub(crate) stack_unit: usize,
+    /// Optional host-supplied thread stack size in bytes (from `host::Lua::set_stack_bytes`).
+    pub(crate) host_stack_bytes: Option<usize>,
     /// OS thread whose stack `stack_floor` belongs to (`None` when disabled).
     stack_thread: Option<StackThread>,
     until_left: u32,
@@ -707,6 +709,7 @@ impl Vm {
             leave_every: 0,
             stack_floor: 0,
             stack_unit: 0,
+            host_stack_bytes: None,
             stack_thread: None,
             until_left: 0,
             explaining: explain::Explaining::Off,
@@ -801,15 +804,27 @@ impl Vm {
         };
     }
 
+    /// Whether the current native stack pointer has reached or crossed the active stack floor.
+    #[inline(always)]
+    pub fn stack_below_floor(&self) -> bool {
+        let here = 0u8;
+        std::ptr::from_ref(&here).addr() <= self.x.stack_floor
+    }
+
     /// Raises the native stack charge in `d`'s upper half when real remaining stack headroom
-    /// falls below what the remaining native budget could consume, so subsequent calls into small
-    /// unchecked functions inherit an honest bound.
+    /// falls below what the remaining native budget could consume, or overflows immediately when
+    /// the stack pointer has reached `stack_floor`.
     #[inline]
     pub fn adjust_stack_depth(&self, d: u64) -> u64 {
         let here = 0u8;
-        let left = std::ptr::from_ref(&here)
-            .addr()
-            .saturating_sub(self.x.stack_floor);
+        let sp = std::ptr::from_ref(&here).addr();
+        if sp <= self.x.stack_floor {
+            return (u64::from(STACK_LIMIT + 1) << 32) | u64::from(d as u32);
+        }
+        if self.x.stack_unit == 0 {
+            return d;
+        }
+        let left = sp - self.x.stack_floor;
         let remaining = (STACK_LIMIT + 1).saturating_sub((d >> 32) as u32) as usize;
         let needed = remaining.saturating_mul(self.x.stack_unit);
         if left >= needed {
@@ -886,6 +901,51 @@ impl Vm {
                     .contains(&here);
             if !same_stack {
                 self.install_stack_floor(here.saturating_sub(room), unit, Some(thread));
+            }
+        }
+        prev
+    }
+
+    /// Installs a top-level host stack guard from `host_stack_bytes` when configured, or from
+    /// `host::stack_size(limits)` otherwise. Returns the previous guard for restoration on exit.
+    #[inline(never)]
+    pub(crate) fn set_host_stack_floor(&mut self, limits: &Limits) -> StackGuard {
+        let default_bytes = crate::host::stack_size(limits);
+        let Some(bytes) = self.x.host_stack_bytes else {
+            return self.set_stack_floor(default_bytes, crate::host::CALL_STACK);
+        };
+        let prev = self.stack_guard();
+        if bytes == 0 || cfg!(target_family = "wasm") {
+            self.install_stack_floor(0, 0, None);
+        } else {
+            let (room, _margin, unit) = host_stack_params(bytes, default_bytes);
+            let here = 0u8;
+            let floor = std::ptr::from_ref(&here).addr().saturating_sub(room).max(1);
+            self.install_stack_floor(floor, unit, Some(this_thread()));
+        }
+        prev
+    }
+
+    /// Keeps an active in-range stack floor on the current thread, or installs a fresh one from
+    /// `host_stack_bytes` / `host::stack_size(&self.x.limits)`. Returns the previous guard.
+    #[inline(never)]
+    pub(crate) fn ensure_host_stack_floor(&mut self) -> StackGuard {
+        let default_bytes = crate::host::stack_size(&self.x.limits);
+        let Some(bytes) = self.x.host_stack_bytes else {
+            return self.ensure_stack_floor(default_bytes, crate::host::CALL_STACK);
+        };
+        let prev = self.stack_guard();
+        if bytes > 0 && !cfg!(target_family = "wasm") {
+            let (room, margin, unit) = host_stack_params(bytes, default_bytes);
+            let here = 0u8;
+            let here = std::ptr::from_ref(&here).addr();
+            let thread = this_thread();
+            let same_stack = prev.floor != 0
+                && prev.thread == Some(thread)
+                && (prev.floor.saturating_sub(margin)..=prev.floor.saturating_add(room))
+                    .contains(&here);
+            if !same_stack {
+                self.install_stack_floor(here.saturating_sub(room).max(1), unit, Some(thread));
             }
         }
         prev
@@ -1232,6 +1292,33 @@ pub(crate) struct StackGuard {
     floor: usize,
     unit: usize,
     thread: Option<StackThread>,
+}
+
+/// Minimum native stack headroom reserved when a host supplies a thread stack smaller than
+/// `host::stack_size(&limits)`: covers pre-existing host frames on the thread stack, one large
+/// compiled Lua frame, and `pcall`/error-formatting unwind space above the OS guard page.
+const HOST_STACK_HEADROOM: usize = 2 << 20;
+
+/// Computes `(room, margin, unit)` for a host-supplied thread stack `bytes` against `default_bytes`.
+/// When `bytes < default_bytes`, reserves a conservative headroom margin and uses direct stack-floor
+/// guarding (`unit = 0`) so normal recursion is not prematurely capped by per-call `CALL_STACK`
+/// estimates while every depth-checked frame still triggers `"stack overflow"` before the guard page.
+const fn host_stack_params(bytes: usize, default_bytes: usize) -> (usize, usize, usize) {
+    if bytes >= default_bytes {
+        let margin = default_bytes / 20;
+        let room = default_bytes - margin;
+        (room, margin, stack_unit_for(crate::host::CALL_STACK))
+    } else {
+        let eighth = bytes / 8;
+        let half = bytes / 2;
+        let at_least = if eighth > HOST_STACK_HEADROOM {
+            eighth
+        } else {
+            HOST_STACK_HEADROOM
+        };
+        let margin = if at_least < half { at_least } else { half };
+        (bytes - margin, margin, 0)
+    }
 }
 
 /// Bytes of native stack charged per unit of `d`'s upper half (7/8 of `per_call / CALL`),

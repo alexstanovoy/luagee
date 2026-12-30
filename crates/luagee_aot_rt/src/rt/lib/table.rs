@@ -418,7 +418,7 @@ impl Vm {
         let call_stack_depth = stack_depth + self.nested_stack_cost(less);
         let sorted = self.sort_with(t, less, |vm, x, y| {
             vm.pay(1_u64)?;
-            if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT {
+            if depth >= CALL_DEPTH || stack_depth >= STACK_LIMIT || vm.stack_below_floor() {
                 return Err(vm.nowhere(Thrown));
             }
             vm.depth = call_depth;

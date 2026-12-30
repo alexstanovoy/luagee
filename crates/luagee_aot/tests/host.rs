@@ -2804,3 +2804,299 @@ fn hosted_open_own_globals_zero_deopt_and_exact_fuel_parity() {
         "host own_globals parity test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+const HOST_STACK_BUDGET_MAIN: &str = r#"
+local deep60 = require("deep60")
+
+function Probe(n)
+  return pcall(deep60.rec, n)
+end
+
+function Small(n)
+  local function step(k)
+    if k <= 0 then return 1 end
+    return 1 + step(k - 1)
+  end
+  return pcall(step, n)
+end
+
+function Ping(x)
+  return x + 1
+end
+"#;
+
+fn deep60_module_source() -> String {
+    let mut s = String::from("local M = {}\nfunction M.rec(n)\n");
+    for i in 1..=60 {
+        s.push_str(&format!("  local v{i} = n + {i}\n"));
+    }
+    s.push_str("  local box = { v1, v30, v60 }\n");
+    s.push_str("  if n <= 0 then\n    return box[1] + box[2] + box[3]\n  end\n");
+    s.push_str("  local sub = M.rec(n - 1)\n  return sub + box[1]");
+    for i in 2..=60 {
+        s.push_str(&format!(" + v{i}"));
+    }
+    s.push_str("\nend\nreturn M\n");
+    s
+}
+
+const HOST_STACK_BUDGET_RUNNER: &str = r##"
+#![forbid(unsafe_code)]
+
+mod closed_prog;
+mod open_prog;
+
+const HASH: [u64; 2] = [0x2468_1357_9bdf_ace0, 0x1357_2468_ace0_9bdf];
+
+const MAIN_SRC: &str = r#"
+local deep60 = require("deep60")
+
+function Probe(n)
+  return pcall(deep60.rec, n)
+end
+
+function Small(n)
+  local function step(k)
+    if k <= 0 then return 1 end
+    return 1 + step(k - 1)
+  end
+  return pcall(step, n)
+end
+
+function Ping(x)
+  return x + 1
+end
+"#;
+
+fn deep60_dynamic_source() -> String {
+    let mut s = String::from("local function rec(n)\n");
+    for i in 1..=60 {
+        s.push_str(&format!("  local v{i} = n + {i}\n"));
+    }
+    s.push_str("  if n <= 0 then return v1 + v60 end\n");
+    s.push_str("  local r = rec(n - 1)\n  return r");
+    for i in 1..=60 {
+        s.push_str(&format!(" + v{i}"));
+    }
+    s.push_str("\nend\nreturn pcall(rec, ...)\n");
+    s
+}
+
+fn run_budget_check(
+    label: &str,
+    program: &'static luagee_aot_rt::rt::Program,
+    stack_bytes: usize,
+    is_open: bool,
+) {
+    let limits = luagee_aot_rt::host::Limits::DEFAULT
+        .with_call_depth(10_000)
+        .with_fuel_per_call(125_000_000)
+        .with_fuel_per_tick(750_000_000);
+    let mut lua = luagee_aot_rt::host::Lua::open(
+        program,
+        limits,
+        luagee_aot_rt::host::Keys {
+            hash: HASH,
+            random: 0,
+        },
+    );
+    assert_eq!(lua.stack_bytes(), None);
+    lua.set_stack_bytes(stack_bytes);
+    assert_eq!(lua.stack_bytes(), Some(stack_bytes));
+
+    let main = lua.load("main", MAIN_SRC.as_bytes()).expect("load main");
+    lua.call(main, &[]).expect("run main");
+
+    let probe = lua.global("Probe").expect("Probe");
+    let small = lua.global("Small").expect("Small");
+    let ping = lua.global("Ping").expect("Ping");
+
+    // Moderate depth (> 64 and > 27) succeeds without spurious early overflow.
+    let shallow = lua
+        .call(probe, &[luagee_aot_rt::host::Value::Number(100.0)])
+        .expect("shallow Probe");
+    assert_eq!(
+        shallow[0],
+        luagee_aot_rt::host::Value::Boolean(true),
+        "{label}: depth-100 recursion should succeed, got {shallow:?}"
+    );
+
+    // Deep 60-local non-tail recursion inside pcall cleanly catches Lua's "stack overflow".
+    for attempt in 1..=2 {
+        let out = lua
+            .call(probe, &[luagee_aot_rt::host::Value::Number(10_000.0)])
+            .expect("pcall Probe(10000)");
+        assert_eq!(
+            out[0],
+            luagee_aot_rt::host::Value::Boolean(false),
+            "{label} attempt {attempt}: expected pcall false, got {out:?}"
+        );
+        let msg = String::from_utf8_lossy(lua.bytes(out[1]).unwrap_or_default()).into_owned();
+        assert!(
+            msg.contains("stack overflow"),
+            "{label} attempt {attempt}: expected stack overflow, got {msg:?}"
+        );
+
+        // Subsequent calls keep working after catching stack overflow.
+        let pong = lua
+            .call(ping, &[luagee_aot_rt::host::Value::Number(41.0)])
+            .expect("Ping after overflow");
+        assert_eq!(pong, vec![luagee_aot_rt::host::Value::Number(42.0)]);
+    }
+
+    // Small-body non-tail recursion also never aborts on a tight host stack.
+    let small_out = lua
+        .call(small, &[luagee_aot_rt::host::Value::Number(20_000.0)])
+        .expect("pcall Small(20000)");
+    assert_eq!(small_out[0], luagee_aot_rt::host::Value::Boolean(false));
+    let small_msg =
+        String::from_utf8_lossy(lua.bytes(small_out[1]).unwrap_or_default()).into_owned();
+    assert!(
+        small_msg.contains("stack overflow"),
+        "{label}: expected Small stack overflow, got {small_msg:?}"
+    );
+
+    if is_open {
+        let dyn_src = deep60_dynamic_source();
+        let dyn_fn = lua
+            .load("dyn60", dyn_src.as_bytes())
+            .expect("load dyn60");
+        let dyn_out = lua
+            .call(dyn_fn, &[luagee_aot_rt::host::Value::Number(10_000.0)])
+            .expect("pcall dyn60");
+        assert_eq!(dyn_out[0], luagee_aot_rt::host::Value::Boolean(false));
+        let dyn_msg =
+            String::from_utf8_lossy(lua.bytes(dyn_out[1]).unwrap_or_default()).into_owned();
+        assert!(
+            dyn_msg.contains("stack overflow"),
+            "{label}: expected dyn60 stack overflow, got {dyn_msg:?}"
+        );
+    }
+}
+
+fn main() {
+    for stack_bytes in [16 << 20, 8 << 20] {
+        std::thread::Builder::new()
+            .name(format!("host-stack-{}m", stack_bytes >> 20))
+            .stack_size(stack_bytes)
+            .spawn(move || {
+                run_budget_check(
+                    &format!("closed@{}MiB", stack_bytes >> 20),
+                    &closed_prog::PROGRAM,
+                    stack_bytes,
+                    false,
+                );
+                run_budget_check(
+                    &format!("open@{}MiB", stack_bytes >> 20),
+                    &open_prog::PROGRAM,
+                    stack_bytes,
+                    true,
+                );
+            })
+            .expect("spawn fixed-stack worker thread")
+            .join()
+            .expect("fixed-stack worker thread must not abort or panic");
+    }
+    println!("HOST_STACK_BUDGET_OK");
+}
+"##;
+
+#[test]
+fn hosted_fixed_stack_budget_catches_deep_60_local_recursion_without_abort() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_stack_budget");
+    let scripts_dir = folder.join("src/scripts");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(&scripts_dir).expect("create host stack budget dir");
+    let deep60_src = deep60_module_source();
+    for (file, content) in [
+        ("src/scripts/main.lua", HOST_STACK_BUDGET_MAIN),
+        ("src/scripts/deep60.lua", deep60_src.as_str()),
+        ("src/main.rs", HOST_STACK_BUDGET_RUNNER),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write test source");
+        }
+    }
+
+    let entry = Entry {
+        source: Source {
+            name: b"@main".to_vec(),
+            text: HOST_STACK_BUDGET_MAIN.as_bytes().to_vec(),
+        },
+        own_globals: false,
+    };
+    let host_closed = Host {
+        takes: vec!["Probe".to_owned(), "Small".to_owned(), "Ping".to_owned()],
+        ..Host::default()
+    };
+    let host_open = Host {
+        loads_more: true,
+        takes: vec!["Probe".to_owned(), "Small".to_owned(), "Ping".to_owned()],
+        ..Host::default()
+    };
+    let closed_opts = Options {
+        fuel: true,
+        closed: true,
+        ..Options::default()
+    };
+    let open_opts = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let closed = compile_hosted(
+        &host_closed,
+        None,
+        std::slice::from_ref(&entry),
+        &mut Folders(vec![scripts_dir.clone()]),
+        &closed_opts,
+    )
+    .unwrap_or_else(|e| panic!("closed stack budget program failed to compile: {e:#?}"));
+    let open = compile_hosted(
+        &host_open,
+        None,
+        &[entry],
+        &mut Folders(vec![scripts_dir]),
+        &open_opts,
+    )
+    .unwrap_or_else(|e| panic!("open stack budget program failed to compile: {e:#?}"));
+
+    for (file, content) in [
+        ("src/closed_prog.rs", closed.text.as_str()),
+        ("src/open_prog.rs", open.text.as_str()),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write generated program");
+        }
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-stack-budget\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"open\", \"fuel\", \"send\"] }}\n\n\
+         [profile.dev]\nopt-level = 1\ndebug = false\n",
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_stack_budget"))
+        .output()
+        .expect("run host stack budget binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("HOST_STACK_BUDGET_OK"),
+        "host stack budget test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
