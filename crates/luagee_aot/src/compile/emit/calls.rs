@@ -744,29 +744,7 @@ impl Emit<'_, '_> {
                 && f.ty.functions().iter().any(|f| *f < BUILTIN),
         ) && vals.len() <= 3
         {
-            let n = vals.len();
-            let mut codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
-            codes.resize(3, "NIL".to_owned());
-            let code = self.value(f);
-            let recorded = self.records(id);
-            let trace_exit = self.enter_any(f, id, site, recorded);
-            self.trace_host_site(f, id, site, &code, recorded);
-            self.pass_depth(&code);
-            self.clear_dynamic_tail(f, id, &code);
-            let fails = self.fails_at(site);
-            let ty = results.get(0);
-            let quick = match self.is_strange(id) {
-                true => "quick_any",
-                false => "quick",
-            };
-            let call = format!("vm.{quick}({code}, {}, {n}){fails}", codes.join(", "));
-            let given = match self.plan.leaves(self.flow, id) && !self.in_tail {
-                false => self.bind_value(&call, ty),
-                true => self.bind(&call, Repr::Value, ty),
-            };
-            self.leave(trace_exit);
-            let given = self.ask_first(id, vec![given]);
-            return Values::List(given);
+            return self.call_dynamic_quick(f, vals, id, site, results);
         }
         let library =
             f.ty.single()
@@ -782,20 +760,111 @@ impl Emit<'_, '_> {
         let (base, n) = self.on_top(args);
         let a = self.temp();
         self.line(&format!("let {a} = Args {{ base: {base}, n: {n} }};"));
-        let named = f.ty.single().filter(|f| *f >= BUILTIN);
-        let trace_exit = self.enter_any(f, id, site, recorded);
         let code = self.value(f);
-        self.trace_host_site(f, id, site, &code, recorded);
-        self.pass_depth(&code);
-        self.clear_dynamic_tail(f, id, &code);
+        let count =
+            self.call_dynamic_stack(f, (&code, &a, site), (id, recorded, suspends), library);
+        if catches(&f.ty) && self.is_collecting(id) {
+            // As after a protected call in sight.
+            let poll = self.polling("");
+            self.line(&format!(
+                "vm.top = {a}.base + {count};\n{poll}\nvm.top = {a}.base;"
+            ));
+        }
+        if !self.in_tail || matches!(self.plan.funcs[self.cur].ret, Some(Ret::Fixed(_))) {
+            let (base, n) = (format!("{a}.base"), count.clone());
+            self.ask(id, &Values::Stack { base, n });
+        }
+        self.given(&format!("{a}.base"), &count, results)
+    }
+
+    fn call_dynamic_quick(
+        &mut self,
+        f: &Val,
+        vals: &[Val],
+        id: usize,
+        site: &str,
+        results: &Many,
+    ) -> Values {
+        let n = vals.len();
+        let mut codes: Vec<String> = vals.iter().map(|v| self.value(v)).collect();
+        codes.resize(3, "NIL".to_owned());
+        let code = self.value(f);
+        let recorded = self.records(id);
+        let ty = results.get(0);
+        let leaves = self.plan.leaves(self.flow, id) && !self.in_tail;
+        let given = if self.is_strange(id) && recorded && !self.in_tail && self.protecting.is_none()
+        {
+            let fails = self.fails();
+            let call = format!(
+                "vm.quick_at({code}, [{}], {n}, d, {site}){fails}",
+                codes.join(", ")
+            );
+            match leaves {
+                false => self.bind_value(&call, ty),
+                true => self.bind(&call, Repr::Value, ty),
+            }
+        } else {
+            let trace_exit = self.enter_any(f, id, site, recorded);
+            self.trace_host_site(f, id, site, &code, recorded);
+            self.pass_depth(&code);
+            self.clear_dynamic_tail(f, id, &code);
+            let fails = self.fails_at(site);
+            let quick = if self.is_strange(id) {
+                "quick_any"
+            } else {
+                "quick"
+            };
+            let call = format!("vm.{quick}({code}, {}, {n}){fails}", codes.join(", "));
+            let given = match leaves {
+                false => self.bind_value(&call, ty),
+                true => self.bind(&call, Repr::Value, ty),
+            };
+            self.leave(trace_exit);
+            given
+        };
+        let given = self.ask_first(id, vec![given]);
+        Values::List(given)
+    }
+
+    fn call_dynamic_stack(
+        &mut self,
+        f: &Val,
+        (code, a, site): (&str, &str, &str),
+        (id, recorded, suspends): (usize, bool, bool),
+        library: Option<(&str, &str)>,
+    ) -> String {
+        let builtin =
+            f.ty.single()
+                .and_then(|f| f.checked_sub(BUILTIN))
+                .filter(|_| f.ty.only(FUNC));
+        let wrapped = self.twin && library == Some(("", "wrap"));
+        let strange = self.is_strange(id);
         if self.flow.host_calls.contains(&id) {
             self.text.pending = true;
         }
         let count = self.temp();
+        if !suspends
+            && !wrapped
+            && builtin.is_none()
+            && strange
+            && recorded
+            && !self.in_tail
+            && self.protecting.is_none()
+        {
+            let fails = self.fails();
+            self.line(&format!(
+                "let {count} = vm.call_at({code}, {a}, d, {site}){fails};"
+            ));
+            return count;
+        }
+        let trace_exit = self.enter_any(f, id, site, recorded);
+        self.trace_host_site(f, id, site, code, recorded);
+        self.pass_depth(code);
+        self.clear_dynamic_tail(f, id, code);
         let fails = self.fails_at(site);
-        let any = if self.is_strange(id) { "_any" } else { "" };
+        let any = if strange { "_any" } else { "" };
         // The library calls what it is given, which compiled code knows as well as whom it calls itself.
-        let (trust, end) = match named {
+        let (trust, end) = match f.ty.single().filter(|f| *f >= BUILTIN) {
             Some(_) => self.trust(id),
             None => (String::new(), ""),
         };
@@ -807,7 +876,7 @@ impl Emit<'_, '_> {
             };
             let wait = suspended(&trust, end, &format!("async_rt::{call}.await"), Some(&d0));
             self.line(&format!("{wait}let {count} = r{fails};"));
-        } else if self.twin && library == Some(("", "wrap")) {
+        } else if wrapped {
             let wait = suspended(
                 &trust,
                 end,
@@ -817,10 +886,7 @@ impl Emit<'_, '_> {
             self.line(&format!(
                 "{wait}let {count} = r{fails};\nvm.top = {a}.base;"
             ));
-        } else if let (Some(function), true) = (
-            f.ty.single().and_then(|f| f.checked_sub(BUILTIN)),
-            f.ty.only(FUNC),
-        ) {
+        } else if let Some(function) = builtin {
             let call = if lib::is_resumable(Value::func(function)) {
                 format!("(const {{ lib::entry({function}) }})(&mut *vm, {code}, {a})")
             } else {
@@ -834,18 +900,7 @@ impl Emit<'_, '_> {
             self.line(&format!("let {count} = vm.call{any}({code}, {a}){fails};"));
         }
         self.leave(trace_exit);
-        if catches(&f.ty) && self.is_collecting(id) {
-            // As after a protected call in sight.
-            let poll = self.polling("");
-            self.line(&format!(
-                "vm.top = {a}.base + {count};\n{poll}\nvm.top = {a}.base;"
-            ));
-        }
-        if !self.in_tail || matches!(self.plan.funcs[self.cur].ret, Some(Ret::Fixed(_))) {
-            let (base, n) = (format!("{a}.base"), count.clone());
-            self.ask(id, &Values::Stack { base, n });
-        }
-        self.given(&format!("{a}.base"), &count, results)
+        count
     }
 
     // --- the record of calls --------------------------------------------------------------------------------
@@ -1214,9 +1269,21 @@ impl Emit<'_, '_> {
             return;
         };
         self.asked = Some(step);
-        let results = match (&self.plan.funcs[f].ret, base) {
-            (_, Some(base)) => format!("Ok(Args {{ base: {base}, n: r }})"),
-            (Some(Ret::Fixed(reprs)), _) => {
+        if let Some(base) = base {
+            let left = self.leave_stack_call(step, base, site, recorded);
+            let arm = if self.twin {
+                format!("r => {{\n{left}\n}}")
+            } else {
+                format!("r => {},", left.trim_end_matches(';'))
+            };
+            self.line(&format!(
+                "let {name} = match {MARK}r{f}{END}r{MARK}e{f}{END} {{\nOk(r) if !vm.leaves({}) => r,\n{arm}\n}};",
+                self.cur
+            ));
+            return;
+        }
+        let results = match &self.plan.funcs[f].ret {
+            Some(Ret::Fixed(reprs)) if !reprs.is_empty() => {
                 let one = reprs.len() == 1;
                 let codes = reprs.iter().enumerate().map(|(i, repr)| match one {
                     true => self.encode("r", *repr),
@@ -1224,16 +1291,14 @@ impl Emit<'_, '_> {
                 });
                 format!("vm.args(&[{}])", codes.collect::<Vec<_>>().join(", "))
             }
-            _ => "vm.args(&[])".to_owned(),
+            _ => "Ok(Args { base: 0, n: 0 })".to_owned(),
         };
-        let note = if self.has_xpcall {
-            "vm.note_err_depth(d + CALL as u64); "
+        let err = if self.has_xpcall {
+            format!("vm.leave_err(e, d, {site})")
         } else {
-            ""
+            format!("vm.given(e).map_err(|e| vm.at(e, {site}))")
         };
-        let given = format!(
-            "match r {{ Ok(r) => {results}, Err(e) => {{ {note}vm.given(e).map_err(|e| vm.at(e, {site})) }} }}"
-        );
+        let given = format!("match r {{ Ok(r) => {results}, Err(e) => {err} }}");
         let left = self.leave_with(step, &given, recorded);
         self.line(&format!(
             "let {name} = match {MARK}r{f}{END}r{MARK}e{f}{END} {{\nOk(r) if !vm.leaves({}) => r,\nr => {{\n{left}\n}}\n}};",

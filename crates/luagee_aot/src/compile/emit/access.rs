@@ -580,25 +580,55 @@ impl Emit<'_, '_> {
             }
             None => {}
         }
-        let slow = self.operation(id, "index_slow", &format!("{object}, {k}"), site);
+        self.index_fallback(o, &object, &k, &own, site, ty, id, sure, may_miss)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fallback table lookup threads already-evaluated operands"
+    )]
+    fn index_fallback(
+        &mut self,
+        o: &Val,
+        object: &str,
+        k: &str,
+        own: &str,
+        site: &str,
+        ty: Ty,
+        id: usize,
+        sure: bool,
+        may_miss: bool,
+    ) -> Val {
+        let (slow, pre) =
+            self.aside(|p| p.operation(id, "index_slow", &format!("{object}, {k}"), site));
         let name = self.temp();
         if self.has_metas(&o.ty) {
-            let read = if sure {
-                own
+            if pre == "vm.set_depth(d);\n" && own == format!("vm.get({object}, {k})") {
+                self.line(&format!(
+                    "let mut {name}: Value = vm.get_at({object}, {k}, d);\nif {name} == NIL {{ {name} = {slow}; }}"
+                ));
             } else {
-                format!("if {object}.is_table() {{ {own} }} else {{ NIL }}")
-            };
-            self.line(&format!(
-                "let mut {name}: Value = {read};\nif {name} == NIL {{ {name} = {slow}; }}"
-            ));
-        } else if may_miss {
-            self.line(&format!(
-                "let {name}: Value = if {object}.is_table() {{ let v = {own}; if v == NIL {{ vm.observe_miss_raw({object}, {k}); }} v }} else {{ {slow} }};"
-            ));
+                self.text.body.push_str(&pre);
+                let read = if sure {
+                    own.to_owned()
+                } else {
+                    format!("if {object}.is_table() {{ {own} }} else {{ NIL }}")
+                };
+                self.line(&format!(
+                    "let mut {name}: Value = {read};\nif {name} == NIL {{ {name} = {slow}; }}"
+                ));
+            }
         } else {
-            self.line(&format!(
-                "let {name}: Value = if {object}.is_table() {{ {own} }} else {{ {slow} }};"
-            ));
+            self.text.body.push_str(&pre);
+            if may_miss {
+                self.line(&format!(
+                    "let {name}: Value = if {object}.is_table() {{ let v = {own}; if v == NIL {{ vm.observe_miss_raw({object}, {k}); }} v }} else {{ {slow} }};"
+                ));
+            } else {
+                self.line(&format!(
+                    "let {name}: Value = if {object}.is_table() {{ {own} }} else {{ {slow} }};"
+                ));
+            }
         }
         self.taken(&name, ty)
     }

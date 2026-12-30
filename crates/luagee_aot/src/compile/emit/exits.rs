@@ -119,47 +119,74 @@ impl Emit<'_, '_> {
     /// After an operation that may have let strangers run: goes over to the evaluator if something the function relies
     /// on is true no more. `given` are the operation's results.
     pub(super) fn leave_after(&mut self, step: Step, given: &Values) {
-        let given = match given {
+        let left = match given {
             Values::List(vals) => {
                 let codes: Vec<String> = vals.iter().map(|val| self.value(val)).collect();
-                format!("vm.args(&[{}])", codes.join(", "))
+                match codes.as_slice() {
+                    [] => self.leave_call(step, "none", ""),
+                    [one] => self.leave_call(step, "one", &format!(", {one}")),
+                    many => self.leave_call(step, "many", &format!(", &[{}]", many.join(", "))),
+                }
             }
             Values::Stack { base, n } | Values::Varargs { base, n } => {
-                format!("Ok(Args {{ base: {base}, n: {n} }})")
+                self.leave_call(step, "all", &format!(", Args {{ base: {base}, n: {n} }}"))
             }
         };
-        let left = self.leave_with(step, &given, false);
-        self.line(&format!("if vm.leaves({}) {{\n{left}\n}}", self.cur));
+        if self.twin {
+            self.line(&format!("if vm.leaves({}) {{\n{left}\n}}", self.cur));
+        } else {
+            self.line(&format!("if vm.leaves({}) {{ {left} }}", self.cur));
+        }
+    }
+
+    /// The code that leaves the function after a direct stack-returning call (`r: R<usize>` at `base`).
+    pub(super) fn leave_stack_call(
+        &mut self,
+        step: Step,
+        base: &str,
+        site: &str,
+        kept: bool,
+    ) -> String {
+        self.leave_call(step, "stack", &format!(", (r, {base}), ({site}, {kept})"))
     }
 
     /// The code that leaves the function after an operation. `given` is the code of its results on the stack; `kept`: the
     /// call that gave them is still among those under way.
     pub(super) fn leave_with(&mut self, step: Step, given: &str, kept: bool) -> String {
+        if !kept {
+            if given == "Ok(Args { base: 0, n: 0 })" {
+                return self.leave_call(step, "none", "");
+            }
+            if let Some(one) = given
+                .strip_prefix("vm.args(&[")
+                .and_then(|rest| rest.strip_suffix("])"))
+                && !one.is_empty()
+                && !one.contains(',')
+            {
+                return self.leave_call(step, "one", &format!(", {one}"));
+            }
+        }
+        let call = self.leave_call(step, "given", &format!(", given, {kept}"));
+        format!("let given = {given};\n{call}")
+    }
+
+    fn leave_call(&mut self, step: Step, kind: &str, tail: &str) -> String {
         (self.text.vm, self.text.depth, self.text.throws) = (true, true, true);
         let (at, frame) = self.frame(step);
         let extra = match self.flow.hir.funcs[self.cur].vararg {
-            true => "va",
-            false => "Args { base: 0, n: 0 }",
+            true => "Some(va)",
+            false => "None",
         };
-        let place = format!(
-            "({}, {at}, d), {extra}, &[{}], given",
+        let home = format!("{}h{}", super::MARK, super::END);
+        let args = format!(
+            "({}, {at}, d), {extra}, {home}, &[{}]{tail}",
             self.cur,
             frame.join(", ")
         );
-        let ended = if kept {
-            "vm.trace_given(&given);\n"
-        } else {
-            ""
-        };
-        let given = format!(
-            "let given: R<Args> = {given};\n{ended}{}l{}",
-            super::MARK,
-            super::END
-        );
         match self.twin {
-            false => format!("{given}return Err(vm.leave({place}));"),
+            false => format!("return Err(vm.leave_{kind}({args}));"),
             true => format!(
-                "{given}let rest = vm.hand_over({place});\ndrop(vm);\nlet left = async_rt::leave(&cx, rest).await;\n{REBORROW_VM}\nreturn Err(left);"
+                "let rest = vm.hand_over_{kind}({args});\ndrop(vm);\nlet left = async_rt::leave(&cx, rest).await;\n{REBORROW_VM}\nreturn Err(left);"
             ),
         }
     }

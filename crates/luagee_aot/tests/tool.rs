@@ -478,7 +478,12 @@ fn a_program_is_told_what_varies_in_it() {
         printed
     };
     let (sure, varies) = (emitted(&[]), emitted(&["--varies", "Other.field,OnTick"]));
-    let calls = |text: &str| text.matches("vm.call_any(").count();
+    let calls = |text: &str| {
+        text.matches("vm.call_any(").count()
+            + text.matches("vm.call_at(").count()
+            + text.matches("vm.quick_any(").count()
+            + text.matches("vm.quick_at(").count()
+    };
     assert!(calls(&varies) > calls(&sure), "it calls whatever is there");
     let (code, _, said) = tool(&folder, &["--varies"]);
     assert_eq!(code, Some(2));

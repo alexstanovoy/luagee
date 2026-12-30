@@ -2870,6 +2870,7 @@ impl Emit<'_, '_> {
                 ("o", _) if own.throws => out.push_str("Ok("),
                 ("k", _) if own.throws => out.push(')'),
                 ("l", _) if own.framed => out.push_str("vm.top = fp;\n"),
+                ("h", _) => out.push_str(if own.framed { "fp" } else { "usize::MAX" }),
                 ("C", _) if own.slots > 0 || own.vararg => {
                     let mut parts = Vec::new();
                     if own.slots > 0 {
@@ -3070,8 +3071,10 @@ fn frame_weight(body: &str, unrolls: bool) -> u32 {
     for line in body.lines() {
         if line.contains("vm.leaves(")
             || line.contains("vm.leave(")
-            || line.contains("vm.hand_over(")
+            || line.contains("vm.leave_")
+            || line.contains("vm.hand_over")
             || line.starts_with("let given: R<Args> = ")
+            || line.starts_with("let given = ")
             || line.starts_with("vm.trace_given(")
             || line.starts_with("r }")
             || line.starts_with("vm.set_depth(")

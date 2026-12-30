@@ -6,13 +6,267 @@
 //! it gets something like an error, takes the results from where they wait, and hands over as well, because what called
 //! a function that relied on something relied on it, too. Whoever calls through the function's value sees nothing.
 
-use super::Vm;
 use super::call::Args;
 use super::dynamic::Rest;
-use super::error::{Kind, R, Thrown};
-use super::value::Value;
+use super::error::{Kind, R, Site, Thrown};
+use super::value::{NIL, Value};
+use super::{CALL, Vm};
+
+const NO_ARGS: Args = Args { base: 0, n: 0 };
+
+#[inline(always)]
+fn extra_or_empty(extra: Option<Args>) -> Args {
+    extra.unwrap_or(NO_ARGS)
+}
 
 impl Vm {
+    #[inline(always)]
+    fn leave_home(&self, home: usize) -> usize {
+        if home == usize::MAX { self.top } else { home }
+    }
+
+    /// Calls what may be anybody's function from a traced non-tail site.
+    #[inline(never)]
+    pub fn call_at(&mut self, f: Value, a: Args, d: u64, site: &Site) -> R<usize> {
+        self.trace_call(f, site);
+        self.set_depth(d);
+        let n = self.call_any(f, a).map_err(|e| self.at(e, site))?;
+        self.trace_return();
+        Ok(n)
+    }
+
+    /// Calls what may be anybody's function with up to three arguments for its first result.
+    #[inline(never)]
+    pub fn quick_at(
+        &mut self,
+        f: Value,
+        [x, y, z]: [Value; 3],
+        n: u32,
+        d: u64,
+        site: &Site,
+    ) -> R<Value> {
+        self.trace_call(f, site);
+        self.set_depth(d);
+        let given = self
+            .quick_any(f, x, y, z, n)
+            .map_err(|e| self.at(e, site))?;
+        self.trace_return();
+        Ok(given)
+    }
+
+    /// Reads a value's own entry under `key` after recording `d` before a slower metamethod lookup.
+    #[inline(never)]
+    pub fn get_at(&mut self, o: Value, key: Value, d: u64) -> Value {
+        self.set_depth(d);
+        if o.is_table() { self.get(o, key) } else { NIL }
+    }
+
+    /// Resolves a failed or left direct call: takes its results if it left, else notes its depth and locates its error.
+    #[cold]
+    #[inline(never)]
+    pub fn leave_err(&mut self, e: Thrown, d: u64, site: &Site) -> R<Args> {
+        self.note_err_depth(d + CALL as u64);
+        self.given(e).map_err(|e| self.at(e, site))
+    }
+
+    /// [`Vm::leave`] after an operation that produced no values.
+    #[cold]
+    #[inline(never)]
+    pub fn leave_none(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+    ) -> Thrown {
+        self.top = self.leave_home(home);
+        self.leave(at, extra_or_empty(extra), frame, Ok(NO_ARGS))
+    }
+
+    /// [`Vm::leave`] with the single value an operation produced.
+    #[cold]
+    #[inline(never)]
+    pub fn leave_one(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        given: Value,
+    ) -> Thrown {
+        let given = self.args(&[given]);
+        self.top = self.leave_home(home);
+        self.leave(at, extra_or_empty(extra), frame, given)
+    }
+
+    /// [`Vm::leave`] with a list of values an operation produced.
+    #[cold]
+    #[inline(never)]
+    pub fn leave_many(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        given: &[Value],
+    ) -> Thrown {
+        let given = self.args(given);
+        self.top = self.leave_home(home);
+        self.leave(at, extra_or_empty(extra), frame, given)
+    }
+
+    /// [`Vm::leave`] with all results already on the stack at `given`.
+    #[cold]
+    #[inline(never)]
+    pub fn leave_all(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        given: Args,
+    ) -> Thrown {
+        self.top = self.leave_home(home);
+        self.leave(at, extra_or_empty(extra), frame, Ok(given))
+    }
+
+    /// [`Vm::leave`] with the outcome of a direct call, popping its trace frame when it did not fail.
+    #[cold]
+    #[inline(never)]
+    pub fn leave_given(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        given: R<Args>,
+        traced: bool,
+    ) -> Thrown {
+        if traced {
+            self.trace_given(&given);
+        }
+        self.top = self.leave_home(home);
+        self.leave(at, extra_or_empty(extra), frame, given)
+    }
+
+    /// [`Vm::leave`] after a direct stack-returning call whose outcome is `given.0` at `given.1`.
+    #[cold]
+    #[inline(never)]
+    pub fn leave_stack(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        (outcome, base): (R<usize>, usize),
+        (site, traced): (&Site, bool),
+    ) -> Thrown {
+        let given = match outcome {
+            Ok(n) => Ok(Args { base, n }),
+            Err(e) => self.leave_err(e, at.2, site),
+        };
+        self.leave_given(at, extra, home, frame, given, traced)
+    }
+
+    /// [`Vm::hand_over`] after an operation that produced no values.
+    #[cold]
+    #[inline(never)]
+    pub fn hand_over_none(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+    ) -> R<Rest> {
+        self.top = self.leave_home(home);
+        self.hand_over(at, extra_or_empty(extra), frame, Ok(NO_ARGS))
+    }
+
+    /// [`Vm::hand_over`] with the single value an operation produced.
+    #[cold]
+    #[inline(never)]
+    pub fn hand_over_one(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        given: Value,
+    ) -> R<Rest> {
+        let given = self.args(&[given]);
+        self.top = self.leave_home(home);
+        self.hand_over(at, extra_or_empty(extra), frame, given)
+    }
+
+    /// [`Vm::hand_over`] with a list of values an operation produced.
+    #[cold]
+    #[inline(never)]
+    pub fn hand_over_many(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        given: &[Value],
+    ) -> R<Rest> {
+        let given = self.args(given);
+        self.top = self.leave_home(home);
+        self.hand_over(at, extra_or_empty(extra), frame, given)
+    }
+
+    /// [`Vm::hand_over`] with all results already on the stack at `given`.
+    #[cold]
+    #[inline(never)]
+    pub fn hand_over_all(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        given: Args,
+    ) -> R<Rest> {
+        self.top = self.leave_home(home);
+        self.hand_over(at, extra_or_empty(extra), frame, Ok(given))
+    }
+
+    /// [`Vm::hand_over`] with the outcome of a direct call, popping its trace frame when it did not fail.
+    #[cold]
+    #[inline(never)]
+    pub fn hand_over_given(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        given: R<Args>,
+        traced: bool,
+    ) -> R<Rest> {
+        if traced {
+            self.trace_given(&given);
+        }
+        self.top = self.leave_home(home);
+        self.hand_over(at, extra_or_empty(extra), frame, given)
+    }
+
+    /// [`Vm::hand_over`] after a direct stack-returning call whose outcome is `given.0` at `given.1`.
+    #[cold]
+    #[inline(never)]
+    pub fn hand_over_stack(
+        &mut self,
+        at: (u32, u32, u64),
+        extra: Option<Args>,
+        home: usize,
+        frame: &[Value],
+        (outcome, base): (R<usize>, usize),
+        (site, traced): (&Site, bool),
+    ) -> R<Rest> {
+        let given = match outcome {
+            Ok(n) => Ok(Args { base, n }),
+            Err(e) => self.leave_err(e, at.2, site),
+        };
+        self.hand_over_given(at, extra, home, frame, given, traced)
+    }
+
     /// Leaves a function at an instruction of its unit. `frame` is what it holds, `given` what the call before that
     /// instruction gave, or its error.
     #[cold]
