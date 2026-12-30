@@ -1836,7 +1836,7 @@ impl<'a> Flow<'a> {
             func: self.cur,
             site,
             in_loop: self.loops > 0,
-            direct: !escapes && self.within == 0,
+            direct: !escapes && self.within == 0 && self.tolerating == 0,
             tail: tail && self.within == 0,
             tolerant: self.tolerating > 0,
         };

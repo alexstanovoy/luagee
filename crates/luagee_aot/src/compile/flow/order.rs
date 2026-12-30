@@ -368,7 +368,8 @@ impl Clock<'_, '_> {
         }
         for (f, direct) in self.calls.get(&e.id).cloned().unwrap_or_default() {
             if self.flow.infos[f].once && !self.order.in_order[f] && !self.untimed[f] {
-                let sole = self.flow.infos[f].callers.len() == 1;
+                let callers = &self.flow.infos[f].callers;
+                let sole = callers.len() == 1 && !callers[0].tolerant;
                 if sole || (direct && runs == Runs::Surely) {
                     self.run(f, runs.when(direct));
                 } else {

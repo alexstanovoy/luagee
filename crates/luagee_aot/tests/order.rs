@@ -687,3 +687,110 @@ fn generated_multi_module_require_programs_match_interpreter_across_modes() {
 
     check_all_modes("order_diff_modules", &programs);
 }
+
+fn check_open_with_fuel_parity(tag: &str, programs: &[Program]) {
+    let modes = [
+        (
+            "open",
+            Options {
+                open: true,
+                ..Options::default()
+            },
+            false,
+        ),
+        (
+            "open_fuel",
+            Options {
+                open: true,
+                fuel: true,
+                ..Options::default()
+            },
+            true,
+        ),
+    ];
+    let expected: Vec<_> = programs.iter().map(Program::interpret_counting).collect();
+    for (mode, options, check_fuel) in modes {
+        let batch = Batch::build(&format!("{tag}_{mode}"), programs, &options);
+        for (program, (want_end, want_fuel)) in programs.iter().zip(&expected) {
+            if check_fuel {
+                let (got_end, got_fuel) = batch.run_counting(program, PLAIN);
+                assert_eq!(
+                    want_end.difference(&got_end),
+                    None,
+                    "{tag}/{mode}/{}: output mismatch",
+                    program.name
+                );
+                assert_eq!(
+                    got_fuel, *want_fuel,
+                    "{tag}/{mode}/{}: fuel mismatch (aot={got_fuel}, interp={want_fuel})",
+                    program.name
+                );
+            }
+            for env in [PLAIN, STRESS] {
+                let got_end = batch.run(program, env);
+                assert_eq!(
+                    want_end.difference(&got_end),
+                    None,
+                    "{tag}/{mode}/{}: output mismatch",
+                    program.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tolerant_call_does_not_assume_once_function_set_local_variable() {
+    let root = TempFolder::new("tolerant_order_local");
+    let programs = vec![
+        root.write_case(
+            "stranger_taken",
+            &[],
+            "local id = assert(loadstring('return function(...) return ... end --' .. tostring(1)))()\n\
+             local late\n\
+             local function setup() late = 41 end\n\
+             local pick = tostring(1) == '1' and id or setup\n\
+             pick()\n\
+             print(late)\n",
+        ),
+        root.write_case(
+            "known_taken",
+            &[],
+            "local id = assert(loadstring('return function(...) return ... end --' .. tostring(1)))()\n\
+             local late\n\
+             local function setup() late = 41 end\n\
+             local pick = tostring(2) == '1' and id or setup\n\
+             pick()\n\
+             print(late)\n",
+        ),
+    ];
+    check_open_with_fuel_parity("tolerant_order_local", &programs);
+}
+
+#[test]
+fn tolerant_call_does_not_assume_once_function_set_table_field() {
+    let root = TempFolder::new("tolerant_order_field");
+    let programs = vec![
+        root.write_case(
+            "stranger_taken",
+            &[],
+            "local id = assert(loadstring('return function(...) return ... end --' .. tostring(1)))()\n\
+             local box = {}\n\
+             local function setup() box.v = 41 end\n\
+             local pick = tostring(1) == '1' and id or setup\n\
+             pick()\n\
+             print(box.v)\n",
+        ),
+        root.write_case(
+            "known_taken",
+            &[],
+            "local id = assert(loadstring('return function(...) return ... end --' .. tostring(1)))()\n\
+             local box = {}\n\
+             local function setup() box.v = 41 end\n\
+             local pick = tostring(2) == '1' and id or setup\n\
+             pick()\n\
+             print(box.v)\n",
+        ),
+    ];
+    check_open_with_fuel_parity("tolerant_order_field", &programs);
+}
