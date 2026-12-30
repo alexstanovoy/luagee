@@ -56,7 +56,7 @@ fn decode_slot(
         2 => FALSE,
         3 => TRUE,
         n if n & 1 == 0 => {
-            debug_assert!(
+            assert!(
                 fp != usize::MAX,
                 "shadow-stack exit op requires a framed function"
             );
@@ -102,7 +102,7 @@ impl Vm {
             len += 1;
         }
         if cursor == ops.len() {
-            debug_assert_eq!(extra_i, frame.extras.len());
+            assert_eq!(extra_i, frame.extras.len());
             self.top = base_home;
             return self.hand_over(at, extra_or_empty(extra), &inline_buf[..len], Ok(given));
         }
@@ -119,7 +119,7 @@ impl Vm {
                 op,
             ));
         }
-        debug_assert_eq!(extra_i, frame.extras.len());
+        assert_eq!(extra_i, frame.extras.len());
         self.top = base_home;
         self.hand_over(at, extra_or_empty(extra), &spill_buf, Ok(given))
     }
@@ -154,7 +154,7 @@ impl Vm {
     }
 
     /// Calls what may be anybody's function with up to three arguments for its first result.
-    #[inline(never)]
+    #[inline]
     pub fn quick_at(
         &mut self,
         f: Value,
@@ -173,7 +173,7 @@ impl Vm {
     }
 
     /// Reads a value's own entry under `key` after recording `d` before a slower metamethod lookup.
-    #[inline(never)]
+    #[inline]
     pub fn get_at(&mut self, o: Value, key: Value, d: u64) -> Value {
         self.set_depth(d);
         if o.is_table() { self.get(o, key) } else { NIL }
@@ -187,7 +187,7 @@ impl Vm {
         self.given(e).map_err(|e| self.at(e, site))
     }
 
-    /// [`Vm::leave`] after an operation that produced no values.
+    /// Leaves a function after an operation that produced no values.
     #[cold]
     #[inline(never)]
     pub fn leave_none(
@@ -200,7 +200,7 @@ impl Vm {
         self.leave_frame(at, extra, home, frame, Ok(NO_ARGS))
     }
 
-    /// [`Vm::leave`] with the single value an operation produced.
+    /// Leaves a function with the single value an operation produced.
     #[cold]
     #[inline(never)]
     pub fn leave_one(
@@ -215,7 +215,7 @@ impl Vm {
         self.leave_frame(at, extra, home, frame, given)
     }
 
-    /// [`Vm::leave`] with a list of values an operation produced.
+    /// Leaves a function with a list of values an operation produced.
     #[cold]
     #[inline(never)]
     pub fn leave_many(
@@ -230,7 +230,7 @@ impl Vm {
         self.leave_frame(at, extra, home, frame, given)
     }
 
-    /// [`Vm::leave`] with all results already on the stack at `given`.
+    /// Leaves a function with all results already on the stack at `given`.
     #[cold]
     #[inline(never)]
     pub fn leave_all(
@@ -244,7 +244,7 @@ impl Vm {
         self.leave_frame(at, extra, home, frame, Ok(given))
     }
 
-    /// [`Vm::leave`] with the outcome of a direct call, popping its trace frame when it did not fail.
+    /// Leaves a function with the outcome of a direct call, popping its trace frame when it did not fail.
     #[cold]
     #[inline(never)]
     pub fn leave_given(
@@ -262,7 +262,7 @@ impl Vm {
         self.leave_frame(at, extra, home, frame, given)
     }
 
-    /// [`Vm::leave`] after a direct stack-returning call whose outcome is `given.0` at `given.1`.
+    /// Leaves a function after a direct stack-returning call whose outcome is `given.0` at `given.1`.
     #[cold]
     #[inline(never)]
     pub fn leave_stack(
@@ -373,26 +373,6 @@ impl Vm {
             Err(e) => self.leave_err(e, at.2, site),
         };
         self.hand_over_given(at, extra, home, frame, given, traced)
-    }
-
-    /// Leaves a function at an instruction of its unit. `frame` is what it holds, `given` what the call before that
-    /// instruction gave, or its error.
-    #[cold]
-    #[inline(never)]
-    pub fn leave(
-        &mut self,
-        (function, at, depth): (u32, u32, u64),
-        extra: Args,
-        frame: &[Value],
-        given: R<Args>,
-    ) -> Thrown {
-        let home = self.top;
-        let rest = self.hand_over((function, at, depth), extra, frame, given);
-        let done = rest.and_then(|rest| match self.x.program.loading {
-            Some(loading) => (loading.go_on)(self, rest),
-            None => unreachable!("only a program that loads code is left"),
-        });
-        self.end_left(home, done)
     }
 
     /// Lays out what the function holds for the evaluator.

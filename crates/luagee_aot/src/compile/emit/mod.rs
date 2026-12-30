@@ -3083,7 +3083,7 @@ fn has_xpcall(flow: &Flow<'_>) -> bool {
 /// Estimates the unoptimized native stack frame weight of a generated function body: counts explicit
 /// `let` bindings, plain non-`let` statement terminators (`;` divided by 2), inline slice literals
 /// (`&[`) and their elements, and table/closure constructors, doubled when an `#[inline(always)]`
-/// self-copy is unrolled into the frame. Cold deoptimization-exit lines (`vm.leave` / `vm.leaves`)
+/// self-copy is unrolled into the frame. Cold deoptimization-exit lines (`vm.leave_*` / `vm.leaves`)
 /// and zero-slot runtime bookkeeping (`vm.stack[...]`, `vm.top =`, `vm.set_depth`, `vm.burn`,
 /// `vm.trace_here`, `vm.check_c_depth`) are excluded so multi-module, open-mode, and
 /// left-everywhere builds retain tail-call depth parity with closed builds.
@@ -3095,7 +3095,6 @@ fn frame_weight(body: &str, unrolls: bool) -> u32 {
     let mut allocs = 0u32;
     for line in body.lines() {
         if line.contains("vm.leaves(")
-            || line.contains("vm.leave(")
             || line.contains("vm.leave_")
             || line.contains("vm.hand_over")
             || line.starts_with("let given: R<Args> = ")

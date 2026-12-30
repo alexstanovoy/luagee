@@ -380,7 +380,7 @@ pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
     })
 }
 
-/// [`Vm::leave`] where what is left of the function may suspend the coroutine.
+/// Leaves a function where what is left of it may suspend the coroutine.
 pub async fn leave(cx: &Cx, rest: R<Rest>) -> Thrown {
     let begun = rest.and_then(|rest| {
         let Some(loading) = cx.with(|vm| vm.x.program.loading) else {

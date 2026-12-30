@@ -603,7 +603,10 @@ impl Emit<'_, '_> {
             self.aside(|p| p.operation(id, "index_slow", &format!("{object}, {k}"), site));
         let name = self.temp();
         if self.has_metas(&o.ty) {
-            if pre == "vm.set_depth(d);\n" && own == format!("vm.get({object}, {k})") {
+            if self.flow.strangers.is_some()
+                && pre == "vm.set_depth(d);\n"
+                && own == format!("vm.get({object}, {k})")
+            {
                 self.line(&format!(
                     "let mut {name}: Value = vm.get_at({object}, {k}, d);\nif {name} == NIL {{ {name} = {slow}; }}"
                 ));

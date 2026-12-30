@@ -26,6 +26,15 @@ enum TraceExit {
     When(String),
 }
 
+/// Dispatch shape of a stack-based dynamic call after call-site tracing and depth setup.
+enum StackCallKind {
+    SuspendedPcall,
+    SuspendedAny(bool),
+    Wrapped,
+    Builtin(u32),
+    Plain(bool),
+}
+
 impl Emit<'_, '_> {
     /// A call statement.
     pub(super) fn call_for_effect(&mut self, e: &Expr) {
@@ -842,15 +851,15 @@ impl Emit<'_, '_> {
         if self.flow.host_calls.contains(&id) {
             self.text.pending = true;
         }
-        let count = self.temp();
-        if !suspends
+        let outline = !suspends
             && !wrapped
             && builtin.is_none()
             && strange
             && recorded
             && !self.in_tail
-            && self.protecting.is_none()
-        {
+            && self.protecting.is_none();
+        if outline {
+            let count = self.temp();
             let fails = self.fails();
             self.line(&format!(
                 "let {count} = vm.call_at({code}, {a}, d, {site}){fails};"
@@ -861,46 +870,76 @@ impl Emit<'_, '_> {
         self.trace_host_site(f, id, site, code, recorded);
         self.pass_depth(code);
         self.clear_dynamic_tail(f, id, code);
+        let count = self.temp();
         let fails = self.fails_at(site);
-        let any = if strange { "_any" } else { "" };
         // The library calls what it is given, which compiled code knows as well as whom it calls itself.
         let (trust, end) = match f.ty.single().filter(|f| *f >= BUILTIN) {
             Some(_) => self.trust(id),
             None => (String::new(), ""),
         };
-        if suspends {
-            let d0 = self.temp();
-            let call = match library {
-                Some(("_G", "pcall")) if f.ty.only(FUNC) => format!("pcall(&cx, {a})"),
-                _ => format!("call{any}(&cx, {code}, {a})"),
-            };
-            let wait = suspended(&trust, end, &format!("async_rt::{call}.await"), Some(&d0));
-            self.line(&format!("{wait}let {count} = r{fails};"));
+        let kind = if suspends {
+            match library {
+                Some(("_G", "pcall")) if f.ty.only(FUNC) => StackCallKind::SuspendedPcall,
+                _ => StackCallKind::SuspendedAny(strange),
+            }
         } else if wrapped {
-            let wait = suspended(
-                &trust,
-                end,
-                &format!("async_rt::call_wrapped(&cx, {code}, {a})"),
-                None,
-            );
-            self.line(&format!(
-                "{wait}let {count} = r{fails};\nvm.top = {a}.base;"
-            ));
+            StackCallKind::Wrapped
         } else if let Some(function) = builtin {
-            let call = if lib::is_resumable(Value::func(function)) {
-                format!("(const {{ lib::entry({function}) }})(&mut *vm, {code}, {a})")
-            } else {
-                format!("vm.with_c(|vm| (const {{ lib::entry({function}) }})(vm, {code}, {a}))")
-            };
-            let (made, r) = trusted(&trust, end, &call);
-            self.line(&format!(
-                "vm.top = {a}.base + {a}.n;\n{made}let {count} = {r}{fails};\nvm.top = {a}.base;"
-            ));
+            StackCallKind::Builtin(function)
         } else {
-            self.line(&format!("let {count} = vm.call{any}({code}, {a}){fails};"));
-        }
+            StackCallKind::Plain(strange)
+        };
+        let line = self.dynamic_stack_call_line(kind, (code, a, &count, &fails), (&trust, end));
+        self.line(&line);
         self.leave(trace_exit);
         count
+    }
+
+    fn dynamic_stack_call_line(
+        &mut self,
+        kind: StackCallKind,
+        (code, a, count, fails): (&str, &str, &str, &str),
+        (trust, end): (&str, &str),
+    ) -> String {
+        match kind {
+            StackCallKind::SuspendedPcall => {
+                let d0 = self.temp();
+                let wait = suspended(
+                    trust,
+                    end,
+                    &format!("async_rt::pcall(&cx, {a}).await"),
+                    Some(&d0),
+                );
+                format!("{wait}let {count} = r{fails};")
+            }
+            StackCallKind::SuspendedAny(strange) => {
+                let d0 = self.temp();
+                let any = if strange { "_any" } else { "" };
+                let call = format!("async_rt::call{any}(&cx, {code}, {a}).await");
+                let wait = suspended(trust, end, &call, Some(&d0));
+                format!("{wait}let {count} = r{fails};")
+            }
+            StackCallKind::Wrapped => {
+                let call = format!("async_rt::call_wrapped(&cx, {code}, {a})");
+                let wait = suspended(trust, end, &call, None);
+                format!("{wait}let {count} = r{fails};\nvm.top = {a}.base;")
+            }
+            StackCallKind::Builtin(function) => {
+                let call = if lib::is_resumable(Value::func(function)) {
+                    format!("(const {{ lib::entry({function}) }})(&mut *vm, {code}, {a})")
+                } else {
+                    format!("vm.with_c(|vm| (const {{ lib::entry({function}) }})(vm, {code}, {a}))")
+                };
+                let (made, r) = trusted(trust, end, &call);
+                format!(
+                    "vm.top = {a}.base + {a}.n;\n{made}let {count} = {r}{fails};\nvm.top = {a}.base;"
+                )
+            }
+            StackCallKind::Plain(strange) => {
+                let any = if strange { "_any" } else { "" };
+                format!("let {count} = vm.call{any}({code}, {a}){fails};")
+            }
+        }
     }
 
     // --- the record of calls --------------------------------------------------------------------------------

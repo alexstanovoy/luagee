@@ -479,6 +479,146 @@ fn outlined_call_quick_get_helpers_preserve_metamethods_tracebacks_and_yields() 
     );
 }
 
+const OUTLINED_CALL_DEPTH_TRACE_LUA: &str = r#"
+local function run(code, ...)
+    return assert(loadstring(code .. " --" .. tostring(1), "@dyn.lua"))(...)
+end
+
+local pass_one = run("return function(f, g, n) return (f(g, n)) end")
+local pass_two = run("return function(f, g, n) local a, b = f(g, n) return a, b end")
+local fail_leaf = run("return function(a, b) error('leaf:' .. tostring(b)) end")
+local function known_pair(a, b, c) return a, b end
+local function invoke_one(f, g, h, n) local r = f(g, h, n) return r end
+local function invoke_two(f, g, h, n) local a, b = f(g, h, n) return a, b end
+print(invoke_one(known_pair, 1, 2), invoke_two(known_pair, 1, 2))
+
+local function relay_one(g, n) local r = invoke_one(g, 0, n) return r end
+local function relay_two(g, n) local a, b = invoke_two(g, 0, n) return a, b end
+local function format_trace(e)
+    return tostring(e) .. debug.traceback("", 2):gsub("\n%s*", ";")
+end
+
+-- Nested errors crossing two outlined quick_at / call_at sites must preserve every frame.
+print("trace_quick", xpcall(function() local r = invoke_one(pass_one, relay_one, fail_leaf, 5) return r end, format_trace))
+print("trace_call", xpcall(function() local a, b = invoke_two(pass_two, relay_two, fail_leaf, 6) return a, b end, format_trace))
+
+-- Recursion through outlined quick_at / call_at must enforce exact depth limits and overflow lines.
+local deepest = 0
+local function recurse_one(g, n)
+    deepest = n
+    if n > 9000 then return n end
+    local r = invoke_one(pass_one, g, g, n + 1)
+    return r
+end
+local function recurse_two(g, n)
+    deepest = n
+    if n > 9000 then return n end
+    local a, b = invoke_two(pass_two, g, g, n + 1)
+    return a, b
+end
+print("depth_quick", pcall(recurse_one, recurse_one, 1)); print(deepest); deepest = 0
+print("depth_call", pcall(recurse_two, recurse_two, 1)); print(deepest); deepest = 0
+
+-- An xpcall handler invoked after a failing direct call that leaves must see the raised error depth.
+local function remaining_depth()
+    pcall(function()
+        local function descend(k)
+            deepest = k
+            if k > 12000 then return 0 end
+            return 1 + descend(k + 1)
+        end
+        return descend(1)
+    end)
+    return deepest
+end
+local function fail_after_dynamic(n)
+    run("GLOBAL_PROBE = 1")
+    if n == 0 then
+        local empty
+        return empty.missing
+    end
+    local r = fail_after_dynamic(n - 1)
+    return r
+end
+print("handler_depth", xpcall(
+    function() local r = fail_after_dynamic(40) return r end,
+    function(e) return tostring(e) .. ":" .. tostring(remaining_depth()) end
+))
+"#;
+
+const OUTLINED_GET_DEPTH_LUA: &str = r#"
+local function run(code, ...)
+    return assert(loadstring(code .. " --" .. tostring(1), "@dyn.lua"))(...)
+end
+
+local function read_key(o, k)
+    local v = o[k]
+    return v
+end
+
+-- Seed strange, metatable, and non-table receivers so read_key emits vm.get_at.
+print(
+    read_key(setmetatable({}, { __index = { x = 1 } }), "x"),
+    read_key(run("return { y = 2, [1] = 3 }"), 1),
+    pcall(read_key, 5, "x")
+)
+
+local deepest = 0
+local mt = {}
+mt.__index = function(t, k)
+    deepest = deepest + 1
+    if deepest > 12000 then return deepest end
+    local v = read_key(t, k)
+    return v
+end
+print("depth_get", pcall(read_key, setmetatable({}, mt), "missing"))
+print(deepest)
+"#;
+
+#[test]
+fn outlined_call_and_quick_helpers_preserve_nested_tracebacks_and_depths() {
+    let program = Program {
+        name: "outlined_call_depth_trace".to_owned(),
+        folder: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/left"),
+        chunk: "outlined_call_depth_trace.lua".to_owned(),
+        text: OUTLINED_CALL_DEPTH_TRACE_LUA.as_bytes().to_vec(),
+    };
+    let settings: [&[(&str, &str)]; 3] = [
+        support::PLAIN,
+        &[("LUAGEE_AOT_LEAVE", "1")],
+        &[("LUAGEE_AOT_LEAVE", "2")],
+    ];
+    check_open_modes(
+        "outlined_call_depth_trace",
+        &program,
+        false,
+        &["vm.call_at(", "vm.quick_at(", "vm.leave_err("],
+        &settings,
+    );
+}
+
+#[test]
+fn outlined_get_helper_enforces_metamethod_recursion_depth() {
+    let program = Program {
+        name: "outlined_get_depth".to_owned(),
+        folder: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/left"),
+        chunk: "outlined_get_depth.lua".to_owned(),
+        text: OUTLINED_GET_DEPTH_LUA.as_bytes().to_vec(),
+    };
+    let settings: [&[(&str, &str)]; 3] = [
+        support::PLAIN,
+        &[("LUAGEE_AOT_LEAVE", "1")],
+        &[("LUAGEE_AOT_LEAVE", "2")],
+    ];
+    check_open_modes(
+        "outlined_get_depth",
+        &program,
+        false,
+        &["vm.get_at("],
+        &settings,
+    );
+}
+
 fn make_sharded_program() -> Program {
     let mut text = String::from(
         "local function run(c) return assert(loadstring(c .. ' --' .. tostring(1)))() end\n\
