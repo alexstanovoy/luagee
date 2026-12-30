@@ -122,6 +122,8 @@ pub struct Class {
     pub bare: bool,
     /// The same as the walk of everything before this one found it, which this one goes by.
     was_bare: bool,
+    /// Some lookup on this class relied on its metatable to exclude `nil` from the result.
+    pub needs_meta: bool,
     /// Its keys are listed (`pairs`, `next`, a library function).
     pub listed: bool,
     /// Its length is taken, or a library function that may look at it takes the table.
@@ -533,6 +535,7 @@ impl<'a> Flow<'a> {
             }
         }
         self.order = order::Order::find(self);
+        self.relax_own_globals_meta();
         self.infos[self.anyone].reached = false;
         self.old = Vec::new();
         self.calls = HashSet::default();
@@ -766,6 +769,7 @@ impl<'a> Flow<'a> {
             .filter(|(c, _)| hosts.is_none_or(|(a, b, m)| *c != a && *c != b && *c != m))
         {
             class.was_bare = std::mem::take(&mut class.bare);
+            class.needs_meta = false;
             (class.listed, class.measured) = (false, false);
             (class.dynamic, class.computed) = (false, false);
         }
@@ -1109,6 +1113,7 @@ impl<'a> Flow<'a> {
             kept.computed |= class.computed;
             kept.bare |= class.bare;
             kept.was_bare |= class.was_bare;
+            kept.needs_meta |= class.needs_meta;
             kept.foreign |= class.foreign;
             for name in class.write_order {
                 let to = self.field(into, &name);
@@ -1344,12 +1349,19 @@ impl<'a> Flow<'a> {
     /// `o[key]`, through `__index`: each owner that leads to is met once.
     pub fn get_key(&mut self, o: &Ty, key: &Ty, site: usize) -> Ty {
         let (mut result, mut owners, mut at) = (Ty::BOTTOM, self.owners(o), 0);
+        let mut checked_meta: Vec<ClassId> = Vec::new();
         while at < owners.len() {
             // Those that lack the key, by their metatables: many owners have the same.
             let mut lacking: Vec<(Ty, Vec<Owner>)> = Vec::new();
             for owner in owners[at..].iter().copied() {
                 at += 1;
                 if let Some(metas) = self.look_in(owner, key, site, &mut result) {
+                    if let Owner::Class(c) = owner
+                        && !metas.is_bottom()
+                        && !metas.has(NIL)
+                    {
+                        checked_meta.push(c);
+                    }
                     match lacking.iter_mut().find(|(known, _)| *known == metas) {
                         Some((_, these)) => these.push(owner),
                         None => lacking.push((metas, vec![owner])),
@@ -1370,6 +1382,11 @@ impl<'a> Flow<'a> {
                     result.join(&given.get(0));
                 }
                 self.lead_to(&handler, &mut owners);
+            }
+        }
+        if !result.is_bottom() && !result.has(NIL) {
+            for c in checked_meta {
+                self.classes[c].needs_meta = true;
             }
         }
         result

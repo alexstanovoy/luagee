@@ -44,6 +44,7 @@ scripts!(
     OUTPUT "output",
     POWERS "powers",
     RANDOM "random",
+    SANDBOX "sandbox",
     SETTINGS "settings",
     TABLES "tables",
     TEXTS "texts",
@@ -1297,6 +1298,155 @@ mod loading {
             world.exec(CALLBACKS, &[]).expect("the chunk runs");
             let add = world.subscribed("add");
             assert!(world.lua.vm().instantiate_chunk(add).is_err());
+        });
+    }
+
+    #[cfg(not(feature = "interpreter"))]
+    #[test]
+    fn own_globals_set_env_with_plain_table_and_index_g_has_zero_deopts() {
+        for stress in [GcStress::Off, GcStress::Full] {
+            with(|world| {
+                world.lua.set_gc_stress(stress);
+                world.lua.explain(true);
+
+                // 1. Plain `env = vm.new_table()` (no metatable) on an `own_globals` chunk that defines closures.
+                let plain_envs = [0, 1].map(|_| {
+                    let chunk = world.lua.load(SANDBOX.0, SANDBOX.1.as_bytes()).expect("sandbox chunk");
+                    let env = world.lua.vm().new_table().expect("plain env");
+                    world.lua.pin(Value::Table(env)).expect("pin");
+                    world.lua.set_env(chunk, env).expect("set_env");
+                    world.lua.call(chunk, &[]).expect("run sandbox");
+                    env
+                });
+                assert_eq!(world.hook(plain_envs[0], "Bump", &[Value::Number(2.0)]), Ok(vec![Value::Number(2.0)]));
+                assert_eq!(world.hook(plain_envs[0], "Bump", &[]), Ok(vec![Value::Number(3.0)]));
+                assert_eq!(world.hook(plain_envs[1], "Bump", &[Value::Number(10.0)]), Ok(vec![Value::Number(10.0)]));
+                assert_eq!(world.lua.explained(), [""; 0], "plain own_globals set_env must not deopt");
+
+                // 2. `env` with `{ __index = _G }` metatable sandbox pattern across instances.
+                let bots = [world.instance(HOOKS), world.instance(HOOKS)];
+                for tick in 1..=4 {
+                    let out = world.hook(bots[0], "OnTick", &[Value::Number(f64::from(tick))]).expect("OnTick");
+                    assert_eq!(out, [Value::Nil, Value::Number(0.0), Value::Number(f64::from(tick))]);
+                }
+                let other = world.hook(bots[1], "OnTick", &[Value::Number(9.0)]).expect("OnTick");
+                assert_eq!(other[2], Value::Number(1.0));
+                let history = world.hook(bots[0], "History", &[]).expect("History");
+                assert_eq!(world.text(history[0]), "1,2,3,4");
+                assert_eq!(world.lua.explained(), [""; 0], "own_globals with {{__index=_G}} must not deopt");
+
+                // 3. Shared `{ __index = _G }` metatable across multiple instances of `HOOKS` and `SANDBOX`.
+                let shared_meta = {
+                    let vm = &mut world.lua.vm();
+                    let meta = vm.new_table().expect("shared meta");
+                    let globals = Value::Table(vm.globals());
+                    vm.raw_set_field(meta, b"__index", globals).expect("__index");
+                    vm.pin(Value::Table(meta)).expect("pin");
+                    meta
+                };
+                for script in [HOOKS, SANDBOX] {
+                    let chunk = world.lua.load(script.0, script.1.as_bytes()).expect("chunk");
+                    let env = {
+                        let vm = &mut world.lua.vm();
+                        let env = vm.new_table().expect("env");
+                        vm.set_metatable(env, Some(shared_meta)).expect("set_metatable");
+                        vm.pin(Value::Table(env)).expect("pin");
+                        env
+                    };
+                    world.lua.set_env(chunk, env).expect("set_env");
+                    world.lua.call(chunk, &[]).expect("run");
+                    let name = if script.0 == HOOKS.0 { "OnTick" } else { "Bump" };
+                    world.hook(env, name, &[Value::Number(5.0)]).expect("hook");
+                }
+                assert_eq!(world.lua.explained(), [""; 0], "shared {{__index=_G}} metatable must not deopt");
+
+                // 4. Plain `ALONE` without metatable also runs with zero deopts.
+                let alone_chunk = world.lua.load(ALONE.0, ALONE.1.as_bytes()).expect("alone");
+                let alone_env = world.lua.vm().new_table().expect("alone env");
+                world.lua.set_env(alone_chunk, alone_env).expect("set_env");
+                assert_eq!(world.lua.call(alone_chunk, &[]), Ok(vec![Value::Number(1.0)]));
+                assert_eq!(world.lua.call(alone_chunk, &[]), Ok(vec![Value::Number(2.0)]));
+                assert_eq!(world.lua.explained(), [""; 0], "plain ALONE must not deopt");
+            });
+        }
+    }
+
+    #[test]
+    fn own_globals_soundness_on_host_and_dynamic_mutations() {
+        // (a) Host mutates adopted `env` with unexpected field type after `set_env`.
+        with(|world| {
+            #[cfg(not(feature = "interpreter"))]
+            world.lua.explain(true);
+            let env = world.instance(HOOKS);
+            assert_eq!(world.hook(env, "OnTick", &[Value::Number(1.0)]).expect("tick")[2], Value::Number(1.0));
+            #[cfg(not(feature = "interpreter"))]
+            assert_eq!(world.lua.explained(), [""; 0]);
+            let bad = world.lua.string(b"oops").expect("str");
+            world.lua.vm().raw_set_field(env, b"ticks", bad).expect("mutate ticks");
+            #[cfg(not(feature = "interpreter"))]
+            assert!(!world.lua.explained().is_empty(), "mutating adopted env.ticks to string must deopt");
+            assert!(world.hook(env, "OnTick", &[Value::Number(2.0)]).is_err());
+        });
+
+        // (b) Host pre-populates `env` with unexpected field type before `set_env`.
+        with(|world| {
+            #[cfg(not(feature = "interpreter"))]
+            world.lua.explain(true);
+            let chunk = world.lua.load(SANDBOX.0, SANDBOX.1.as_bytes()).expect("sandbox");
+            let env = world.lua.vm().new_table().expect("env");
+            let bad = world.lua.string(b"not-a-number").expect("str");
+            world.lua.vm().raw_set_field(env, b"count", bad).expect("seed bad count");
+            world.lua.set_env(chunk, env).expect("set_env");
+            #[cfg(not(feature = "interpreter"))]
+            assert!(!world.lua.explained().is_empty(), "pre-populated invalid env must not adopt");
+            world.lua.call(chunk, &[]).expect("run");
+            assert_eq!(world.hook(env, "Bump", &[Value::Number(5.0)]), Ok(vec![Value::Number(5.0)]));
+        });
+
+        // (c) Host mutates adopted `env`'s metatable (`__index` replaced) after `set_env`.
+        with(|world| {
+            #[cfg(not(feature = "interpreter"))]
+            world.lua.explain(true);
+            let env = world.instance(HOOKS);
+            assert_eq!(world.hook(env, "OnTick", &[Value::Number(7.0)]).expect("tick")[2], Value::Number(1.0));
+            #[cfg(not(feature = "interpreter"))]
+            assert_eq!(world.lua.explained(), [""; 0]);
+            let meta = world.lua.vm().get_metatable(Value::Table(env)).expect("meta");
+            let override_tbl = world.lua.vm().new_table().expect("override");
+            world.lua.vm().raw_set_field(meta, b"__index", Value::Table(override_tbl)).expect("swap __index");
+            #[cfg(not(feature = "interpreter"))]
+            assert!(!world.lua.explained().is_empty(), "mutating adopted fallback.__index must deopt");
+            // `History()` reads `table.concat` from `_G`, which is now missing in `override_tbl`.
+            assert!(world.hook(env, "History", &[]).is_err());
+        });
+
+        // (d) Bare `new_table()` (missing `{ __index = _G }`) on `HOOKS` (which reads `_G`) must deopt soundly.
+        with(|world| {
+            #[cfg(not(feature = "interpreter"))]
+            world.lua.explain(true);
+            let chunk = world.lua.load(HOOKS.0, HOOKS.1.as_bytes()).expect("hooks");
+            let bare = world.lua.vm().new_table().expect("bare");
+            world.lua.set_env(chunk, bare).expect("set_env");
+            #[cfg(not(feature = "interpreter"))]
+            assert!(!world.lua.explained().is_empty(), "bare env on _G-reading chunk must deopt");
+            world.lua.call(chunk, &[]).expect("run");
+            assert_eq!(world.hook(bare, "OnTick", &[Value::Number(3.0)]).expect("tick")[2], Value::Number(1.0));
+            assert!(world.hook(bare, "History", &[]).is_err());
+        });
+
+        // (e) Dynamic `loadstring` mutating adopted `env` triggers sound deopt.
+        with(|world| {
+            #[cfg(not(feature = "interpreter"))]
+            world.lua.explain(true);
+            let env = world.instance(SANDBOX);
+            assert_eq!(world.hook(env, "Bump", &[Value::Number(2.0)]), Ok(vec![Value::Number(2.0)]));
+            #[cfg(not(feature = "interpreter"))]
+            assert_eq!(world.lua.explained(), [""; 0]);
+            let mutator = world.lua.load("mutator", b"local e = ... e.count = 'bad'").expect("load");
+            world.lua.call(mutator, &[Value::Table(env)]).expect("mutate via dynamic chunk");
+            #[cfg(not(feature = "interpreter"))]
+            assert!(!world.lua.explained().is_empty(), "dynamic write to adopted env must deopt");
+            assert!(world.hook(env, "Bump", &[Value::Number(1.0)]).is_err());
         });
     }
 

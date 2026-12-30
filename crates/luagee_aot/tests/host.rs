@@ -20,7 +20,8 @@ const FUNCTIONS: [&str; 9] = [
     "Shout",
     "Subscribe",
 ];
-const TAKES: [&str; 9] = [
+const TAKES: [&str; 10] = [
+    "Bump",
     "Color",
     "Greeting",
     "OnTick",
@@ -74,7 +75,7 @@ fn translate_folder(folder: &Path, gives_its_own: bool, loads_more: bool, fuel: 
                 name: format!("@{name}").into_bytes(),
                 text: std::fs::read(path).expect("a script"),
             },
-            own_globals: ["alone", "hooks"].contains(&&*name),
+            own_globals: ["alone", "hooks", "sandbox"].contains(&&*name),
         }
     });
     let entries: Vec<Entry> = entries.collect();
@@ -2496,5 +2497,310 @@ fn hosted_closed_string_require_compiles_and_matches_interpreter() {
     assert!(
         output.status.success() && stdout.contains("STRING_REQUIRE_OK"),
         "host string require test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+const OWN_GLOBALS_SANDBOX_SCRIPT: &str = r#"
+count = 0
+local step = 1
+function Bump(n)
+  local delta = step
+  if n == 2 then
+    delta = 2
+  elseif n == 5 then
+    delta = 5
+  end
+  count = count + delta
+  return count
+end
+"#;
+
+const OWN_GLOBALS_BOT_SCRIPT: &str = r#"
+ticks = 0
+local total = 0
+function Think(n)
+  ticks = ticks + 1
+  local acc = 0
+  for i = 1, n do
+    acc = acc + math.floor(i * 3 / 2) + BONUS
+  end
+  total = total + acc
+  return ticks, total
+end
+"#;
+
+const OWN_GLOBALS_PARITY_RUNNER: &str = r##"
+mod open_prog;
+
+const HASH: [u64; 2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+
+const SANDBOX_SRC: &str = r#"
+count = 0
+local step = 1
+function Bump(n)
+  local delta = step
+  if n == 2 then
+    delta = 2
+  elseif n == 5 then
+    delta = 5
+  end
+  count = count + delta
+  return count
+end
+"#;
+
+const BOT_SRC: &str = r#"
+ticks = 0
+local total = 0
+function Think(n)
+  ticks = ticks + 1
+  local acc = 0
+  for i = 1, n do
+    acc = acc + math.floor(i * 3 / 2) + BONUS
+  end
+  total = total + acc
+  return ticks, total
+end
+"#;
+
+#[derive(Debug, PartialEq)]
+struct RunRecord {
+    plain_ok: Vec<(i64, u64)>,
+    sandbox_ok: Vec<(i64, i64, u64)>,
+    host_mut_err: (bool, u64),
+    meta_mut_err: (bool, u64),
+    dynamic_mut_err: (bool, u64),
+    bare_on_g_reader_err: (bool, u64),
+}
+
+macro_rules! run_own_globals_parity {
+    ($engine:path, $lua:ident, $check_explain:expr) => {{
+        use $engine as engine;
+        $lua.set_global("BONUS", engine::Value::Number(7.0)).expect("BONUS");
+
+        let call_metered = |lua: &mut engine::Lua, f: engine::Value, args: &[engine::Value]| {
+            lua.begin_tick();
+            let before = lua.tick_fuel_left();
+            let res = lua.call(f, args);
+            let spent = before - lua.tick_fuel_left();
+            (res, spent)
+        };
+
+        // 1. Plain `env = vm.new_table()` (no metatable) on SANDBOX.
+        let mut plain_ok = Vec::new();
+        let plain_chunk = $lua.load("sandbox", SANDBOX_SRC.as_bytes()).expect("load sandbox");
+        let plain_env = $lua.vm().new_table().expect("plain env");
+        $lua.pin(engine::Value::Table(plain_env)).expect("pin");
+        $lua.set_env(plain_chunk, plain_env).expect("set_env");
+        let (res, spent) = call_metered(&mut $lua, plain_chunk, &[]);
+        res.expect("run sandbox");
+        plain_ok.push((0, spent));
+        let bump = $lua.vm().raw_get_field(plain_env, b"Bump").expect("Bump");
+        for arg in [Some(2.0), None, Some(5.0)] {
+            let args: Vec<engine::Value> = arg.into_iter().map(engine::Value::Number).collect();
+            let (res, spent) = call_metered(&mut $lua, bump, &args);
+            let val = match res.expect("Bump")[0] {
+                engine::Value::Number(n) => n as i64,
+                other => panic!("expected number, got {other:?}"),
+            };
+            plain_ok.push((val, spent));
+        }
+        $check_explain(&mut $lua, true, "plain own_globals set_env");
+
+        // 2. `{ __index = _G }` metatable sandbox pattern across two instances.
+        let mut sandbox_ok = Vec::new();
+        let make_bot = |lua: &mut engine::Lua| {
+            let chunk = lua.load("bot", BOT_SRC.as_bytes()).expect("load bot");
+            let env = lua.vm().new_table().expect("env");
+            let meta = lua.vm().new_table().expect("meta");
+            let globals = lua.globals();
+            lua.vm().raw_set_field(meta, b"__index", engine::Value::Table(globals)).expect("__index");
+            lua.vm().set_metatable(env, Some(meta)).expect("set_metatable");
+            lua.pin(engine::Value::Table(env)).expect("pin");
+            lua.set_env(chunk, env).expect("set_env");
+            let (res, spent) = call_metered(lua, chunk, &[]);
+            res.expect("run bot");
+            (env, spent)
+        };
+        let (bot1, init1) = make_bot(&mut $lua);
+        let (bot2, init2) = make_bot(&mut $lua);
+        sandbox_ok.push((0, 0, init1));
+        sandbox_ok.push((0, 0, init2));
+        let think1 = $lua.vm().raw_get_field(bot1, b"Think").expect("Think1");
+        let think2 = $lua.vm().raw_get_field(bot2, b"Think").expect("Think2");
+        for (f, n) in [(think1, 10.0), (think1, 20.0), (think2, 5.0)] {
+            let (res, spent) = call_metered(&mut $lua, f, &[engine::Value::Number(n)]);
+            let out = res.expect("Think");
+            let (t, tot) = match (out[0], out[1]) {
+                (engine::Value::Number(a), engine::Value::Number(b)) => (a as i64, b as i64),
+                other => panic!("expected 2 numbers, got {other:?}"),
+            };
+            sandbox_ok.push((t, tot, spent));
+        }
+        $check_explain(&mut $lua, true, "index-G own_globals Think loop");
+
+        // 3. Host mutates adopted `env.ticks` to string -> deopt + exact fuel/error parity.
+        let bad = $lua.string(b"bad").expect("bad");
+        $lua.vm().raw_set_field(bot1, b"ticks", bad).expect("mutate ticks");
+        $check_explain(&mut $lua, false, "host mutation of adopted env.ticks");
+        let (res, spent) = call_metered(&mut $lua, think1, &[engine::Value::Number(3.0)]);
+        let host_mut_err = (res.is_err(), spent);
+
+        // 4. Host mutates adopted `meta.__index` to empty table -> deopt + exact fuel/error parity.
+        let meta2 = $lua.vm().get_metatable(engine::Value::Table(bot2)).expect("meta2");
+        let empty = $lua.vm().new_table().expect("empty");
+        $lua.vm().raw_set_field(meta2, b"__index", engine::Value::Table(empty)).expect("swap __index");
+        $check_explain(&mut $lua, false, "host mutation of adopted fallback.__index");
+        let (res, spent) = call_metered(&mut $lua, think2, &[engine::Value::Number(3.0)]);
+        let meta_mut_err = (res.is_err(), spent);
+
+        // 5. Dynamic `loadstring` mutates adopted `plain_env.count` -> deopt + exact fuel/error parity.
+        let mutator = $lua.load("mutator", b"local e = ... e.count = 'oops'").expect("load mutator");
+        let (res, _) = call_metered(&mut $lua, mutator, &[engine::Value::Table(plain_env)]);
+        res.expect("run mutator");
+        $check_explain(&mut $lua, false, "dynamic mutation of adopted plain_env.count");
+        let (res, spent) = call_metered(&mut $lua, bump, &[engine::Value::Number(1.0)]);
+        let dynamic_mut_err = (res.is_err(), spent);
+
+        // 6. Bare `new_table()` on `bot` (which reads `_G.math` & `_G.BONUS`) -> deopt + exact fuel/error parity.
+        let bare_chunk = $lua.load("bot", BOT_SRC.as_bytes()).expect("load bot");
+        let bare_env = $lua.vm().new_table().expect("bare env");
+        $lua.pin(engine::Value::Table(bare_env)).expect("pin");
+        $lua.set_env(bare_chunk, bare_env).expect("set_env");
+        let (res, _) = call_metered(&mut $lua, bare_chunk, &[]);
+        res.expect("run bare bot");
+        let bare_think = $lua.vm().raw_get_field(bare_env, b"Think").expect("bare Think");
+        let (res, spent) = call_metered(&mut $lua, bare_think, &[engine::Value::Number(2.0)]);
+        let bare_on_g_reader_err = (res.is_err(), spent);
+
+        RunRecord {
+            plain_ok,
+            sandbox_ok,
+            host_mut_err,
+            meta_mut_err,
+            dynamic_mut_err,
+            bare_on_g_reader_err,
+        }
+    }};
+}
+
+fn main() {
+    let i_limits = luagee::Limits::DEFAULT
+        .with_fuel_per_call(500_000)
+        .with_fuel_per_tick(500_000);
+    let mut interp = luagee::Lua::new(
+        i_limits,
+        luagee::Keys { hash: HASH, random: 0 },
+    )
+    .expect("interp");
+    let interp_rec = run_own_globals_parity!(luagee, interp, |_lua: &mut luagee::Lua, _empty: bool, _label: &str| {});
+
+    let a_limits = luagee_aot_rt::host::Limits::DEFAULT
+        .with_fuel_per_call(500_000)
+        .with_fuel_per_tick(500_000);
+    let stack = luagee_aot_rt::host::stack_size(&a_limits);
+    let aot_rec = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let mut lua = luagee_aot_rt::host::Lua::open(
+                &open_prog::PROGRAM,
+                a_limits,
+                luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+            );
+            lua.explain(true);
+            run_own_globals_parity!(
+                luagee_aot_rt::host,
+                lua,
+                |lua: &mut luagee_aot_rt::host::Lua, expect_empty: bool, label: &str| {
+                    let notes = lua.explained();
+                    if expect_empty {
+                        assert!(notes.is_empty(), "{label}: unexpected deopt: {notes:?}");
+                    } else {
+                        assert!(!notes.is_empty(), "{label}: expected deopt, got none");
+                    }
+                }
+            )
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    assert_eq!(aot_rec, interp_rec, "open AOT own_globals diverged from interpreter");
+    println!("OWN_GLOBALS_PARITY_OK");
+}
+"##;
+
+#[test]
+fn hosted_open_own_globals_zero_deopt_and_exact_fuel_parity() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_own_globals_parity");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(folder.join("src")).expect("create own_globals parity dir");
+    let main_path = folder.join("src/main.rs");
+    if std::fs::read_to_string(&main_path).ok().as_deref() != Some(OWN_GLOBALS_PARITY_RUNNER) {
+        std::fs::write(&main_path, OWN_GLOBALS_PARITY_RUNNER).expect("write runner");
+    }
+
+    let host = Host {
+        loads_more: true,
+        gives: vec![("BONUS".to_owned(), Given::Number(7.0))],
+        takes: vec!["Bump".to_owned(), "Think".to_owned()],
+        ..Host::default()
+    };
+    let entries = [
+        Entry {
+            source: Source {
+                name: b"@sandbox".to_vec(),
+                text: OWN_GLOBALS_SANDBOX_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: true,
+        },
+        Entry {
+            source: Source {
+                name: b"@bot".to_vec(),
+                text: OWN_GLOBALS_BOT_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: true,
+        },
+    ];
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let compiled = compile_hosted(&host, None, &entries, &mut Folders::default(), &options)
+        .unwrap_or_else(|e| panic!("own_globals open program failed to compile: {e:#?}"));
+    let prog_path = folder.join("src/open_prog.rs");
+    if std::fs::read_to_string(&prog_path).ok().as_deref() != Some(compiled.text.as_str()) {
+        std::fs::write(&prog_path, &compiled.text).expect("write open_prog");
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-own-globals-parity\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee = {{ path = {:?}, default-features = false }}\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"open\", \"fuel\"] }}\n\n\
+         [profile.dev]\nopt-level = 1\ndebug = false\n",
+        own.join("../luagee"),
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_own_globals_parity"))
+        .output()
+        .expect("run own_globals parity binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("OWN_GLOBALS_PARITY_OK"),
+        "host own_globals parity test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }

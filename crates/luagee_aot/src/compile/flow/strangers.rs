@@ -626,6 +626,9 @@ impl Flow<'_> {
             loc.growths = 0;
             loc.readers.clear();
         }
+        for class in &mut self.classes {
+            class.needs_meta = false;
+        }
         self.through_anyone.clear();
         // What runs once, and when, is found again: wider types may lead to more calls.
         self.order = Order::default();

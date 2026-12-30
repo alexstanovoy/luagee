@@ -104,6 +104,7 @@ pub fn told(
     };
     let mut rest = Writer::default();
     facts.classes(&mut rest);
+    facts.adoptable(&mut rest);
     facts.variables(&mut rest);
     facts.specials(&mut rest);
     facts.functions(&mut rest);
@@ -251,6 +252,27 @@ impl Facts<'_, '_> {
             }
         }
         out.number(0);
+    }
+
+    /// Plain host-created classes (`own_globals` environments and their fallback metatable) that the
+    /// runtime may adopt layout-0 tables into after verifying every watched invariant.
+    fn adoptable(&self, out: &mut Writer) {
+        let mut layouts: Vec<usize> = self
+            .flow
+            .adoptable_classes()
+            .into_iter()
+            .filter(|&c| {
+                self.flow.class(c) == c
+                    && !self.flow.is_strange(c)
+                    && self.plan.classes[c].plain
+                    && self.plan.classes[c].layout != 0
+                    && self.plan.classes[c].index.is_none()
+            })
+            .map(|c| self.plan.classes[c].layout)
+            .collect();
+        layouts.sort_unstable();
+        layouts.dedup();
+        out.list(&layouts);
     }
 
     fn class(&mut self, out: &mut Writer, c: ClassId) {

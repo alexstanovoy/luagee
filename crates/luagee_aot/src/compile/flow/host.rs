@@ -158,6 +158,53 @@ impl Flow<'_> {
         })
     }
 
+    /// Plain host-created classes (`own_globals` environments and their fallback metatable) that the
+    /// runtime may adopt fresh tables into after validating all watched class invariants.
+    pub fn adoptable_classes(&self) -> Vec<ClassId> {
+        let Some(outside) = &self.outside else {
+            return Vec::new();
+        };
+        let mut classes: Vec<ClassId> = outside
+            .chunks
+            .iter()
+            .filter_map(|(_, globals)| *globals)
+            .chain([outside.fallback])
+            .collect();
+        classes.sort_unstable();
+        classes.dedup();
+        classes
+    }
+
+    /// Allows `own_globals` environments that never depended on their fallback metatable to omit it at runtime.
+    pub(super) fn relax_own_globals_meta(&mut self) {
+        let Some(outside) = &self.outside else {
+            return;
+        };
+        let fallback = self.class(outside.fallback);
+        let fallback_mutated = self.classes[fallback]
+            .fields
+            .iter()
+            .any(|(name, loc)| &name[..] != b"__index" && !self.locs[*loc].ty.is_bottom());
+        if self.is_strange(fallback) || self.classes[fallback].dynamic || fallback_mutated {
+            return;
+        }
+        let fallback_ty = Ty::obj(fallback as Obj);
+        let own_classes: Vec<ClassId> = outside
+            .chunks
+            .iter()
+            .filter_map(|(_, globals)| *globals)
+            .collect();
+        for g in own_classes {
+            if self.class(g) != g || self.is_strange(g) {
+                continue;
+            }
+            let class = &self.classes[g];
+            if !class.needs_meta && self.locs[class.meta].ty == fallback_ty {
+                self.classes[g].bare = true;
+            }
+        }
+    }
+
     /// The chunks a host loads: those it was said to, and what the program asks it for.
     pub fn loadable(&self) -> Vec<FuncId> {
         let Some(outside) = &self.outside else {
