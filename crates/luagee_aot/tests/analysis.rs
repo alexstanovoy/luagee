@@ -7,8 +7,16 @@
 mod support;
 
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use support::{Program, check_all_modes};
+use luagee_aot::compile::Folders;
+use luagee_aot::compile::emit::{self, Options};
+use luagee_aot::compile::flow::{Flow, Repetition};
+use luagee_aot::compile::hir::Hir;
+use luagee_aot::compile::plan::Plan;
+use luagee_aot::compile::project::Build;
+use support::{Program, SCRUBBED_AOT_ENV, check_all_modes};
 
 fn program(name: &str, text: String) -> Program {
     Program {
@@ -112,7 +120,34 @@ fn tables_of_more_constructors_than_are_kept_apart_keep_their_own_fields() {
 }
 
 /// Programs in which much seems possible that is not, which turns out in one function after another.
-const NARROWED: [(&str, &str); 5] = [
+const NARROWED: [(&str, &str); 6] = [
+    (
+        "late_asker",
+        "local _ = _G.secret
+local s = { a = 1, b = 2 }
+local function step1()
+  if not s.flag then s.a = 99 end
+  s.a = 1
+end
+local function step2() s.b = s.a + 1 end
+local function gate() local e = getfenv(s.a) return e end
+local ask
+local function caller1(k)
+  setfenv(1, { secret = 42, setfenv = setfenv })
+  if k == 1 then return 0 end
+  local _ = gate()
+  if _ then local r = ask() return r end
+  return 0
+end
+ask = function()
+  local e = getfenv(s.b)
+  return e and e.secret or 0
+end
+local function caller2() local r = ask() return r end
+s.flag = true
+for i = 1, 2 do step1() step2() print(caller1(i), caller2()) end
+",
+    ),
     (
         "chain",
         "local s = { v = 0 }
@@ -185,8 +220,97 @@ for a, b in ('a=1 b=2'):gmatch('(%a)=(%d)') do print(a, b + 1) end
     ),
 ];
 
+fn narrowed() -> [Program; NARROWED.len()] {
+    NARROWED.map(|(name, text)| program(&format!("narrowed_{name}"), text.into()))
+}
+
 #[test]
 fn programs_that_turn_out_narrower_than_they_seemed_do_the_same() {
-    let programs = NARROWED.map(|(name, text)| program(&format!("narrowed_{name}"), text.into()));
-    check_all_modes("analysis_narrowed", &programs);
+    check_all_modes("analysis_narrowed", &narrowed());
+}
+
+fn options(open: bool) -> Options {
+    Options {
+        open,
+        closed: !open,
+        ..Options::default()
+    }
+}
+
+/// The Rust made of a program by an analysis that does so about functions nothing changed for.
+fn translated(program: &Program, open: bool, repetition: Repetition) -> String {
+    let mut hir = Hir::default();
+    let chunk = format!("@{}", program.chunk);
+    let main = hir.add_chunk(&program.text, chunk.as_bytes());
+    let mut folders = Folders(vec![program.folder.clone()]);
+    let mut flow = Flow::new(hir, main.expect("it parses"), &mut folders);
+    if open {
+        flow.meet_strangers(&[], false);
+    }
+    flow.repetition = repetition;
+    flow.run();
+    assert!(flow.failures.is_empty(), "{:?}", flow.failures);
+    emit::program(&flow, &Plan::new(&flow), &options(open)).text
+}
+
+#[test]
+fn programs_come_out_the_same_whether_walks_are_repeated_or_not() {
+    for program in narrowed() {
+        for open in [false, true] {
+            let usual = program.translate(&options(open)).expect("it compiles");
+            for repetition in [Repetition::Walk, Repetition::Check, Repetition::Perform] {
+                assert!(
+                    translated(&program, open, repetition) == usual,
+                    "{}, open={open}, {repetition:?}",
+                    program.name
+                );
+            }
+        }
+    }
+}
+
+/// Builds programs from their Rust into one executable, which is told the name of one.
+fn built(name: &str, programs: &[(String, String)], open: bool) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aot");
+    let build = Build {
+        name: format!("test-{name}"),
+        folder: folder.join(name),
+        target: folder.join(if open { "target_open" } else { "target" }),
+        level: 1,
+        whole: false,
+        processor: "native".to_owned(),
+        system: None,
+        fuel: false,
+        open,
+    };
+    build.write(programs).expect("the project's files");
+    build.run().expect("the generated code builds")
+}
+
+#[test]
+fn programs_do_the_same_when_the_deeds_of_walks_are_performed_without_them() {
+    let programs = narrowed();
+    for (mode, open) in [("closed", false), ("open", true)] {
+        let performed = |program: &Program| {
+            let text = translated(program, open, Repetition::Perform);
+            (program.name.clone(), text)
+        };
+        let texts: Vec<(String, String)> = programs.iter().map(performed).collect();
+        let executable = built(&format!("analysis_performed_{mode}"), &texts, open);
+        for program in &programs {
+            let mut command = Command::new(&executable);
+            for name in SCRUBBED_AOT_ENV {
+                command.env_remove(name);
+            }
+            let output = command.arg(&program.name).output().expect("it runs");
+            let (expected, name) = (program.interpret(), &program.name);
+            assert_eq!(expected.error, None, "{mode}/{name}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&expected.printed),
+                "{mode}/{name}"
+            );
+            assert!(output.status.success(), "{mode}/{name}: {output:?}");
+        }
+    }
 }

@@ -86,6 +86,36 @@ impl Strangers {
     pub(super) fn forget_place(&mut self, loc: LocId) {
         self.wide.remove(&loc);
     }
+
+    /// The places that are its own.
+    #[cfg(test)]
+    pub(super) fn places(&self) -> Vec<LocId> {
+        let raising = self.raising.values().copied();
+        raising
+            .chain([self.bodies_raise, self.environment])
+            .collect()
+    }
+
+    /// What the last pass found.
+    #[cfg(test)]
+    pub(super) fn found(&self) -> ([BTreeSet<usize>; 6], Option<&Set>) {
+        let sites = [
+            &self.sites,
+            &self.meetings,
+            &self.pauses,
+            &self.creations,
+            &self.stores,
+            &self.untold,
+        ];
+        let in_order = |sites: &HashSet<usize>| sites.iter().copied().collect();
+        (sites.map(in_order), self.handed.as_ref())
+    }
+
+    /// Whether it knows a place by its number.
+    #[cfg(test)]
+    pub(super) fn names(&self, loc: LocId) -> bool {
+        self.wide.contains(&loc) || self.varying.iter().any(|(_, varying)| *varying == loc)
+    }
 }
 
 impl Flow<'_> {
@@ -496,8 +526,10 @@ impl Flow<'_> {
 
     /// Notes a function that a loader makes of a source in sight.
     pub(super) fn note_known_source(&mut self, site: usize, f: FuncId) {
-        if let Some(strangers) = &mut self.strangers {
-            strangers.loaded.entry(site).or_default().insert(f);
+        if let Some(strangers) = &mut self.strangers
+            && strangers.loaded.entry(site).or_default().insert(f)
+        {
+            self.turn();
         }
     }
 

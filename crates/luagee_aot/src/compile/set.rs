@@ -121,7 +121,7 @@ impl Set {
     }
 
     pub fn len(&self) -> usize {
-        (self.0.tables.count + self.0.functions.count) as usize
+        self.0.tables.count as usize + self.0.functions.count as usize
     }
 
     /// Its members in order.
@@ -189,11 +189,11 @@ impl Set {
 
     /// The set with other tables for its own, as `rename` tells.
     pub fn with_tables(&self, rename: impl Fn(Obj) -> Obj) -> Set {
-        let own = self.tables();
-        if own.iter().all(|table| rename(*table) == *table) {
+        let own = &self.0.tables;
+        if own.iter().all(|table| rename(table) == table) {
             return self.clone();
         }
-        let mut tables: Vec<Obj> = own.iter().map(|table| rename(*table)).collect();
+        let mut tables: Vec<Obj> = own.iter().map(rename).collect();
         tables.sort_unstable();
         tables.dedup();
         SETS.with_borrow_mut(|sets| {
@@ -312,7 +312,7 @@ impl Sets {
         if a.is_within(b) {
             return b.clone();
         }
-        let most = (a.count + b.count) as usize;
+        let most = a.count as usize + b.count as usize;
         if most > FEW {
             let (own, others) = (a.spans(), b.spans());
             let spans = std::array::from_fn(|kind| hull(&own[kind], &others[kind]));
@@ -345,11 +345,14 @@ impl Group {
         self.iter_from(0)
     }
 
-    /// The members from the first object of some kind on.
+    /// The members from `least` on, which is the first object of some kind: a bitmap leaves out whole kinds only.
     fn iter_from(&self, least: Obj) -> impl Iterator<Item = Obj> + '_ {
         let (list, bitmap) = match &self.form {
             Form::List(list) => (&list[list.partition_point(|o| *o < least)..], None),
-            Form::Bitmap(bitmap) => (&[][..], Some(bitmap)),
+            Form::Bitmap(bitmap) => {
+                debug_assert_eq!(least & ((1 << KIND_SHIFT) - 1), 0);
+                (&[][..], Some(bitmap))
+            }
         };
         let kind = (least >> KIND_SHIFT) as usize;
         let bits = bitmap
@@ -754,6 +757,49 @@ mod tests {
             .collect();
         check(&set(&dense), &dense);
         check(&set(&dense).union(&set(&edges)), &(&dense | &edges));
+    }
+
+    #[test]
+    fn a_bitmap_holds_the_highest_objects_there_are() {
+        let highest: BTreeSet<Obj> = (u32::MAX - 100..=u32::MAX).collect();
+        let whole = set(&highest);
+        assert!(is_bitmap(&whole.0.functions));
+        check(&whole, &highest);
+        let (even, odd): (BTreeSet<Obj>, BTreeSet<Obj>) = highest.iter().partition(|o| *o % 2 == 0);
+        assert_eq!(set(&even).union(&set(&odd)), whole);
+    }
+
+    #[test]
+    fn a_union_of_groups_with_most_members_in_common_is_a_list_when_that_is_smaller() {
+        // One or two of each word's objects are in both; only a few are in one of them.
+        let every_word = (0..100).map(|word| FUNCTION + word * WORD);
+        let common: BTreeSet<Obj> = every_word
+            .chain((0..40).map(|word| FUNCTION + word * WORD + 1))
+            .collect();
+        let with = |bit: u32| -> BTreeSet<Obj> {
+            let own = (0..10).map(|word| FUNCTION + word * WORD + bit);
+            common.iter().copied().chain(own).collect()
+        };
+        let (a, b) = (with(2), with(3));
+        let both: BTreeSet<Obj> = &a | &b;
+        let spans = spans_of(&both.iter().copied().collect::<Vec<_>>());
+        assert!(is_smaller(&spans, a.len() + b.len()));
+        assert!(!is_smaller(&spans, both.len()));
+        let made = set(&a).union(&set(&b));
+        assert!(!is_bitmap(&made.0.functions));
+        check(&made, &both);
+        assert_eq!(made, set(&both));
+    }
+
+    #[test]
+    fn renaming_the_tables_of_a_bitmap_makes_no_list_of_them() {
+        let dense = Set::of((0..4000).collect()).expect("a set");
+        let Form::Bitmap(bitmap) = &dense.0.tables.form else {
+            panic!("many neighbours take a bitmap");
+        };
+        assert_eq!(dense.with_tables(|table| table), dense);
+        assert_eq!(dense.with_tables(|table| table / 100).len(), 40);
+        assert!(bitmap.listed.get().is_none());
     }
 
     #[test]

@@ -6,14 +6,13 @@ use std::path::{Path, PathBuf};
 use super::super::Folders;
 use super::super::emit::{self, Options};
 use super::super::plan::Plan;
+use super::host::Host;
 use super::*;
 
-/// How an analysis is tried.
+/// What is counted of an analysis.
 #[derive(Default)]
 pub(super) struct Trial {
-    /// Every function is walked in every pass.
-    pub walks_all: bool,
-    /// How many were not.
+    /// The functions, over all passes, that nothing changed for since their last walk.
     pub repeated: usize,
 }
 
@@ -32,6 +31,29 @@ fn printed(flow: &Flow<'_>, open: bool) -> String {
         ..Options::default()
     };
     emit::program(flow, &Plan::new(flow), &options).text
+}
+
+/// All that the last pass found, more than the Rust shows.
+fn state(flow: &Flow<'_>) -> String {
+    let mut text = format!("{:?}\n{:?}\n{:?}\n", flow.types, flow.seen, flow.failures);
+    for place in &flow.locs {
+        let written = (place.writes, place.write);
+        writeln!(text, "{:?} {written:?}", place.ty).expect("text");
+    }
+    for info in &flow.infos {
+        let flags = [info.reached, info.escapes, info.once, info.repeats];
+        writeln!(text, "{flags:?} {:?} {:?}", info.callers, info.asked).expect("text");
+    }
+    for class in &flow.classes {
+        let marks = [class.bare, class.needs_meta, class.listed, class.measured];
+        let more = [class.dynamic, class.computed, class.once];
+        let born: BTreeSet<&Name> = class.born.iter().collect();
+        writeln!(text, "{marks:?} {more:?} {born:?}").expect("text");
+    }
+    let host_calls: BTreeSet<&usize> = flow.host_calls.iter().collect();
+    let strangers = flow.strangers.as_ref().map(|s| s.found());
+    writeln!(text, "{host_calls:?} {strangers:?}").expect("text");
+    text
 }
 
 /// Analyses a program and hands over what was found. `prepare` comes before that.
@@ -90,8 +112,45 @@ end"
     lua + "for i, all in ipairs(shared) do total = total + #all end\nprint(total)\n"
 }
 
+/// `ask` asks for its caller's globals only once it is known that `s.b` is 2: before that, `gate` seems to fail in
+/// `caller1`, which seems not to call it either. All else that `caller1` goes by is settled by then.
+const LATE_ASKER: &str = "local _ = _G.secret
+     local s = { a = 1, b = 2 }
+     local function step1()
+       if not s.flag then s.a = 99 end
+       s.a = 1
+     end
+     local function step2() s.b = s.a + 1 end
+     local function gate() local e = getfenv(s.a) return e end
+     local ask
+     local function caller1(k)
+       setfenv(1, { secret = 42, setfenv = setfenv })
+       if k == 1 then return 0 end
+       local _ = gate()
+       if _ then local r = ask() return r end
+       return 0
+     end
+     ask = function()
+       local e = getfenv(s.b)
+       return e and e.secret or 0
+     end
+     local function caller2() local r = ask() return r end
+     s.flag = true
+     for i = 1, 2 do step1() step2() print(caller1(i), caller2()) end";
+
 /// Programs whose functions go by more of each other's work than the types of places.
-const ENTANGLED: [&str; 8] = [
+const ENTANGLED: [&str; 10] = [
+    LATE_ASKER,
+    // What makes a table is walked anew when little else is, and what clears it is not.
+    "local clear = require('table.clear')
+     local s = { v = 0 }
+     local function a() s.a = math.min(s.v + 1, 10) end
+     local function b() s.b = s.a + 1 end
+     local function c() s.c = s.b * 2 end
+     local function d() s.d = s.c + s.b end
+     local function make() return { x = 1, y = s.d == 3 } end
+     local function wipe(t) clear(t) return t.x end
+     for i = 1, 20 do d() c() b() a() s.v = s.d or 0 print(make().x, wipe(make())) end",
     // Which fields a constructor sets counts until some function clears the table.
     "local clear = require('table.clear')
      local function make(x) return { a = x, b = { c = x } } end
@@ -178,8 +237,13 @@ fn programs() -> Vec<PathBuf> {
     found
 }
 
-/// Checks that every program comes out the same when the analysis is prepared in another way.
-fn check_the_same(prepare: impl Fn(&mut Flow<'_>)) {
+/// Checks that every program comes out the same whichever of some ways its analysis is prepared in, by what `shown` tells
+/// of it in closed and in open mode. Tells of each way how many functions nothing had changed for.
+fn check_the_same<const WAYS: usize>(
+    ways: [fn(&mut Flow<'_>); WAYS],
+    shown: fn(&Flow<'_>, bool) -> String,
+) -> [usize; WAYS] {
+    let mut repeated = [0; WAYS];
     let here = Path::new("");
     let made = [crowds(3, 30, 3), crowds(4, 80, 2), crowds(4, 80, 20)];
     let made = made.into_iter().chain(ENTANGLED.map(str::to_owned));
@@ -190,17 +254,20 @@ fn check_the_same(prepare: impl Fn(&mut Flow<'_>)) {
     });
     for (folder, text) in made.chain(read) {
         for open in [false, true] {
-            let shown = |flow: &Flow<'_>| printed(flow, open);
-            let usual = analysed((&folder, &text), open, |_| {}, shown);
-            let other = analysed((&folder, &text), open, &prepare, shown);
-            assert!(
-                usual == other,
-                "open={open}, a program of {}:\n{}",
-                folder.display(),
-                String::from_utf8_lossy(&text)
-            );
+            let found = |flow: &Flow<'_>| (shown(flow, open), flow.trial.repeated);
+            let made = ways.map(|prepare| analysed((&folder, &text), open, prepare, found));
+            for (way, (shown, count)) in made.iter().enumerate() {
+                assert!(
+                    *shown == made[0].0,
+                    "way {way}, open={open}, a program of {}:\n{}",
+                    folder.display(),
+                    String::from_utf8_lossy(&text)
+                );
+                repeated[way] += count;
+            }
         }
     }
+    repeated
 }
 
 /// All places that something of the analysis names.
@@ -211,7 +278,17 @@ fn named_places(flow: &Flow<'_>) -> Vec<LocId> {
         named.extend(&info.results);
         named.extend([info.rest, info.extra, info.env]);
     }
-    let left = (0..flow.classes.len()).filter(|c| flow.class(*c) == *c && !flow.is_outside(*c));
+    if let Some(outside) = &flow.outside {
+        // What a host has and what its tables hold may be in one place.
+        let mut held = flow.places_of(outside.class);
+        held.extend(outside.places());
+        held.sort_unstable();
+        held.dedup();
+        named.extend(held);
+    }
+    named.extend(flow.strangers.iter().flat_map(|s| s.places()));
+    let is_outside = |c| flow.outside.as_ref().is_some_and(|own| own.class == c);
+    let left = (0..flow.classes.len()).filter(|c| flow.class(*c) == *c && !is_outside(*c));
     for c in left {
         named.extend(flow.places_of(c));
         named.extend(flow.classes[c].given.values().map(|given| given.stored));
@@ -241,12 +318,20 @@ fn places_of_united_classes_are_freed_and_given_out_again() {
 #[test]
 fn a_free_place_holds_nothing_and_no_two_things_share_one() {
     let text = crowds(6, 80, 20);
-    for open in [false, true] {
+    let host = Host {
+        gives_its_own: true,
+        ..Host::default()
+    };
+    for (open, hosted) in [(false, false), (false, true), (true, false)] {
         let program = (Path::new(""), text.as_bytes());
         analysed(
             program,
             open,
-            |_| {},
+            |flow| {
+                if hosted {
+                    flow.open_host(&host, &[]);
+                }
+            },
             |flow| {
                 let mut named = named_places(flow);
                 let count = named.len();
@@ -257,6 +342,8 @@ fn a_free_place_holds_nothing_and_no_two_things_share_one() {
                 for loc in &flow.spare.free {
                     assert!(flow.locs[*loc].is_free && flow.locs[*loc].is_blank());
                     assert!(named.binary_search(loc).is_err(), "{loc} is in use");
+                    let known = flow.strangers.as_ref().is_some_and(|s| s.names(*loc));
+                    assert!(!known, "{loc} is known to strangers");
                 }
             },
         );
@@ -265,19 +352,62 @@ fn a_free_place_holds_nothing_and_no_two_things_share_one() {
 
 #[test]
 fn programs_come_out_the_same_when_no_place_is_given_out_again() {
-    check_the_same(|flow| flow.spare.hoards = true);
+    check_the_same([|_| {}, |flow| flow.spare.hoards = true], printed);
 }
 
 #[test]
 fn programs_come_out_the_same_when_every_function_is_walked_in_every_pass() {
-    check_the_same(|flow| flow.trial.walks_all = true);
+    let [walked, checked, performed] = check_the_same(
+        [
+            |flow| flow.repetition = Repetition::Walk,
+            |flow| flow.repetition = Repetition::Check,
+            |flow| flow.repetition = Repetition::Perform,
+        ],
+        |flow, open| printed(flow, open) + &state(flow),
+    );
+    assert_eq!(walked, 0);
+    assert!(checked > 1000, "{checked} functions");
+    assert_eq!(checked, performed);
+}
+
+/// The functions that `ask` finds to call it, and all it gives them, when the analysis repeats walks so.
+fn callers_of_the_late_asker(repetition: Repetition) -> (Vec<FuncId>, Ty) {
+    let found = |flow: &Flow<'_>| {
+        assert!(flow.failures.is_empty(), "{:?}", flow.failures);
+        let mut asking = flow.infos.iter().filter(|info| info.asks_caller);
+        let (Some(ask), None) = (asking.next(), asking.next()) else {
+            panic!("one function asks");
+        };
+        let mut asked = ask.asked.clone();
+        asked.sort_unstable();
+        (asked, flow.locs[ask.results[0]].ty.clone())
+    };
+    let program = (Path::new(""), LATE_ASKER.as_bytes());
+    analysed(program, false, |flow| flow.repetition = repetition, found)
+}
+
+#[test]
+fn a_function_that_comes_to_ask_for_its_callers_finds_those_walked_before() {
+    // The fourth and the sixth function of the program's main one.
+    let (caller1, caller2) = (4, 6);
+    let walked = callers_of_the_late_asker(Repetition::Walk);
+    assert_eq!(walked.0, [caller1, caller2]);
+    assert!(walked.1.num.lo <= 0.0);
+    assert!(walked.1.num.hi >= 42.0);
+    for repetition in [Repetition::Perform, Repetition::Check] {
+        assert_eq!(
+            callers_of_the_late_asker(repetition),
+            walked,
+            "{repetition:?}"
+        );
+    }
 }
 
 #[test]
 fn a_pass_repeats_the_walks_of_functions_that_nothing_changed_for() {
     let others =
         (0..50).map(|i| format!("local function f{i}(x) return x + {i} end print(f{i}({i}))\n"));
-    let text: String = others.chain([ENTANGLED[1].to_owned()]).collect();
+    let text: String = others.chain([ENTANGLED[3].to_owned()]).collect();
     for open in [false, true] {
         let program = (Path::new(""), text.as_bytes());
         let (walks, repeated) = analysed(

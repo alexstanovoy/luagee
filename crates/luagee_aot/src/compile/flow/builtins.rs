@@ -309,6 +309,8 @@ impl Flow<'_> {
                 &info.callers
             };
             info.asked = src.iter().map(|caller| caller.func).collect();
+            // From now on each walk that calls this function tells it so: those before did not.
+            self.turn();
         }
         let info = &self.infos[self.cur];
         let callers = if descending {

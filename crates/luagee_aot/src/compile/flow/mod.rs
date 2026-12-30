@@ -30,6 +30,7 @@ use super::map::{HashMap, HashSet};
 use super::set::Set;
 use super::ty::{self, BUILTIN, FUNC, FUNCTION, HOST, NIL, NUM, Num, Obj, STR, TABLE, Ty};
 use crate::rt::lib;
+pub use replay::Repetition;
 use replay::{Deed, Mark, Question, Replay, Rewrite, Visit, short};
 
 pub type LocId = usize;
@@ -419,6 +420,7 @@ pub struct Flow<'a> {
     /// The types places had when this pass began: what a descending pass reads.
     old: Vec<Ty>,
     descending: bool,
+    pub repetition: Repetition,
     replay: Replay,
     pub order: order::Order,
     queue: VecDeque<FuncId>,
@@ -510,6 +512,7 @@ impl<'a> Flow<'a> {
             strangers: None,
             old: Vec::new(),
             descending: false,
+            repetition: Repetition::default(),
             replay: Replay::default(),
             order: order::Order::default(),
             queue: VecDeque::new(),
@@ -941,6 +944,8 @@ impl<'a> Flow<'a> {
     /// Frees the places that classes left behind when they were united. Only between walks: a walk may unite the very
     /// classes whose places it is about to write to.
     fn reclaim(&mut self) {
+        // A record names places by number: there must be none when a number is given to another place.
+        debug_assert!(self.replay.has_no_records());
         #[cfg(test)]
         if self.spare.hoards {
             return;
@@ -2529,7 +2534,10 @@ impl<'a> Flow<'a> {
         if let Kind::Var(other) = value.kind
             && self.is_fixed(other)
         {
-            self.aliases.insert(var, other);
+            let before = self.aliases.insert(var, other);
+            if before != Some(other) {
+                self.turn();
+            }
         }
         let of = self.typed_variable(value).filter(|of| self.is_fixed(*of));
         let before = match of {

@@ -82,6 +82,14 @@ pub struct Outside {
     fallback: ClassId,
 }
 
+impl Outside {
+    /// The places that are its own: some may be one and the same.
+    #[cfg(test)]
+    pub(super) fn places(&self) -> [LocId; 3] {
+        [self.held, self.given, self.string_given]
+    }
+}
+
 impl Flow<'_> {
     /// Makes the places of a host that loads some chunks, each with globals of its own or the program's.
     pub fn open_host(&mut self, host: &Host, chunks: &[(FuncId, &Source, bool)]) {

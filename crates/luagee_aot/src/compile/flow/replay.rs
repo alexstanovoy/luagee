@@ -3,8 +3,8 @@
 //!
 //! So a walk of such a pass leaves a record of what it went by, and of each thing it did that a pass starts without. The
 //! next pass does those things again in the walk's place, unless something that the walk went by is no longer so. All
-//! functions have their turns in the same order as if each were walked, and find the same. Builds with debug assertions
-//! do walk each, and compare.
+//! functions have their turns in the same order as if each were walked, and find the same. See [`Repetition`] for the
+//! ways to check that.
 
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -14,6 +14,27 @@ use super::super::map::{HashMap, HashSet, Quick};
 use super::super::set::Set;
 use super::super::ty::Ty;
 use super::{Caller, ClassId, Failure, Flow, LocId};
+
+/// What a descending pass does about a function whose walk would go by the same as its last one did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repetition {
+    /// The deeds of that walk, without another.
+    Perform,
+    /// Another walk, which must do the same deeds.
+    Check,
+    /// Another walk, as of every function in every pass.
+    Walk,
+}
+
+impl Default for Repetition {
+    /// Builds with debug assertions check.
+    fn default() -> Repetition {
+        match cfg!(debug_assertions) {
+            true => Repetition::Check,
+            false => Repetition::Perform,
+        }
+    }
+}
 
 /// The walks of the pass before, and what became of what they went by.
 #[derive(Default)]
@@ -30,6 +51,12 @@ pub(super) struct Replay {
     /// How often anything else changed that walks go by and no pass begins anew, such as how many values a function
     /// returns.
     turns: usize,
+}
+
+impl Replay {
+    pub(super) fn has_no_records(&self) -> bool {
+        self.records.is_empty()
+    }
 }
 
 /// The types that records name, most of them many times.
@@ -217,7 +244,7 @@ impl Flow<'_> {
 
     /// Notes which places the pass before changed, by what it went by itself.
     pub(super) fn find_changed(&mut self) {
-        if self.replay.records.is_empty() {
+        if self.replay.has_no_records() {
             return;
         }
         self.replay.changed.clear();
@@ -303,8 +330,7 @@ impl Flow<'_> {
 
     /// A function's turn in a descending pass.
     pub(super) fn walk_or_repeat(&mut self, f: FuncId) {
-        #[cfg(test)]
-        if self.trial.walks_all {
+        if self.repetition == Repetition::Walk {
             return self.walk(f);
         }
         if self.replay.records.len() <= f {
@@ -367,16 +393,16 @@ impl Flow<'_> {
         {
             self.trial.repeated += 1;
         }
-        if cfg!(debug_assertions) {
+        if self.repetition == Repetition::Perform {
+            record.deeds.iter().for_each(|deed| self.perform(deed));
+        } else {
             let again = self.walk_recorded(f);
             assert_eq!(again, *record, "function {f} does the same again");
-            assert_eq!(
-                self.replay.turns, record.turns,
-                "function {f} changes nothing"
-            );
-            return;
         }
-        record.deeds.iter().for_each(|deed| self.perform(deed));
+        assert_eq!(
+            self.replay.turns, record.turns,
+            "function {f} changes nothing"
+        );
     }
 
     fn perform(&mut self, deed: &Deed) {
@@ -465,5 +491,27 @@ mod tests {
         flow.descend();
         assert!(flow.replay.records[caller].is_some());
         assert!(flow.replay.records[called].is_none());
+    }
+
+    #[test]
+    fn what_is_known_for_good_makes_a_turn_when_it_changes_and_no_other_time() {
+        let mut hir = Hir::default();
+        let main = hir.add_chunk(b"local a = 1 local b = a print(b)", b"=main");
+        let mut folders = Folders::default();
+        let mut flow = Flow::new(hir, main.expect("it parses"), &mut folders);
+        flow.meet_strangers(&[], false);
+        let turns = |flow: &mut Flow<'_>, change: fn(&mut Flow<'_>)| {
+            let before = flow.replay.turns;
+            change(flow);
+            flow.replay.turns - before
+        };
+        let load = |flow: &mut Flow<'_>| flow.note_known_source(7, flow.main);
+        assert_eq!(turns(&mut flow, load), 1);
+        assert_eq!(turns(&mut flow, load), 0);
+        let walk = |flow: &mut Flow<'_>| flow.walk(flow.main);
+        assert!(turns(&mut flow, walk) > 0);
+        assert_eq!(turns(&mut flow, walk), 0);
+        flow.aliases.clear();
+        assert_eq!(turns(&mut flow, walk), 1);
     }
 }
