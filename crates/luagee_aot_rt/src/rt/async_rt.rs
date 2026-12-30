@@ -413,31 +413,46 @@ pub async fn finish(cx: &Cx, step: Step, site: &Site) -> R<Value> {
     match step {
         Step::Value(value) => Ok(value),
         Step::Call(handler, args, n, event, watched) => {
-            let miss = cx.with(|vm| vm.capture_observed_miss(watched, args[1]));
-            let prev_here = cx.with(|vm| vm.handles(event, site));
-            let a = match cx.with(|vm| vm.args(&args[..n])) {
-                Ok(a) => a,
-                Err(e) => {
-                    cx.with(|vm| {
-                        vm.unhandle(prev_here);
-                        if let Some(miss) = miss {
-                            vm.finish_observed_miss(miss, true);
+            let rooted = event == super::Tm::Index;
+            let (prev_top, prev_here, a, miss) = cx.with(|vm| -> R<_> {
+                let prev_top = vm.top;
+                let args_res = if rooted {
+                    let packed = [args[1], args[0], args[1], args[2]];
+                    vm.args(&packed[..1 + n]).map(|full| {
+                        vm.top = prev_top + 1;
+                        Args {
+                            base: full.base + 1,
+                            n,
                         }
-                    });
-                    return Err(e);
-                }
-            };
+                    })
+                } else {
+                    vm.args(&args[..n])
+                };
+                let a = match args_res {
+                    Ok(a) => a,
+                    Err(e) => {
+                        vm.observe_miss_direct(watched, args[1]);
+                        return Err(e);
+                    }
+                };
+                let miss = vm.capture_observed_miss(watched, args[1]);
+                let prev_here = vm.handles(event, site);
+                Ok((prev_top, prev_here, a, miss))
+            })?;
             let n = nested(cx, handler, a).await;
-            cx.with(|vm| vm.unhandle(prev_here));
-            let result = match n {
-                Ok(n) => Ok(cx.with(|vm| vm.result(a, n))),
-                Err(e) => Err(cx.with(|vm| vm.at(e, &site.of_event(event)))),
-            };
-            if let Some(miss) = miss {
-                let report = !matches!(result, Ok(value) if value != NIL);
-                cx.with(|vm| vm.finish_observed_miss(miss, report));
-            }
-            result
+            cx.with(|vm| {
+                vm.unhandle(prev_here);
+                let result = match n {
+                    Ok(n) => Ok(vm.result(a, n)),
+                    Err(e) => Err(vm.at(e, &site.of_event(event))),
+                };
+                if let Some(miss) = miss {
+                    let report = !matches!(result, Ok(value) if value != NIL);
+                    vm.finish_observed_miss(miss, report);
+                }
+                vm.top = prev_top;
+                result
+            })
         }
     }
 }

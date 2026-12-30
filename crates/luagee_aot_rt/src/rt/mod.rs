@@ -430,11 +430,224 @@ pub(crate) struct TableReads {
 }
 
 /// Pending missing-read report captured before calling a function `__index` metamethod.
+///
+/// The string key itself stays rooted in a dedicated slot on the running thread's value stack
+/// for the lifetime of the `__index` call, so `ObservedMiss` needs no separate GC root list or
+/// heap byte copy.
 pub(crate) struct ObservedMiss {
-    id: u64,
+    id: std::num::NonZeroU64,
+    slot: u32,
     table: crate::host::TableId,
     generation: u64,
-    key: Vec<u8>,
+    key: Value,
+}
+
+const NO_MISS_SLOT: u32 = u32::MAX;
+
+/// An active in-flight `__index` missing-read entry stored densely for O(active) GC sweeps.
+struct InFlightEntry {
+    id: u64,
+    slot: u32,
+    table: u32,
+    thread: u32,
+    /// True once the watched table's arena slot was swept while `__index` was in flight.
+    swept: bool,
+}
+
+/// Constant-time slab for in-flight `__index` missing-read captures.
+///
+/// Live entries are stored densely in `entries` so GC sweeps visit only active misses, while
+/// `slots` maps each handle's stable slot number to its dense index (or next free slot).
+pub(crate) struct InFlightMisses {
+    entries: Vec<InFlightEntry>,
+    slots: Vec<u32>,
+    free_head: u32,
+    next_id: u64,
+    #[cfg(test)]
+    sweep_table_visits: usize,
+    #[cfg(test)]
+    sweep_thread_visits: usize,
+}
+
+impl Default for InFlightMisses {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            slots: Vec::new(),
+            free_head: NO_MISS_SLOT,
+            next_id: 0,
+            #[cfg(test)]
+            sweep_table_visits: 0,
+            #[cfg(test)]
+            sweep_thread_visits: 0,
+        }
+    }
+}
+
+impl InFlightMisses {
+    fn insert(&mut self, table: u32, thread: u32) -> (u32, std::num::NonZeroU64) {
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let id = std::num::NonZeroU64::new(self.next_id).expect("non-zero miss id");
+        let dense = self.entries.len() as u32;
+        let slot = if self.free_head != NO_MISS_SLOT {
+            let slot = self.free_head;
+            self.free_head = self.slots[slot as usize];
+            self.slots[slot as usize] = dense;
+            slot
+        } else {
+            debug_assert!(self.slots.len() < NO_MISS_SLOT as usize);
+            let slot = self.slots.len() as u32;
+            self.slots.push(dense);
+            slot
+        };
+        self.entries.push(InFlightEntry {
+            id: id.get(),
+            slot,
+            table,
+            thread,
+            swept: false,
+        });
+        (slot, id)
+    }
+
+    fn remove_dense(&mut self, dense: usize) -> InFlightEntry {
+        let removed = self.entries.swap_remove(dense);
+        if self.entries.is_empty() {
+            self.slots.clear();
+            self.free_head = NO_MISS_SLOT;
+        } else {
+            if let Some(moved) = self.entries.get(dense) {
+                self.slots[moved.slot as usize] = dense as u32;
+            }
+            self.slots[removed.slot as usize] = self.free_head;
+            self.free_head = removed.slot;
+        }
+        removed
+    }
+
+    fn remove(&mut self, slot: u32, id: u64) -> Option<bool> {
+        let dense = *self.slots.get(slot as usize)? as usize;
+        let entry = self.entries.get(dense)?;
+        if entry.id != id || entry.slot != slot {
+            return None;
+        }
+        Some(self.remove_dense(dense).swept)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.slots.clear();
+        self.free_head = NO_MISS_SLOT;
+    }
+
+    pub(super) fn mark_swept_tables(&mut self, tables: &[Table], epoch: u8) {
+        if self.entries.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.sweep_table_visits += self.entries.len();
+        }
+        for entry in &mut self.entries {
+            if !entry.swept {
+                entry.swept = tables
+                    .get(entry.table as usize)
+                    .is_none_or(|t| t.mark != epoch);
+            }
+        }
+    }
+
+    pub(super) fn prune_dead_threads(&mut self, threads: &[async_rt::Thread], epoch: u8) {
+        if self.entries.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.sweep_thread_visits += self.entries.len();
+        }
+        let mut i = 0;
+        while i < self.entries.len() {
+            let idx = self.entries[i].thread as usize;
+            let alive = idx == 0
+                || threads
+                    .get(idx)
+                    .is_some_and(|t| t.mark == epoch && t.status != async_rt::Status::Dead);
+            if alive {
+                i += 1;
+            } else {
+                self.remove_dense(i);
+            }
+        }
+    }
+
+    pub(super) fn shrink(&mut self) {
+        if self.entries.is_empty() {
+            self.slots.clear();
+            self.free_head = NO_MISS_SLOT;
+            if self.entries.capacity() > 64 {
+                self.entries.shrink_to_fit();
+            }
+            if self.slots.capacity() > 64 {
+                self.slots.shrink_to_fit();
+            }
+            return;
+        }
+        if self.entries.capacity() > self.entries.len().saturating_mul(4).max(64) {
+            self.entries.shrink_to_fit();
+        }
+        let needed = self
+            .entries
+            .iter()
+            .map(|e| e.slot as usize)
+            .max()
+            .map_or(0, |m| m + 1);
+        if self.slots.len() > needed.saturating_mul(4).max(64) {
+            self.slots.truncate(needed);
+            self.slots.fill(NO_MISS_SLOT);
+            for (dense, entry) in self.entries.iter().enumerate() {
+                self.slots[entry.slot as usize] = dense as u32;
+            }
+            self.free_head = NO_MISS_SLOT;
+            for s in (0..needed).rev() {
+                if self.slots[s] == NO_MISS_SLOT {
+                    self.slots[s] = self.free_head;
+                    self.free_head = s as u32;
+                }
+            }
+            self.slots.shrink_to_fit();
+        } else if self.slots.capacity() > self.slots.len().saturating_mul(4).max(64) {
+            self.slots.shrink_to_fit();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn any_swept(&self) -> bool {
+        self.entries.iter().any(|e| e.swept)
+    }
+
+    #[cfg(test)]
+    pub(super) fn any_live(&self) -> bool {
+        self.entries.iter().any(|e| !e.swept)
+    }
+
+    #[cfg(test)]
+    pub(super) fn sweep_visits(&self) -> (usize, usize) {
+        (self.sweep_table_visits, self.sweep_thread_visits)
+    }
 }
 
 pub struct Cold {
@@ -496,9 +709,8 @@ pub struct Cold {
     /// Optional missing-read observer and its watched tables (outside script resource accounting).
     pub(crate) table_reads: Option<Box<TableReads>>,
     table_reads_gen: u64,
-    /// In-flight `__index` missing-read captures: `(miss_id, table_idx, thread_idx, table_was_swept)`.
-    pub(crate) in_flight_misses: Vec<(u64, u32, u32, bool)>,
-    next_miss_id: u64,
+    /// In-flight `__index` missing-read captures.
+    pub(crate) in_flight_misses: InFlightMisses,
     /// Room for a string being built.
     scratch: Vec<u8>,
     pub args: Vec<Vec<u8>>,
@@ -720,8 +932,7 @@ impl Vm {
             sink: None,
             table_reads: None,
             table_reads_gen: 0,
-            in_flight_misses: Vec::new(),
-            next_miss_id: 0,
+            in_flight_misses: InFlightMisses::default(),
             scratch: Vec::new(),
             args: Vec::new(),
             constants: 0,
@@ -1345,36 +1556,35 @@ impl Vm {
         if watched.1 == 0 || !key.is_str() {
             return None;
         }
-        self.x.next_miss_id = self.x.next_miss_id.wrapping_add(1);
-        let id = self.x.next_miss_id;
-        self.x
-            .in_flight_misses
-            .push((id, watched.0, self.x.current, false));
+        let (slot, id) = self.x.in_flight_misses.insert(watched.0, self.x.current);
         Some(ObservedMiss {
             id,
+            slot,
             table: crate::host::TableId(Value::table(watched.0)),
             generation: watched.1,
-            key: self.str_bytes(key).to_vec(),
+            key,
         })
     }
 
+    /// Drops an in-flight observed-miss entry without notifying the observer (used on host-panic unwind).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn drop_observed_miss(&mut self, miss: ObservedMiss) {
+        let _ = self.x.in_flight_misses.remove(miss.slot, miss.id.get());
+    }
+
     /// Completes a previously captured missing-read report after its function `__index` returns or
-    /// raises. Removes the in-flight tracking entry; when `report` is true, notifies the currently
-    /// active observer if it still matches (including when replaced during `__index` on the same
-    /// live table, while rejecting tables whose slot was collected and recycled).
+    /// raises. Removes the in-flight tracking entry in O(1); when `report` is true, notifies the
+    /// currently active observer if it still matches (including when replaced during `__index` on
+    /// the same live table, while rejecting tables whose slot was collected and recycled).
     #[cold]
     #[inline(never)]
     pub(crate) fn finish_observed_miss(&mut self, miss: ObservedMiss, report: bool) {
-        let was_swept = if let Some(pos) = self
+        let was_swept = self
             .x
             .in_flight_misses
-            .iter()
-            .rposition(|entry| entry.0 == miss.id)
-        {
-            self.x.in_flight_misses.swap_remove(pos).3
-        } else {
-            false
-        };
+            .remove(miss.slot, miss.id.get())
+            .unwrap_or(false);
         if !report {
             return;
         }
@@ -1387,7 +1597,9 @@ impl Vm {
             !was_swept && reads.tables.contains(&miss.table.0)
         };
         if should_fire {
-            (reads.observer)(miss.table, &miss.key);
+            let mut scratch = [0; 8];
+            let bytes = self.bytes(miss.key, &mut scratch);
+            (reads.observer)(miss.table, bytes);
         }
     }
 

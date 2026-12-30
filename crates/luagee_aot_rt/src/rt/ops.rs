@@ -4,7 +4,7 @@ use super::error::{R, Site, Thrown};
 use super::num;
 use super::table::Entry;
 use super::value::{FALSE, NIL, TRUE, Value};
-use super::{GLOBALS, MathMode, Tm, Vm};
+use super::{GLOBALS, MathMode, ObservedMiss, Tm, Vm};
 use std::cmp::Ordering;
 
 /// Arithmetic on two operands.
@@ -49,6 +49,27 @@ impl Op {
 pub enum Step {
     Value(Value),
     Call(Value, [Value; 3], usize, Tm, (u32, u64)),
+}
+
+/// Restores `Vm::finish` state (rooted `__index` key slot, trace site, and pending observed-miss
+/// slab entry) on both normal return and Rust panic unwinding.
+struct FinishScope<'a> {
+    vm: &'a mut Vm,
+    prev_top: usize,
+    prev_here: Option<Site>,
+    miss: Option<ObservedMiss>,
+}
+
+impl Drop for FinishScope<'_> {
+    fn drop(&mut self) {
+        if let Some(prev_here) = self.prev_here.take() {
+            self.vm.unhandle(prev_here);
+        }
+        if let Some(miss) = self.miss.take() {
+            self.vm.drop_observed_miss(miss);
+        }
+        self.vm.top = self.prev_top;
+    }
 }
 
 /// How deep a chain of `__index` or `__newindex` tables may go.
@@ -493,14 +514,31 @@ impl Vm {
         match step {
             Step::Value(value) => Ok(value),
             Step::Call(handler, args, n, event, watched) => {
+                let prev_top = self.top;
+                if event == Tm::Index {
+                    if let Err(e) = self.reserve(1) {
+                        self.observe_miss_direct(watched, args[1]);
+                        return Err(e);
+                    }
+                    self.stack[prev_top] = args[1];
+                    self.top = prev_top + 1;
+                }
                 let miss = self.capture_observed_miss(watched, args[1]);
                 let prev_here = self.handles(event, site);
-                let result = self.nested_quick(handler, &args[..n]);
-                self.unhandle(prev_here);
-                let result = result.map_err(|e| self.at(e, &site.of_event(event)));
-                if let Some(miss) = miss {
+                let mut scope = FinishScope {
+                    vm: self,
+                    prev_top,
+                    prev_here: Some(prev_here),
+                    miss,
+                };
+                let result = scope.vm.nested_quick(handler, &args[..n]);
+                if let Some(prev_here) = scope.prev_here.take() {
+                    scope.vm.unhandle(prev_here);
+                }
+                let result = result.map_err(|e| scope.vm.at(e, &site.of_event(event)));
+                if let Some(miss) = scope.miss.take() {
                     let report = !matches!(result, Ok(value) if value != NIL);
-                    self.finish_observed_miss(miss, report);
+                    scope.vm.finish_observed_miss(miss, report);
                 }
                 result
             }

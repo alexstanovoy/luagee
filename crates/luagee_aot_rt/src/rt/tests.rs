@@ -1,12 +1,14 @@
 //! What no program can show for sure: how the state looks after memory ran out in the middle of something.
 
+use std::sync::{Arc, Mutex};
+
 use luagee_core::wire::{TAG_STR, TAG_TABLE, encode_u124};
 use luagee_core::{Limit, Limits};
 
 use super::async_rt::Status;
 use super::gc::Observers;
 use super::value::NIL;
-use super::{HOLLOW, Site, TableEntry, Thrown, Tm, UserData, Value, Vm, lib};
+use super::{GLOBALS, HOLLOW, Site, TableEntry, TableReads, Thrown, Tm, UserData, Value, Vm, lib};
 
 /// A state that may hold so many bytes more than it does.
 fn with_room(room: isize) -> Vm {
@@ -925,4 +927,315 @@ fn plain_find_admits_eight_bytes_per_needle_byte() {
     assert!(vm.memory_left() >= needle_len * 8);
     assert_eq!(vm.find_plain(hay, needle, 0), Ok(Some(512)));
     assert_eq!(vm.find_plain_bytes(hay, &needle_bytes, 0), Ok(Some(512)));
+}
+
+// --- observed missing reads ----------------------------------------------------------------------------------
+
+#[test]
+fn index_metamethod_roots_key_on_stack_regardless_of_observer() {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    static PEAK_HELD: AtomicIsize = AtomicIsize::new(0);
+
+    fn collect_inside_index(vm: &mut Vm, _: Value, a: super::Args) -> super::R<usize> {
+        // Clear the parameter slot so only `Vm::finish`'s dedicated stack slot roots the key.
+        vm.stack[a.base + 1] = NIL;
+        vm.collect(&[])?;
+        vm.set_stress(true);
+        vm.collect(&[])?;
+        PEAK_HELD.store(vm.held(), Ordering::SeqCst);
+        vm.set_stress(false);
+        vm.ret(a, &[NIL])
+    }
+
+    let run_once = |observe: bool| -> (isize, isize, Vec<Vec<u8>>) {
+        let told: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let mut vm = Vm::new(&HOLLOW, 0);
+        let mt = vm.new_table(0);
+        let handler = vm.new_func(super::Func::new(
+            collect_inside_index,
+            super::spill,
+            super::NATIVE + 1,
+        ));
+        vm.put(mt, Tm::Index.name(), handler).expect("set __index");
+        vm.set_meta(GLOBALS, mt);
+        if observe {
+            let observer = Arc::clone(&told);
+            vm.x.table_reads = Some(Box::new(TableReads {
+                tables: vec![GLOBALS],
+                generation: 1,
+                observer: Arc::new(move |_, key| {
+                    observer.lock().expect("no panic").push(key.to_vec());
+                }),
+            }));
+        }
+        vm.collect(&[]).expect("baseline collect");
+        let before = vm.held();
+        let long_key = vm.str(&[b'k'; 100_000]);
+        PEAK_HELD.store(0, Ordering::SeqCst);
+        assert_eq!(vm.index(GLOBALS, long_key, &LINE), Ok(NIL));
+        let peak = PEAK_HELD.load(Ordering::SeqCst);
+        assert!(peak >= before + 100_000, "stack slot must root key");
+        vm.collect(&[]).expect("collect after finish");
+        let after = vm.held();
+        assert_eq!(after, vm.measure());
+        assert!(
+            after < before + 100_000,
+            "key must be released after finish"
+        );
+        let reports = std::mem::take(&mut *told.lock().expect("no panic"));
+        (peak - before, after - before, reports)
+    };
+
+    let (peak_plain, after_plain, reports_plain) = run_once(false);
+    let (peak_obs, after_obs, reports_obs) = run_once(true);
+    assert_eq!(peak_obs, peak_plain, "observer must not change live roots");
+    assert_eq!(
+        after_obs, after_plain,
+        "observer must not change post-GC memory"
+    );
+    assert!(reports_plain.is_empty());
+    assert_eq!(reports_obs, [vec![b'k'; 100_000]]);
+}
+
+#[test]
+fn index_metamethod_unwind_pops_stack_slot_and_drops_slab_entry() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn panic_inside_index(_: &mut Vm, _: Value, _: super::Args) -> super::R<usize> {
+        panic!("intentional panic inside __index");
+    }
+
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let mt = vm.new_table(0);
+    let panicker = vm.new_func(super::Func::new(
+        panic_inside_index,
+        super::spill,
+        super::NATIVE + 1,
+    ));
+    vm.put(mt, Tm::Index.name(), panicker).expect("set __index");
+    vm.set_meta(GLOBALS, mt);
+    vm.set_table_reads(&[crate::host::TableId(GLOBALS)], Some(Arc::new(|_, _| {})));
+    vm.collect(&[]).expect("baseline");
+    let before = vm.held();
+    let top_before = vm.top;
+    let key = vm.str(&[b'p'; 100_000]);
+    let unwound = catch_unwind(AssertUnwindSafe(|| vm.index(GLOBALS, key, &LINE)));
+    assert!(unwound.is_err(), "panic must unwind through Vm::finish");
+    assert_eq!(
+        vm.top, top_before,
+        "key stack slot must be popped on unwind"
+    );
+    assert!(
+        vm.x.in_flight_misses.is_empty(),
+        "in-flight slab entry must be dropped on unwind"
+    );
+    vm.collect(&[]).expect("collect after unwind");
+    assert!(
+        vm.held() < before + 100_000,
+        "unwound key must be collected with zero leak"
+    );
+    assert_eq!(vm.held(), vm.measure());
+}
+
+#[test]
+fn observed_read_sweep_clears_dead_tables_and_handles_trimmed_arena() {
+    let told: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let mut vm = Vm::new(&HOLLOW, 0);
+    for _ in 0..512 {
+        let _ = vm.new_table(0);
+    }
+    let tail = vm.new_table(0);
+    let tail_idx = tail.at();
+    let observer = Arc::clone(&told);
+    vm.set_table_reads(
+        &[crate::host::TableId(GLOBALS), crate::host::TableId(tail)],
+        Some(Arc::new(move |_, key| {
+            observer.lock().expect("no panic").push(key.to_vec());
+        })),
+    );
+    let k_dead = vm.str(b"dead_table_key");
+    let k_live = vm.str(b"live_table_key");
+    let dead_miss = vm
+        .capture_observed_miss(vm.missing_namespace(tail), k_dead)
+        .expect("dead watched");
+    let live_miss = vm
+        .capture_observed_miss(vm.missing_namespace(GLOBALS), k_live)
+        .expect("live watched");
+
+    // Collect without rooting `tail` (keeping keys rooted as `Vm::finish` does) and trim arena.
+    vm.collect(&[k_dead, k_live]).expect("first collect");
+    vm.give_back();
+    assert!(vm.tables.len() <= tail_idx, "tail table slot was trimmed");
+    assert_eq!(
+        vm.x.table_reads.as_ref().expect("reads").tables,
+        vec![GLOBALS]
+    );
+    assert!(vm.x.in_flight_misses.any_swept());
+    assert!(vm.x.in_flight_misses.any_live());
+
+    // A second collection while `tail_idx >= vm.tables.len()` must never panic out of bounds.
+    vm.collect(&[k_dead, k_live])
+        .expect("second collect after trim");
+
+    // Replace observer watching `GLOBALS` only: swept miss must not fire; live miss must fire.
+    let observer2 = Arc::clone(&told);
+    vm.set_table_reads(
+        &[crate::host::TableId(GLOBALS)],
+        Some(Arc::new(move |_, key| {
+            observer2.lock().expect("no panic").push(key.to_vec());
+        })),
+    );
+    vm.finish_observed_miss(dead_miss, true);
+    vm.finish_observed_miss(live_miss, true);
+    assert_eq!(
+        *told.lock().expect("no panic"),
+        [b"live_table_key".to_vec()]
+    );
+    assert!(vm.x.in_flight_misses.is_empty());
+}
+
+#[test]
+fn observed_read_slab_rejects_stale_handles_and_compacts() {
+    let told: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let mut vm = Vm::new(&HOLLOW, 0);
+    let observer = Arc::clone(&told);
+    vm.set_table_reads(
+        &[crate::host::TableId(GLOBALS)],
+        Some(Arc::new(move |_, key| {
+            observer.lock().expect("no panic").push(key.to_vec());
+        })),
+    );
+    let watched = vm.missing_namespace(GLOBALS);
+    let key = vm.str(b"k");
+
+    // 1. Oldest-first completion of 10,000 misses exercises swap_remove dense/sparse fixups.
+    let count = 10_000usize;
+    let mut misses = Vec::with_capacity(count);
+    for _ in 0..count {
+        misses.push(vm.capture_observed_miss(watched, key).expect("capture"));
+    }
+    assert_eq!(vm.x.in_flight_misses.len(), count);
+    for miss in misses {
+        vm.finish_observed_miss(miss, false);
+    }
+    assert!(vm.x.in_flight_misses.is_empty());
+
+    // 2. Clearing the slab + slot reuse must never misidentify stale handles.
+    let k_parked = vm.str(b"parked_key");
+    let k_fresh = vm.str(b"fresh_key");
+    let parked_miss = vm.capture_observed_miss(watched, k_parked).expect("parked");
+    vm.x.in_flight_misses.clear();
+    let fresh_miss = vm.capture_observed_miss(watched, k_fresh).expect("fresh");
+    assert_eq!(vm.x.in_flight_misses.len(), 1);
+
+    // Finishing the stale parked handle must still report its key without removing `fresh_miss`.
+    vm.finish_observed_miss(parked_miss, true);
+    assert_eq!(
+        vm.x.in_flight_misses.len(),
+        1,
+        "stale handle must not remove newly allocated occupant of reused slot"
+    );
+    vm.finish_observed_miss(fresh_miss, true);
+    assert!(vm.x.in_flight_misses.is_empty());
+    assert_eq!(
+        *told.lock().expect("no panic"),
+        [b"parked_key".to_vec(), b"fresh_key".to_vec()]
+    );
+
+    // 3. Shrinking a mostly-vacant sparse slab preserves live slot indices cleanly.
+    let mut sparse = Vec::with_capacity(2_000);
+    for _ in 0..2_000 {
+        sparse.push(vm.capture_observed_miss(watched, k_fresh).expect("sparse"));
+    }
+    let keep = sparse.remove(0);
+    for m in sparse {
+        vm.finish_observed_miss(m, false);
+    }
+    assert_eq!(vm.x.in_flight_misses.len(), 1);
+    vm.give_back();
+    let reused = vm.capture_observed_miss(watched, k_parked).expect("reused");
+    assert_eq!(vm.x.in_flight_misses.len(), 2);
+    vm.finish_observed_miss(keep, false);
+    vm.finish_observed_miss(reused, false);
+    assert!(vm.x.in_flight_misses.is_empty());
+}
+
+#[test]
+fn observed_read_table_sweep_work_is_linear_in_active_misses() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    vm.set_table_reads(&[crate::host::TableId(GLOBALS)], Some(Arc::new(|_, _| {})));
+    let watched = vm.missing_namespace(GLOBALS);
+    let key = vm.str(b"sweep_key");
+
+    // 2,000 active misses + 10,000 dead tables -> 1 linear pass of 2,000 (never 20,000,000).
+    let open_misses = 2_000usize;
+    let mut misses = Vec::with_capacity(open_misses);
+    for _ in 0..open_misses {
+        misses.push(vm.capture_observed_miss(watched, key).expect("miss"));
+    }
+    for _ in 0..10_000 {
+        let _ = vm.new_table(0);
+    }
+    let (tv0, thv0) = vm.x.in_flight_misses.sweep_visits();
+    vm.collect(&[key]).expect("collect dead tables");
+    let (tv1, thv1) = vm.x.in_flight_misses.sweep_visits();
+    assert_eq!(tv1 - tv0, open_misses, "table sweep must be O(active)");
+    assert_eq!(thv1 - thv0, open_misses, "thread sweep must be O(active)");
+    for m in misses {
+        vm.finish_observed_miss(m, false);
+    }
+    assert!(vm.x.in_flight_misses.is_empty());
+}
+
+#[test]
+fn observed_read_dead_thread_sweep_work_is_linear_in_active_misses() {
+    let mut vm = Vm::new(&HOLLOW, 0);
+    vm.set_table_reads(&[crate::host::TableId(GLOBALS)], Some(Arc::new(|_, _| {})));
+    let watched = vm.missing_namespace(GLOBALS);
+    let key = vm.str(b"sweep_key");
+
+    // 4,000 dead coroutines + 100 live coroutines -> 1 linear pass of 4,100 (never O(dead * open)).
+    let (dead_cos, live_cos) = (4_000usize, 100usize);
+    let mut live_roots = Vec::with_capacity(live_cos + 1);
+    live_roots.push(key);
+    let mut live_misses = Vec::with_capacity(live_cos);
+    let prev = vm.x.current;
+    for i in 0..(dead_cos + live_cos) {
+        let co = vm.new_thread(function("_G", "type")).expect("coroutine");
+        vm.x.current = co.at() as u32;
+        let miss = vm.capture_observed_miss(watched, key).expect("co miss");
+        if i < live_cos {
+            live_roots.push(co);
+            live_misses.push(miss);
+        }
+    }
+    vm.x.current = prev;
+
+    let (tv0, thv0) = vm.x.in_flight_misses.sweep_visits();
+    vm.collect(&live_roots).expect("collect dead coroutines");
+    let (tv1, thv1) = vm.x.in_flight_misses.sweep_visits();
+    assert_eq!(tv1 - tv0, dead_cos + live_cos, "table sweep must be linear");
+    assert_eq!(
+        thv1 - thv0,
+        dead_cos + live_cos,
+        "dead-thread pruning must visit each active miss once, not once per dead thread"
+    );
+    assert_eq!(vm.x.in_flight_misses.len(), live_cos);
+
+    // Subsequent collection visits only the 100 surviving misses, never the 4,000 freed slots.
+    let (tv2, thv2) = vm.x.in_flight_misses.sweep_visits();
+    vm.collect(&live_roots).expect("collect surviving");
+    let (tv3, thv3) = vm.x.in_flight_misses.sweep_visits();
+    assert_eq!(tv3 - tv2, live_cos, "vacant slab slots must not be scanned");
+    assert_eq!(
+        thv3 - thv2,
+        live_cos,
+        "vacant slab slots must not be scanned"
+    );
+
+    for m in live_misses {
+        vm.finish_observed_miss(m, false);
+    }
+    assert!(vm.x.in_flight_misses.is_empty());
 }

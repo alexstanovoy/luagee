@@ -230,7 +230,6 @@ impl Drop for BudgetScope<'_> {
                 self.vm.x.retired = true;
             }
             self.vm.x.hosting = 0;
-            self.vm.x.in_flight_misses.clear();
             self.vm.forget_error();
             self.vm.trace_end();
             self.vm.fuel.fill(rt::ENDLESS);

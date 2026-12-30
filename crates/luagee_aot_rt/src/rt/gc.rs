@@ -982,22 +982,20 @@ impl Vm {
             ..
         } = &mut *self.x;
         *texts = crate::host::Texts::default();
+        if let Some(reads) = table_reads.as_deref_mut()
+            && !reads.tables.is_empty()
+        {
+            reads
+                .tables
+                .retain(|v| self.tables.get(v.at()).is_some_and(|t| t.mark == epoch));
+        }
+        in_flight_misses.mark_swept_tables(&self.tables, epoch);
         // A table made once keeps its index; what it held is gone with it.
         let mut lasting = lasting;
         for (i, t) in self.tables[..*tables].iter_mut().enumerate() {
             if t.mark != epoch {
                 if t.has_custom_order() {
                     let _ = orders.remove(i);
-                }
-                if let Some(reads) = table_reads.as_deref_mut()
-                    && !reads.tables.is_empty()
-                {
-                    reads.tables.retain(|v| v.at() != i);
-                }
-                for entry in in_flight_misses.iter_mut() {
-                    if entry.1 == i as u32 {
-                        entry.3 = true;
-                    }
                 }
                 *t = Table::new(0);
             }
@@ -1015,16 +1013,6 @@ impl Vm {
             }
             if t.has_custom_order() {
                 let _ = orders.remove(i);
-            }
-            if let Some(reads) = table_reads.as_deref_mut()
-                && !reads.tables.is_empty()
-            {
-                reads.tables.retain(|v| v.at() != i);
-            }
-            for entry in in_flight_misses.iter_mut() {
-                if entry.1 == i as u32 {
-                    entry.3 = true;
-                }
             }
             // A small array's storage serves the next table made here, for nothing.
             if t.arr.capacity() > kept {
@@ -1097,15 +1085,13 @@ impl Vm {
             }
             thread.release();
             loads.leave(i as u32);
-            if !in_flight_misses.is_empty() {
-                in_flight_misses.retain(|entry| entry.2 != i as u32);
-            }
             if let Some(trace) = traces.get_mut(i) {
                 *trace = super::trace::Trace::default();
             }
             thread.mark = FREE;
             Found::Dead(0)
         });
+        in_flight_misses.prune_dead_threads(threads, epoch);
         if *stress {
             for (places, len) in [
                 (&mut free.strs, self.strs.len()),
@@ -1153,11 +1139,13 @@ impl Vm {
             interner,
             orders,
             waitlist,
+            in_flight_misses,
             ..
         } = &mut *self.x;
         (*spare, *stacks, *scratch) = (Spare::default(), Vec::new(), Vec::new());
         orders.shrink();
         waitlist.release();
+        in_flight_misses.shrink();
         let link = |t: &mut Table, next| t.meta = next;
         free.tables
             .trim(&mut self.tables, *tables, |_, t| t.mark == FREE, link);
