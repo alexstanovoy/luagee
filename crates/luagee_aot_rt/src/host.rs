@@ -2342,3 +2342,7 @@ mod tests {
         assert!(lua.tick_fuel_left() < 50_000);
     }
 }
+
+#[cfg(test)]
+#[path = "tests_host_panic.rs"]
+mod tests_host_panic;

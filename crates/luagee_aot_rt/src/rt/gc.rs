@@ -448,6 +448,21 @@ pub(super) enum Observers {
     Expected,
 }
 
+/// Restores [`Vm::run_finalizers`] state on every exit path, including host-panic unwinds.
+struct FinalizerScope<'a> {
+    vm: &'a mut Vm,
+    trust: super::call::Trust,
+    base: usize,
+}
+
+impl Drop for FinalizerScope<'_> {
+    fn drop(&mut self) {
+        self.vm.x.finalizing -= 1;
+        self.vm.x.trust = self.trust;
+        self.vm.top = self.base;
+    }
+}
+
 impl Vm {
     /// Collects once enough was allocated since the last time. `live` is what the polling code still needs. A finalizer
     /// can fail, and more can be alive than the limit on memory allows.
@@ -910,20 +925,21 @@ impl Vm {
         self.top += live.len();
         self.x.finalizing += 1;
         let trust = std::mem::take(&mut self.x.trust);
-        let outcome = loop {
-            match self.x.condemned.front().copied() {
+        let scope = FinalizerScope {
+            vm: self,
+            trust,
+            base,
+        };
+        loop {
+            match scope.vm.x.condemned.front().copied() {
                 None => break Ok(()),
-                Some(user) => match self.finalize(user, openly) {
+                Some(user) => match scope.vm.finalize(user, openly) {
                     Ok(true) => {}
                     Ok(false) => break Ok(()),
                     Err(thrown) => break Err(thrown),
                 },
             }
-        };
-        self.x.finalizing -= 1;
-        self.x.trust = trust;
-        self.top = base;
-        outcome
+        }
     }
 
     /// Runs the finalizer of the first in the queue; false if it has to wait.
