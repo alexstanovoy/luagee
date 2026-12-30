@@ -1367,3 +1367,71 @@ fn many_functions_with_shared_callers_open_within_memory_limits() {
         assert_eq!(ended.printed, expected.printed);
     }
 }
+
+/// A function with a large constant-data table evaluates cleanly near `Limits::memory` using its
+/// exact decoded unit size (avoiding false OOM from over-estimating encoded bytes), while real
+/// memory pressure past the limit still fails with `out of memory`.
+#[test]
+fn large_constant_data_function_evaluates_near_memory_limit_without_false_oom() {
+    const N: usize = 4_000;
+    let items: String = (1..=N).map(|i| format!("{i}.125 + scale, ")).collect();
+    let base = format!(
+        "scale = 1\n\
+         function big_data()\n\
+           local t = {{ {items} }}\n\
+           return #t, t[1], t[{N}]\n\
+         end\n\
+         local function run(code) return assert(loadstring(code .. ' --' .. tostring(1)))() end\n\
+         run('scale = 2')\n"
+    );
+    let fill =
+        "local hold = {}\nfor i = 1, 820 do hold[i] = ('z'):rep(990) .. i end\ncollectgarbage()\n";
+    let room = named("big_data_room", format!("{base}print(big_data())\n"));
+    let prefix_only = named("big_data_prefix", format!("{base}{fill}print(#hold)\n"));
+    let tight = named(
+        "big_data_tight",
+        format!("{base}{fill}print(big_data(), #hold)\n"),
+    );
+    let programs = [room, prefix_only, tight];
+    let batch = Batch::build("own_unit_exact_size", &programs, &Options::default());
+    let expected = programs[0].interpret();
+    assert_eq!(expected.error, None);
+
+    // 1 MiB holds the VM, watched facts, exact decoded unit (~500 KiB), and table, whereas the
+    // old `256 + code.len() * 64` heuristic demanded > 5 MiB and falsely OOM'd.
+    let (ended_room, explained) = batch.run_saying(
+        &programs[0],
+        &[
+            ("LUAGEE_AOT_MEMORY", "1048576"),
+            ("LUAGEE_AOT_EXPLAIN", "1"),
+        ],
+    );
+    assert_eq!(
+        ended_room.error,
+        None,
+        "{}",
+        told(&programs[0], &ended_room)
+    );
+    assert_eq!(ended_room.printed, expected.printed);
+    assert!(
+        explained.contains("runs in the evaluator") || explained.contains("run in the evaluator"),
+        "expected big_data to deopt into the evaluator, got: {explained:?}"
+    );
+
+    // The 820 pinned strings fit inside 1 MiB on their own, but decoding `big_data` pushes past
+    // the 1 MiB cap and must still enforce Limits::memory.
+    let ended_prefix = batch.run(&programs[1], &[("LUAGEE_AOT_MEMORY", "1048576")]);
+    assert_eq!(
+        ended_prefix.error,
+        None,
+        "{}",
+        told(&programs[1], &ended_prefix)
+    );
+    let ended_tight = batch.run(&programs[2], &[("LUAGEE_AOT_MEMORY", "1048576")]);
+    assert_eq!(
+        ended_tight.error.as_deref(),
+        Some("out of memory"),
+        "{}",
+        told(&programs[2], &ended_tight)
+    );
+}

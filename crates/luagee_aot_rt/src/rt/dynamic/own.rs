@@ -24,7 +24,7 @@ use super::super::{SLOTS, Vm};
 use super::PLACE;
 #[cfg(feature = "open")]
 use super::unit::Function;
-use super::unit::{Capture, Form, Made, Op, Other, Part, Unit, Want, Whose};
+use super::unit::{Capture, FUNCTION, Form, MADE, Made, Op, Other, Part, UNIT, Unit, Want, Whose};
 
 /// A function as the compiler hands it over.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -36,6 +36,34 @@ pub struct Code {
     pub constants: Vec<Value>,
     pub made: Vec<Made>,
     pub forms: Vec<Form>,
+}
+
+impl Code {
+    /// The exact decoded [`Unit::size`] of this function, identical on every platform.
+    pub fn unit_size(&self) -> usize {
+        let made: usize = self
+            .made
+            .iter()
+            .map(|made| {
+                MADE.saturating_add(made.held.len().saturating_mul(size_of::<Capture>()))
+                    .saturating_add(made.others.len().saturating_mul(size_of::<Other>()))
+            })
+            .sum();
+        let forms: usize = self
+            .forms
+            .iter()
+            .map(|form| MADE.saturating_add(form.parts.len().saturating_mul(size_of::<Part>())))
+            .sum();
+        UNIT.saturating_add(FUNCTION)
+            .saturating_add(self.constants.len().saturating_mul(size_of::<Value>()))
+            .saturating_add(
+                self.ops
+                    .len()
+                    .saturating_mul(size_of::<Op>() + size_of::<Site>()),
+            )
+            .saturating_add(made)
+            .saturating_add(forms)
+    }
 }
 
 /// The program's own units, as far as they were needed.
@@ -53,12 +81,6 @@ impl Own {
         self.starts.capacity() * size_of::<u32>() + self.units.capacity() * PLACE + self.read
     }
 }
-
-/// So many bytes a unit takes at most for each character it is written in, and besides.
-#[cfg(feature = "open")]
-const READ: usize = 64;
-#[cfg(feature = "open")]
-const LEAST: usize = 256;
 
 #[cfg(feature = "open")]
 impl Vm {
@@ -92,9 +114,11 @@ impl Vm {
             .get(f + 1)
             .map_or(watched.code.len(), |end| *end as usize);
         let code = &watched.code[starts[f] as usize..end];
-        self.admit(LEAST + code.len() * READ)?;
+        let size = encoded_size(code);
+        self.admit(size)?;
         let proto = &program.protos[f];
         let unit = unit(read(code), watched.texts, (proto.line, proto.end_line));
+        debug_assert_eq!(unit.size(), size, "the compiler counted all of it");
         self.x.loads.own.read += unit.size();
         self.count_aside(unit.size() as isize);
         let unit = Shared::new(unit);
@@ -263,6 +287,7 @@ fn starts(code: &'static [u8]) -> Vec<u32> {
 
 fn write(code: &Code) -> Vec<u8> {
     let mut out = Writer::default();
+    out.number(code.unit_size());
     out.number(code.params as usize * 2 + usize::from(code.vararg));
     out.number(code.constants.len());
     code.constants
@@ -291,35 +316,55 @@ fn write(code: &Code) -> Vec<u8> {
     out.done()
 }
 
+/// The exact decoded [`Unit::size`] stored at the start of an encoded own function.
+#[cfg(any(feature = "open", test))]
+fn encoded_size(code: &'static [u8]) -> usize {
+    Reader::new(code).number()
+}
+
 #[cfg(any(feature = "open", test))]
 fn read(code: &'static [u8]) -> Code {
     let from = &mut Reader::new(code);
+    let _size = from.number();
     let params = from.number() as u32;
-    let mut code = Code {
-        params: params / 2,
-        vararg: params % 2 == 1,
-        ..Code::default()
-    };
-    code.constants
-        .extend((0..from.number()).map(|_| read_value(from)));
-    code.made
-        .extend((0..from.number()).map(|_| read_made(from)));
-    code.forms
-        .extend((0..from.number()).map(|_| read_form(from)));
+    let constants_len = from.number().min(from.left());
+    let mut constants = Vec::with_capacity(constants_len);
+    for _ in 0..constants_len {
+        constants.push(read_value(from));
+    }
+    let made_len = from.number().min(from.left());
+    let mut made = Vec::with_capacity(made_len);
+    for _ in 0..made_len {
+        made.push(read_made(from));
+    }
+    let forms_len = from.number().min(from.left());
+    let mut forms = Vec::with_capacity(forms_len);
+    for _ in 0..forms_len {
+        forms.push(read_form(from));
+    }
     let mut last = Site {
         chunk: from.number() as u32,
         ..Site::default()
     };
-    for _ in 0..from.number() {
+    let ops_len = from.number().min(from.left());
+    let mut ops = Vec::with_capacity(ops_len);
+    for _ in 0..ops_len {
         let op = read_op(from);
         let site = if fails(op) {
             read_site(from, &mut last)
         } else {
             Site::default()
         };
-        code.ops.push((op, site));
+        ops.push((op, site));
     }
-    code
+    Code {
+        params: params / 2,
+        vararg: params % 2 == 1,
+        ops,
+        constants,
+        made,
+        forms,
+    }
 }
 
 /// Most places are on the line of the last one or the next, and have at most one name: they take a character or two.
@@ -442,16 +487,22 @@ fn write_made(out: &mut Writer, made: &Made) {
 
 #[cfg(any(feature = "open", test))]
 fn read_made(from: &mut Reader) -> Made {
+    let function = from.number() as u32;
+    let index = read_option(from);
+    let held_len = from.number().min(from.left());
+    let held = (0..held_len).map(|_| read_capture(from)).collect();
+    let others_len = from.number().min(from.left());
+    let others = (0..others_len)
+        .map(|_| match from.number() {
+            0 => Other::Static(read_capture(from)),
+            _ => Other::Known(read_capture(from), read_value(from)),
+        })
+        .collect();
     Made {
-        function: from.number() as u32,
-        index: read_option(from),
-        held: (0..from.number()).map(|_| read_capture(from)).collect(),
-        others: (0..from.number())
-            .map(|_| match from.number() {
-                0 => Other::Static(read_capture(from)),
-                _ => Other::Known(read_capture(from), read_value(from)),
-            })
-            .collect(),
+        function,
+        index,
+        held,
+        others,
     }
 }
 
@@ -476,7 +527,8 @@ fn write_form(out: &mut Writer, form: &Form) {
 fn read_form(from: &mut Reader) -> Form {
     let (number, index) = (from.number() as u32, read_option(from));
     let (whole, keys, flags) = (from.number() as u32, from.number() as u32, from.number());
-    let (count, mut parts) = (from.number(), Vec::new());
+    let count = from.number();
+    let mut parts = Vec::with_capacity(count.min(from.left()));
     while parts.len() < count {
         let run = from.number();
         let part = if run % 2 == 1 {
@@ -813,10 +865,54 @@ mod tests {
         assert!(written.iter().all(u8::is_ascii_graphic));
         let written: &'static [u8] = written.leak();
         let starts = starts(written);
-        assert_eq!(
-            read(&written[starts[0] as usize..starts[1] as usize]),
-            empty
+        let slice0 = &written[starts[0] as usize..starts[1] as usize];
+        let slice1 = &written[starts[1] as usize..];
+        assert_eq!(encoded_size(slice0), empty.unit_size());
+        assert_eq!(encoded_size(slice1), code.unit_size());
+        let decoded0 = read(slice0);
+        let decoded1 = read(slice1);
+        assert_eq!(decoded0, empty);
+        assert_eq!(decoded1, code);
+        #[cfg(feature = "open")]
+        {
+            assert_eq!(unit(decoded0, 0, (1, 1)).size(), encoded_size(slice0));
+            assert_eq!(unit(decoded1, 0, (1, 10)).size(), encoded_size(slice1));
+        }
+    }
+
+    #[test]
+    fn encoded_unit_size_matches_actual_unit_size_for_large_constant_data() {
+        const N: usize = 4_000;
+        let ops: Vec<(Op, Site)> = (0..N)
+            .map(|i| (Op::Constant(Value::num(i as f64 + 0.125)), Site::default()))
+            .collect();
+        let code = Code {
+            params: 0,
+            vararg: false,
+            ops,
+            constants: (0..N).map(|i| Value::num(i as f64 + 0.25)).collect(),
+            made: Vec::new(),
+            forms: vec![Form {
+                number: 1,
+                index: None,
+                whole: N as u32,
+                keys: 0,
+                data: true,
+                parts: vec![Part::Item; N].into(),
+                open: false,
+            }],
+        };
+        let written: &'static [u8] = write_all(std::slice::from_ref(&code)).leak();
+        let starts = starts(written);
+        let slice = &written[starts[0] as usize..];
+        let exact = encoded_size(slice);
+        assert_eq!(exact, code.unit_size());
+        assert!(
+            exact * 10 < 256 + slice.len() * 64,
+            "exact decoded size ({exact}) should avoid huge over-admission from encoded length ({})",
+            slice.len()
         );
-        assert_eq!(read(&written[starts[1] as usize..]), code);
+        #[cfg(feature = "open")]
+        assert_eq!(unit(read(slice), 0, (1, 100)).size(), exact);
     }
 }

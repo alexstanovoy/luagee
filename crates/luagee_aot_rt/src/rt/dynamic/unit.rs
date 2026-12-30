@@ -214,15 +214,21 @@ pub struct Unit {
 /// What a text takes besides its bytes, and a function besides its instructions: the same on every platform.
 #[cfg(feature = "open")]
 const TEXT: usize = 16;
-#[cfg(feature = "open")]
-const FUNCTION: usize = 64;
+pub(super) const FUNCTION: usize = 64;
 /// And one of either kind of what a function makes.
-#[cfg(feature = "open")]
-const MADE: usize = 48;
+pub(super) const MADE: usize = 48;
 
 /// What the unit itself takes, where it is shared.
-#[cfg(feature = "open")]
-const UNIT: usize = 112;
+pub(super) const UNIT: usize = 112;
+
+const _: () = {
+    assert!(size_of::<Value>() == 8);
+    assert!(size_of::<Op>() == 16);
+    assert!(size_of::<Site>() == 16);
+    assert!(size_of::<Capture>() == 8);
+    assert!(size_of::<Other>() == 16);
+    assert!(size_of::<Part>() == 1);
+};
 
 #[cfg(all(target_pointer_width = "64", feature = "open"))]
 const _: () = {
@@ -230,7 +236,6 @@ const _: () = {
     assert!(size_of::<Function>() == FUNCTION);
     assert!(size_of::<Made>() <= MADE);
     assert!(size_of::<Form>() <= MADE);
-    assert!(size_of::<Op>() == 16);
     assert!(size_of::<Unit>() + 2 * size_of::<usize>() == UNIT);
 };
 
