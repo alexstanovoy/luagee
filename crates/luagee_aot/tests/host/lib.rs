@@ -1511,6 +1511,63 @@ mod loading {
     }
 
     #[test]
+    fn loading_a_multiline_long_string_stays_within_the_memory_limit() {
+        const N: usize = 1 << 20;
+        let mut src = Vec::with_capacity(N + 16);
+        src.extend_from_slice(b"return [[\n");
+        src.resize(src.len() + N, b'\n');
+        src.extend_from_slice(b"]]");
+
+        // 1. Direct `Lua::load` of 1 MiB of newlines inside `[[...]]` stays within a 2 MiB memory limit.
+        let cap_2m = 2 << 20;
+        let lim_2m = limits()
+            .with_memory(cap_2m)
+            .with_module_size(2 << 20)
+            .with_scripts_size(4 << 20)
+            .with_string_length(2 << 20);
+        on_its_stack(lim_2m, || {
+            let mut world = World::open(lim_2m, HASHES[0]);
+            let chunk = world.lua.load("newlines", &src).expect("load 1 MiB multiline string");
+            assert!(world.lua.memory() <= cap_2m, "memory={}", world.lua.memory());
+            let out = world.lua.call(chunk, &[]).expect("run multiline string");
+            assert_eq!(world.lua.bytes(out[0]).expect("bytes").len(), N);
+        });
+
+        // 2. A tighter 512 KiB memory cap rejects the 1 MiB multiline string with `Limit::Memory`.
+        let lim_tight = limits()
+            .with_memory(512 << 10)
+            .with_module_size(2 << 20)
+            .with_scripts_size(4 << 20)
+            .with_string_length(2 << 20);
+        on_its_stack(lim_tight, || {
+            let mut world = World::open(lim_tight, HASHES[0]);
+            assert_eq!(
+                world.lua.load("newlines_tight", &src),
+                Err(Error::Limit(Limit::Memory))
+            );
+        });
+
+        // 3. `loadstring` on 1 MB of newlines inside `[[...]]` stays within a 4 MiB memory limit.
+        let cap_4m = 4 << 20;
+        let lim_4m = limits()
+            .with_memory(cap_4m)
+            .with_module_size(2 << 20)
+            .with_scripts_size(4 << 20)
+            .with_string_length(2 << 20)
+            .with_fuel_per_call(20_000_000)
+            .with_fuel_per_tick(20_000_000);
+        on_its_stack(lim_4m, || {
+            let mut world = World::open(lim_4m, HASHES[0]);
+            let ls = b"local s = 'return [[\\n' .. string.rep('\\n', 1000000) .. ']]'\n\
+                       local f = assert(loadstring(s))\n\
+                       return #f()";
+            let res = world.lua.exec("loadstring_newlines", ls).expect("loadstring 1MB newlines");
+            assert_eq!(res, vec![Value::Number(1_000_000.0)]);
+            assert!(world.lua.memory() <= cap_4m, "memory={}", world.lua.memory());
+        });
+    }
+
+    #[test]
     fn code_that_is_let_go_gives_its_memory_back() {
         with(|world| {
             let text = format!("return {{ {} }}", "'some text', ".repeat(2_000));

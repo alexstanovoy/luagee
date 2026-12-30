@@ -183,6 +183,7 @@ struct Parser<'a, 'f, W: WorkSink> {
     max_depth: u32,
     max_depth_seen: u32,
     limit_events: Vec<LimitEvent>,
+    records: bool,
     stack_guard: StackGuard,
     /// Bytes of tree the parser may still build.
     budget: usize,
@@ -212,6 +213,7 @@ pub struct ParsedChunk {
     /// Peak byte length of any identifier or string literal scanned in this chunk.
     pub max_string: usize,
     /// Ordered compile-time limit frontier (Phase-1 lex/parse steps, extended by Phase-2 check steps).
+    /// Populated only by [`crate::parse_and_check`] for ahead-of-time compilation; empty on runtime parses.
     pub limit_events: Vec<LimitEvent>,
 }
 
@@ -245,15 +247,42 @@ pub fn parse_with_work_and_stack_guard<W: WorkSink>(
     max_string: usize,
     budget: usize,
     fuel: &mut Fuel,
-    mut work: W,
+    work: W,
     stack_guard: StackGuard,
 ) -> Parse<ParsedChunk> {
+    parse_recording(
+        source,
+        max_depth,
+        max_string,
+        budget,
+        fuel,
+        work,
+        stack_guard,
+        false,
+    )
+}
+
+/// Parses a chunk with optional stack-floor protection and opt-in [`ParsedChunk::limit_events`] recording.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_recording<W: WorkSink>(
+    source: &[u8],
+    max_depth: u32,
+    max_string: usize,
+    budget: usize,
+    fuel: &mut Fuel,
+    mut work: W,
+    stack_guard: StackGuard,
+    records: bool,
+) -> Parse<ParsedChunk> {
     let mut lexer = Lexer::new(source, max_string);
+    lexer.records = records;
     let token = read_token(&mut lexer, fuel, &mut work)?;
     let line = lexer.line;
     let text = lexer.text();
     let mut limit_events = Vec::new();
-    push_string_events(&mut limit_events, &mut lexer);
+    if records {
+        push_string_events(&mut limit_events, &mut lexer);
+    }
     let mut parser = Parser {
         lexer,
         fuel,
@@ -266,6 +295,7 @@ pub fn parse_with_work_and_stack_guard<W: WorkSink>(
         max_depth,
         max_depth_seen: 0,
         limit_events,
+        records,
         stack_guard,
         budget,
         captures: CaptureTracker::new(),
@@ -343,7 +373,9 @@ impl<W: WorkSink> Parser<'_, '_, W> {
             }
             None => {
                 self.token = read_token(&mut self.lexer, self.fuel, &mut self.work)?;
-                push_string_events(&mut self.limit_events, &mut self.lexer);
+                if self.records {
+                    push_string_events(&mut self.limit_events, &mut self.lexer);
+                }
                 self.line = self.lexer.line;
                 self.text = self.lexer.text();
             }
@@ -354,7 +386,9 @@ impl<W: WorkSink> Parser<'_, '_, W> {
     fn peek(&mut self) -> Parse<&Token> {
         if self.ahead.is_none() {
             let token = read_token(&mut self.lexer, self.fuel, &mut self.work)?;
-            push_string_events(&mut self.limit_events, &mut self.lexer);
+            if self.records {
+                push_string_events(&mut self.limit_events, &mut self.lexer);
+            }
             self.ahead = Some((token, self.lexer.line, self.lexer.text()));
         }
         Ok(&self.ahead.as_ref().expect("a token ahead").0)
@@ -432,19 +466,21 @@ impl<W: WorkSink> Parser<'_, '_, W> {
         self.depth += 1;
         if self.depth > self.max_depth_seen {
             self.max_depth_seen = self.depth;
-            let line = self.depth_line();
-            if let Some(LimitEvent::SyntaxDepth {
-                depth: prev,
-                line: prev_line,
-            }) = self.limit_events.last_mut()
-                && *prev_line == line
-            {
-                *prev = self.depth;
-            } else {
-                self.limit_events.push(LimitEvent::SyntaxDepth {
-                    depth: self.depth,
-                    line,
-                });
+            if self.records {
+                let line = self.depth_line();
+                if let Some(LimitEvent::SyntaxDepth {
+                    depth: prev,
+                    line: prev_line,
+                }) = self.limit_events.last_mut()
+                    && *prev_line == line
+                {
+                    *prev = self.depth;
+                } else {
+                    self.limit_events.push(LimitEvent::SyntaxDepth {
+                        depth: self.depth,
+                        line,
+                    });
+                }
             }
         }
         if self.depth > self.max_depth {

@@ -79,6 +79,8 @@ pub struct Lexer<'a> {
     pub max_string_seen: usize,
     /// Pending `(len, line)` frontier entries since the parser last drained them.
     string_events: Vec<(usize, u32)>,
+    /// Whether to record string-length frontier entries (enabled only for ahead-of-time compilation).
+    pub(crate) records: bool,
 }
 
 fn keyword(name: &[u8]) -> Option<Token> {
@@ -136,6 +138,7 @@ impl<'a> Lexer<'a> {
             max_string,
             max_string_seen: 0,
             string_events: Vec::new(),
+            records: false,
         }
     }
 
@@ -147,6 +150,9 @@ impl<'a> Lexer<'a> {
     fn record_string_len(&mut self, len: usize) {
         if len > self.max_string_seen {
             self.max_string_seen = len;
+            if !self.records {
+                return;
+            }
             let line = self.line;
             if let Some(last) = self.string_events.last_mut()
                 && last.1 == line
