@@ -615,6 +615,24 @@ impl Ty {
         }
     }
 
+    /// A type whose only values are the given tables and functions.
+    pub fn objs(items: Vec<Obj>) -> Ty {
+        let Some(set) = Set::of(items) else {
+            return Ty::BOTTOM;
+        };
+        let mut tags = 0;
+        if !set.tables().is_empty() {
+            tags |= TABLE;
+        }
+        if !set.functions().is_empty() {
+            tags |= FUNC;
+        }
+        Ty {
+            objs: Some(set),
+            ..Ty::tags(tags)
+        }
+    }
+
     pub fn has(&self, tags: u16) -> bool {
         self.tags & tags != 0
     }
@@ -643,6 +661,10 @@ impl Ty {
 
     pub fn functions(&self) -> &[Obj] {
         self.objs.as_ref().map(Set::functions).unwrap_or_default()
+    }
+
+    pub fn builtins(&self) -> &[Obj] {
+        self.objs.as_ref().map(Set::builtins).unwrap_or_default()
     }
 
     /// The one object it always is.

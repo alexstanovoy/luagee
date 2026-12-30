@@ -5,13 +5,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::map::HashMap;
-use super::ty::{FUNCTION, Obj};
+use super::ty::{BUILTIN, FUNCTION, Obj};
 
 #[derive(Clone, Debug)]
 pub struct Set {
     id: u32,
     /// How many are tables: they come first.
     tables: u32,
+    /// Start index of library/host functions (`>= BUILTIN`).
+    builtins: u32,
     items: Rc<[Obj]>,
 }
 
@@ -45,6 +47,11 @@ impl Set {
         });
     }
 
+    #[cfg(test)]
+    pub fn count() -> u32 {
+        SETS.with_borrow(|sets| sets.count)
+    }
+
     /// The set of some objects, unless there are none.
     pub fn of(mut items: Vec<Obj>) -> Option<Set> {
         items.sort_unstable();
@@ -66,6 +73,11 @@ impl Set {
 
     pub fn functions(&self) -> &[Obj] {
         &self.items[self.tables as usize..]
+    }
+
+    /// Library and host functions (`>= BUILTIN`).
+    pub fn builtins(&self) -> &[Obj] {
+        &self.items[self.builtins as usize..]
     }
 
     /// The tables among them, and the functions.
@@ -98,11 +110,35 @@ impl Set {
             if let Some(known) = sets.unions.get(&key) {
                 return known.clone();
             }
-            let mut items = [&self.items[..], &other.items[..]].concat();
-            // Two sorted runs: the sort sees that and merges them.
-            items.sort();
-            items.dedup();
-            let made = sets.make(items);
+            let (a, b) = (&self.items[..], &other.items[..]);
+            let mut items = Vec::with_capacity(a.len() + b.len());
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() && j < b.len() {
+                match a[i].cmp(&b[j]) {
+                    std::cmp::Ordering::Less => {
+                        items.push(a[i]);
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        items.push(b[j]);
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        items.push(a[i]);
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            items.extend_from_slice(&a[i..]);
+            items.extend_from_slice(&b[j..]);
+            let made = if items.len() == a.len() {
+                self.clone()
+            } else if items.len() == b.len() {
+                other.clone()
+            } else {
+                sets.make(items)
+            };
             sets.unions.insert(key, made.clone());
             made
         })
@@ -118,6 +154,7 @@ impl Sets {
         let set = Set {
             id: self.count,
             tables: items.partition_point(|o| *o < FUNCTION) as u32,
+            builtins: items.partition_point(|o| *o < BUILTIN) as u32,
             items: items.into(),
         };
         self.known.insert(set.items.clone(), set.clone());

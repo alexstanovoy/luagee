@@ -34,7 +34,7 @@ pub const GLOBALS: ClassId = 1;
 /// A place with more classes than this has those of plain data united, once all is known of them; with more than
 /// `CROWD`, at once.
 const CLASSES: usize = 24;
-const CROWD: usize = 256;
+const CROWD: usize = 64;
 /// A place with more classes left than this has them all united.
 const OBJECTS: usize = 32;
 /// The most kinds of records kept apart in such a place.
@@ -68,6 +68,14 @@ pub struct Loc {
     /// Where it is written, by expression number; `writes` counts the different places, up to 2.
     pub writes: u8,
     pub write: usize,
+    /// Whether this field has been recorded in its owning class's `write_order`.
+    in_write_order: bool,
+}
+
+impl Loc {
+    pub fn is_unread(&self) -> bool {
+        self.readers.is_empty()
+    }
 }
 
 /// What can have a metatable: tables of a class, strings, userdata.
@@ -79,12 +87,19 @@ enum Owner {
 }
 
 impl Owner {
-    fn ty(self) -> Ty {
-        match self {
-            Owner::Class(c) => Ty::obj(c as Obj),
-            Owner::String => Ty::STR,
-            Owner::User => Ty::tags(ty::USER),
+    fn all(owners: &[Owner]) -> Ty {
+        let mut tags = 0;
+        let mut objs = Vec::new();
+        for &owner in owners {
+            match owner {
+                Owner::Class(c) => objs.push(c as Obj),
+                Owner::String => tags |= STR,
+                Owner::User => tags |= ty::USER,
+            }
         }
+        let mut ty = Ty::objs(objs);
+        ty.tags |= tags;
+        ty
     }
 }
 
@@ -176,7 +191,7 @@ pub struct Info {
 }
 
 /// A call that reaches a function.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Caller {
     pub func: FuncId,
     /// The expression's number.
@@ -401,11 +416,11 @@ pub struct Flow<'a> {
     /// Inside library functions that call back.
     within: u32,
     /// The function that calls its first argument with the others, for all calls that are not followed one by one.
-    anyone: FuncId,
+    pub(crate) anyone: FuncId,
     /// Where it does.
-    anything: usize,
+    pub(crate) anything: usize,
     /// Those that make such calls.
-    through_anyone: BTreeSet<FuncId>,
+    pub(crate) through_anyone: BTreeSet<FuncId>,
     /// Raised values, and what coroutines pass in and out.
     thrown: LocId,
     into: LocId,
@@ -519,6 +534,12 @@ impl<'a> Flow<'a> {
         }
         self.order = order::Order::find(self);
         self.infos[self.anyone].reached = false;
+        self.old = Vec::new();
+        self.calls = HashSet::default();
+        self.renamed = HashMap::default();
+        for info in &mut self.infos {
+            info.old_callers = Vec::new();
+        }
     }
 
     /// Passes over the program that take back what widening gave away. False if the last one found more than it went by:
@@ -544,13 +565,10 @@ impl<'a> Flow<'a> {
             self.descend();
             self.name_callers();
             let mut places = self.locs.iter().zip(&self.old);
-            let callers_settled = self.infos.iter().all(|info| {
-                info.callers.len() == info.old_callers.len()
-                    && info
-                        .callers
-                        .iter()
-                        .all(|caller| info.old_callers.contains(caller))
-            });
+            let callers_settled = self
+                .infos
+                .iter()
+                .all(|info| info.callers == info.old_callers);
             settled = self.old.len() == self.locs.len()
                 && places.all(|(place, old)| place.ty == *old)
                 && callers_settled
@@ -595,17 +613,14 @@ impl<'a> Flow<'a> {
     }
 
     /// What `anyone` calls is called by its callers, any number of times.
+    ///
+    /// Kept as an intermediate node in `info.callers` (rather than expanding the Cartesian product of
+    /// `callers(anyone) x callees(anyone)`), while propagating `anyone`'s effects to its callers' sites.
     fn name_callers(&mut self) {
-        let callers = std::mem::take(&mut self.infos[self.anyone].callers);
-        let callers = callers
-            .into_iter()
-            .filter(|caller| caller.func != self.anyone);
-        let callers: Vec<Caller> = callers
-            .map(|caller| Caller {
-                in_loop: true,
-                ..caller
-            })
-            .collect();
+        self.infos[self.anyone]
+            .callers
+            .retain(|caller| caller.func != self.anyone);
+        let callers = &self.infos[self.anyone].callers;
         let theirs = self.strangers.iter_mut().flat_map(|strangers| {
             [
                 &mut strangers.sites,
@@ -622,11 +637,14 @@ impl<'a> Flow<'a> {
         self.through_anyone
             .extend(callers.iter().map(|caller| caller.func));
         for info in &mut self.infos {
-            let before = info.callers.len();
-            info.callers.retain(|caller| caller.func != self.anyone);
-            if info.callers.len() < before {
-                info.callers.extend(&callers);
+            for caller in &mut info.callers {
+                if caller.func == self.anyone {
+                    caller.in_loop = true;
+                    caller.direct = false;
+                }
             }
+            info.callers.sort_unstable();
+            info.callers.dedup();
         }
     }
 
@@ -849,8 +867,8 @@ impl<'a> Flow<'a> {
         let place = &mut self.locs[loc];
         if place.read_in != self.walks {
             place.read_in = self.walks;
-            if !place.readers.contains(&cur) {
-                place.readers.push(cur);
+            if let Err(at) = place.readers.binary_search(&cur) {
+                place.readers.insert(at, cur);
             }
         }
         place.ty.clone()
@@ -882,8 +900,12 @@ impl<'a> Flow<'a> {
                 self.thin(loc);
             }
         }
-        for reader in self.locs[loc].readers.clone() {
-            self.enqueue(reader);
+        if !self.descending {
+            for &reader in &self.locs[loc].readers {
+                if !std::mem::replace(&mut self.queued[reader], true) {
+                    self.queue.push_back(reader);
+                }
+            }
         }
     }
 
@@ -965,14 +987,22 @@ impl<'a> Flow<'a> {
             ty.objs = match self.renamed.get(&set.id()) {
                 Some(known) => known.clone(),
                 None => {
-                    let left = |o: &Obj| {
-                        if *o < FUNCTION {
-                            self.class(*o as ClassId) as Obj
-                        } else {
-                            *o
-                        }
+                    let renamed = if set
+                        .tables()
+                        .iter()
+                        .any(|&o| self.classes[o as ClassId].merged.is_some())
+                    {
+                        let left = |o: &Obj| {
+                            if *o < FUNCTION {
+                                self.class(*o as ClassId) as Obj
+                            } else {
+                                *o
+                            }
+                        };
+                        Set::of(set.items().iter().map(left).collect())
+                    } else {
+                        Some(set.clone())
                     };
-                    let renamed = Set::of(set.items().iter().map(left).collect());
                     self.renamed.insert(set.id(), renamed.clone());
                     renamed
                 }
@@ -1069,11 +1099,6 @@ impl<'a> Flow<'a> {
             born.retain(|name| class.born.contains(name));
             let kept = &mut self.classes[into];
             kept.born = born;
-            for name in class.write_order {
-                if !kept.write_order.contains(&name) {
-                    kept.write_order.push(name);
-                }
-            }
             if kept.init_cap != class.init_cap {
                 kept.init_cap = 0;
             }
@@ -1085,6 +1110,13 @@ impl<'a> Flow<'a> {
             kept.bare |= class.bare;
             kept.was_bare |= class.was_bare;
             kept.foreign |= class.foreign;
+            for name in class.write_order {
+                let to = self.field(into, &name);
+                if !self.locs[to].in_write_order {
+                    self.locs[to].in_write_order = true;
+                    self.classes[into].write_order.push(name);
+                }
+            }
             for (from, to) in pairs {
                 self.move_loc(from, to);
             }
@@ -1095,25 +1127,83 @@ impl<'a> Flow<'a> {
         }
     }
 
-    /// The functions whose walks have read a place.
-    pub fn readers_of(&self, place: &Loc) -> BTreeSet<FuncId> {
-        let mut readers: BTreeSet<FuncId> = place.readers.iter().copied().collect();
-        if readers.remove(&self.anyone) {
-            readers.extend(self.through_anyone.iter());
+    /// Whether `f` is among the reached readers of `place`.
+    pub fn is_read_by(&self, place: &Loc, f: FuncId) -> bool {
+        self.infos[f].reached
+            && (place.readers.binary_search(&f).is_ok()
+                || (place.readers.binary_search(&self.anyone).is_ok()
+                    && self.through_anyone.contains(&f)))
+    }
+
+    /// The reached functions whose walks have read `place` (plus any in `extra`), sorted and deduplicated.
+    pub fn readers_into(
+        &self,
+        place: &Loc,
+        through_anyone: &[FuncId],
+        extra: Option<&[FuncId]>,
+        out: &mut Vec<FuncId>,
+    ) {
+        out.clear();
+        let mut saw_anyone = false;
+        for &f in &place.readers {
+            if f == self.anyone {
+                saw_anyone = true;
+            } else if self.infos[f].reached {
+                out.push(f);
+            }
         }
-        readers.retain(|f| self.infos[*f].reached);
-        readers
+        if saw_anyone {
+            out.extend_from_slice(through_anyone);
+        }
+        if let Some(extra) = extra {
+            out.extend_from_slice(extra);
+        }
+        if saw_anyone || extra.is_some() {
+            out.sort_unstable();
+            out.dedup();
+        }
     }
 
     fn move_loc(&mut self, from: LocId, to: LocId) {
         let old = std::mem::take(&mut self.locs[from]);
         self.locs[to].writes = 2;
         self.join(to, &old.ty);
-        for reader in old.readers {
-            if !self.locs[to].readers.contains(&reader) {
-                self.locs[to].readers.push(reader);
+        if !old.readers.is_empty() {
+            if !self.descending {
+                for &reader in &old.readers {
+                    if !std::mem::replace(&mut self.queued[reader], true) {
+                        self.queue.push_back(reader);
+                    }
+                }
             }
-            self.enqueue(reader);
+            let dst = &mut self.locs[to].readers;
+            if dst.is_empty() {
+                *dst = old.readers;
+            } else {
+                let mut merged = Vec::with_capacity(dst.len() + old.readers.len());
+                let (a, b) = (&dst[..], &old.readers[..]);
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => {
+                            merged.push(a[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            merged.push(b[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            merged.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                merged.extend_from_slice(&a[i..]);
+                merged.extend_from_slice(&b[j..]);
+                *dst = merged;
+            }
         }
     }
 
@@ -1256,13 +1346,13 @@ impl<'a> Flow<'a> {
         let (mut result, mut owners, mut at) = (Ty::BOTTOM, self.owners(o), 0);
         while at < owners.len() {
             // Those that lack the key, by their metatables: many owners have the same.
-            let mut lacking: Vec<(Ty, Ty)> = Vec::new();
+            let mut lacking: Vec<(Ty, Vec<Owner>)> = Vec::new();
             for owner in owners[at..].iter().copied() {
                 at += 1;
                 if let Some(metas) = self.look_in(owner, key, site, &mut result) {
                     match lacking.iter_mut().find(|(known, _)| *known == metas) {
-                        Some((_, these)) => _ = these.join(&owner.ty()),
-                        None => lacking.push((metas, owner.ty())),
+                        Some((_, these)) => these.push(owner),
+                        None => lacking.push((metas, vec![owner])),
                     }
                 }
             }
@@ -1274,7 +1364,7 @@ impl<'a> Flow<'a> {
                 if handler.has(FUNC) {
                     let given = self.call_handler(
                         &handler.keep(FUNC),
-                        &Many::list(vec![these, key.clone()]),
+                        &Many::list(vec![Owner::all(&these), key.clone()]),
                         site,
                     );
                     result.join(&given.get(0));
@@ -1393,7 +1483,8 @@ impl<'a> Flow<'a> {
                     self.classes[c].computed |= !sure;
                     for name in names {
                         let loc = self.field(c, &name);
-                        if !value.only(NIL) && !self.classes[c].write_order.contains(&name) {
+                        if !value.only(NIL) && !self.locs[loc].in_write_order {
+                            self.locs[loc].in_write_order = true;
                             self.classes[c].write_order.push(name.clone());
                         }
                         self.write(loc, value, site);
@@ -1438,7 +1529,7 @@ impl<'a> Flow<'a> {
         };
         let mut at = 0;
         while at < owners.len() {
-            let mut handled: Vec<(Ty, Ty)> = Vec::new();
+            let mut handled: Vec<(Ty, Vec<Owner>)> = Vec::new();
             for owner in owners[at..].iter().copied() {
                 at += 1;
                 if let Owner::Class(c) = owner
@@ -1456,14 +1547,14 @@ impl<'a> Flow<'a> {
                     }
                 }
                 match handled.iter_mut().find(|(known, _)| *known == metas) {
-                    Some((_, these)) => _ = these.join(&owner.ty()),
-                    None => handled.push((metas, owner.ty())),
+                    Some((_, these)) => these.push(owner),
+                    None => handled.push((metas, vec![owner])),
                 }
             }
             for (metas, these) in handled {
                 let handler = self.handlers(&metas, "__newindex", site);
                 if handler.has(FUNC) {
-                    let args = vec![these, key.clone(), value.clone()];
+                    let args = vec![Owner::all(&these), key.clone(), value.clone()];
                     self.call_handler(&handler.keep(FUNC), &Many::list(args), site);
                 }
                 self.lead_to(&handler, &mut owners);
@@ -1484,10 +1575,16 @@ impl<'a> Flow<'a> {
             values.join(&self.read(self.classes[c].all));
             keys.join(&self.read(self.classes[c].keys));
             // A field made later must bring this function back: reading `all` does.
-            for (name, loc) in self.classes[c].fields.clone() {
-                if !self.locs[loc].ty.is_bottom() || (self.descending && !self.old[loc].is_bottom())
-                {
-                    keys.join(&Ty::string(&name));
+            if !(keys.has(STR) && keys.strs.is_none() && keys.stems.is_none()) {
+                for (name, loc) in &self.classes[c].fields {
+                    if !self.locs[*loc].ty.is_bottom()
+                        || (self.descending && !self.old[*loc].is_bottom())
+                    {
+                        keys.join(&Ty::string(name));
+                        if keys.strs.is_none() && keys.stems.is_none() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1542,7 +1639,7 @@ impl<'a> Flow<'a> {
 
     /// Those of some values that may have a metamethod.
     fn having(&mut self, ty: &Ty, event: &str, site: usize) -> Ty {
-        let (mut all, mut known): (Ty, Vec<(Ty, bool)>) = (Ty::BOTTOM, Vec::new());
+        let (mut all, mut known): (Vec<Owner>, Vec<(Ty, bool)>) = (Vec::new(), Vec::new());
         for owner in self.owners(&ty.keep(TABLE | ty::USER)) {
             let metas = self.metas_of(owner);
             let has = known
@@ -1555,10 +1652,10 @@ impl<'a> Flow<'a> {
                 has
             });
             if has {
-                all.join(&owner.ty());
+                all.push(owner);
             }
         }
-        all
+        Owner::all(&all)
     }
 
     // --- calls ----------------------------------------------------------------------------------------------
@@ -1579,11 +1676,11 @@ impl<'a> Flow<'a> {
 
     /// The functions `debug.getinfo` may find running.
     pub(super) fn running(&mut self) -> Ty {
-        for f in 0..self.infos.len() {
-            if self.infos[f].reached {
-                self.join(self.running, &Ty::obj(FUNCTION + f as Obj));
-            }
-        }
+        let reached: Vec<Obj> = (0..self.infos.len())
+            .filter(|&f| self.infos[f].reached)
+            .map(|f| FUNCTION + f as Obj)
+            .collect();
+        self.join(self.running, &Ty::objs(reached));
         self.read(self.running)
     }
 
@@ -1603,11 +1700,11 @@ impl<'a> Flow<'a> {
         if let Some(given) = self.call_strange(callee, args, site, escapes) {
             return given;
         }
-        if callee.functions().iter().any(|f| *f >= HOST) {
+        if callee.functions().last().is_some_and(|f| *f >= HOST) {
             self.host_calls.insert(site);
         }
         // `pcall` of anything calls `pcall` of anything: such calls are all the same one, made by a function of its own.
-        let library = callee.functions().iter().filter(|f| **f >= BUILTIN).count();
+        let library = callee.builtins().len();
         let own = library == 0 && !callee.has(INDEXED);
         let kinds = callee.objects().len()
             + usize::from(callee.has(STR))
@@ -1624,7 +1721,7 @@ impl<'a> Flow<'a> {
         let mut given = args.clone();
         given.vals.insert(0, callee.clone());
         given.min += 1;
-        if callee.functions().iter().any(|f| builtins::is_loader(*f)) {
+        if callee.builtins().iter().any(|f| builtins::is_loader(*f)) {
             self.doubt(
                 site,
                 "a loader among the functions another function may call",
@@ -1663,13 +1760,23 @@ impl<'a> Flow<'a> {
                 )
             });
         }
+        let mut callable: Vec<(Ty, Vec<Owner>)> = Vec::new();
         for kind in self.owners(callee) {
             let metas = self.metas_of(kind);
-            let mut with_self = args.clone();
-            with_self.vals.insert(0, kind.ty());
-            with_self.min += 1;
+            if metas.is_bottom() {
+                continue;
+            }
+            match callable.iter_mut().find(|(known, _)| *known == metas) {
+                Some((_, these)) => these.push(kind),
+                None => callable.push((metas, vec![kind])),
+            }
+        }
+        for (metas, these) in callable {
             let handler = self.handlers(&metas, "__call", site).keep(CALLED);
             if !handler.is_bottom() {
+                let mut with_self = args.clone();
+                with_self.vals.insert(0, Owner::all(&these));
+                with_self.min += 1;
                 results.push(self.call_handler(&handler, &with_self, site));
             }
         }

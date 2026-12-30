@@ -134,7 +134,7 @@ impl Flow<'_> {
     }
 
     fn known_call(&mut self, e: &Expr, f: &Ty, args: &[Expr], given: Many, tail: bool) -> Many {
-        if f.functions().iter().any(|f| is_loader(*f) || is_level(*f)) && self.is_vouched(e, args) {
+        if f.builtins().iter().any(|f| is_loader(*f) || is_level(*f)) && self.is_vouched(e, args) {
             self.unreached.insert(e.id);
             return Many::one(Ty::BOTTOM);
         }
@@ -151,11 +151,9 @@ impl Flow<'_> {
         }
         let Some(function) = only.filter(|f| (BUILTIN..HOST).contains(f)) else {
             // `require` by value shows its names as well as any call does.
-            let loader = f
-                .functions()
-                .iter()
-                .any(|f| is_loader(*f) && *f != builtin("_G", "require"));
-            if loader || (!given.get(0).has(FUNC) && f.functions().iter().any(|f| is_level(*f))) {
+            let require = builtin("_G", "require");
+            let loader = f.builtins().iter().any(|f| is_loader(*f) && *f != require);
+            if loader || (!given.get(0).has(FUNC) && f.builtins().iter().any(|f| is_level(*f))) {
                 let what = if loader {
                     "a loader"
                 } else {
@@ -191,13 +189,13 @@ impl Flow<'_> {
             ("_G", "module") => self.module(e, &given),
             ("_G", "setfenv") if !given.get(0).has(FUNC) => {
                 let env = given.get(1).keep(TABLE);
-                let mut found = Ty::BOTTOM;
+                let mut found = Vec::new();
                 for f in self.at_level(e, &given, "setfenv", tail) {
                     self.join(self.infos[f].env, &env);
                     self.infos[f].names_itself = true;
-                    found.join(&Ty::obj(FUNCTION + f as Obj));
+                    found.push(FUNCTION + f as Obj);
                 }
-                Many::one(found)
+                Many::one(Ty::objs(found))
             }
             ("_G", "getfenv") if !given.get(0).has(FUNC) => {
                 if given.get(0).only(NUM) && given.get(0).num.constant() == Some(0.0) {
@@ -867,9 +865,7 @@ impl Flow<'_> {
             }
             parents = self.classes_of(&next);
         }
-        for c in parents {
-            table.join(&Ty::obj(c as Obj));
-        }
+        table.join(&Ty::objs(parents.into_iter().map(|c| c as Obj).collect()));
         self.set_own(lib::LOADED.at(), &Ty::string(&name), &table, e.id);
         self.get_field(&table, &Name::from(&b"_NAME"[..]), e.id);
         for (field, ty) in [
@@ -1851,7 +1847,8 @@ impl Flow<'_> {
                 Many::one(ty)
             }
             "get" => Many::any(Ty::STR),
-            "tostring" | "encode" => {
+            "tostring" => Many::one(Ty::STR),
+            "encode" => {
                 self.encoded(&args.get(0));
                 Many::one(Ty::STR)
             }
@@ -1992,23 +1989,25 @@ pub(super) fn is_loader(f: Obj) -> bool {
 
 /// Loaders that give the function they make, or nil and why there is none.
 pub(super) fn gives_code(f: Obj) -> bool {
-    ["load", "loadstring", "loadfile"]
-        .iter()
-        .any(|name| builtin("_G", name) == f)
+    static FUNCTIONS: LazyLock<[Obj; 3]> =
+        LazyLock::new(|| ["load", "loadstring", "loadfile"].map(|name| builtin("_G", name)));
+    f >= BUILTIN && FUNCTIONS.contains(&f)
 }
 
 /// Functions that say first whether the call they make failed.
 pub(super) fn is_protected(f: Obj) -> bool {
-    [("_G", "pcall"), ("_G", "xpcall"), ("coroutine", "resume")]
-        .iter()
-        .any(|(library, name)| builtin(library, name) == f)
+    static FUNCTIONS: LazyLock<[Obj; 3]> = LazyLock::new(|| {
+        [("_G", "pcall"), ("_G", "xpcall"), ("coroutine", "resume")]
+            .map(|(library, name)| builtin(library, name))
+    });
+    f >= BUILTIN && FUNCTIONS.contains(&f)
 }
 
 /// Functions that take the level of a calling function.
 pub(super) fn is_level(f: Obj) -> bool {
-    ["getfenv", "setfenv"]
-        .iter()
-        .any(|name| builtin("_G", name) == f)
+    static FUNCTIONS: LazyLock<[Obj; 2]> =
+        LazyLock::new(|| ["getfenv", "setfenv"].map(|name| builtin("_G", name)));
+    f >= BUILTIN && FUNCTIONS.contains(&f)
 }
 
 /// Whether what such a function is given may be a level only a record of all calls could tell the function of: a number

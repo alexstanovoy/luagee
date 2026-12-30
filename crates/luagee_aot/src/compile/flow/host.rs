@@ -15,6 +15,7 @@
 
 use super::super::Source;
 use super::super::hir::{FuncId, Name};
+use super::super::set::Set;
 use super::super::ty::{self, BUILTIN, FUNC, FUNCTION, HOST, NIL, NUM, Num, Obj, STR, TABLE, Ty};
 use super::builtins::{builtin, is_level, is_loader};
 use super::{ClassId, Flow, GLOBALS, LocId, Many};
@@ -398,11 +399,13 @@ impl Flow<'_> {
             return self.let_strangers_call(&chunks, &takes);
         }
         self.loops += 1;
+        let mut chunk_funcs = Vec::with_capacity(chunks.len());
         for (f, globals) in &chunks {
             let globals = globals.unwrap_or(GLOBALS);
             self.join(self.infos[*f].env, &Ty::obj(globals as Obj));
-            self.join(held, &Ty::obj(FUNCTION + *f as Obj));
+            chunk_funcs.push(FUNCTION + *f as Obj);
         }
+        self.join(held, &Ty::objs(chunk_funcs));
         let globals = chunks.iter().filter_map(|(_, globals)| *globals);
         let globals: Vec<ClassId> = globals.chain([GLOBALS]).collect();
         for name in &takes {
@@ -432,17 +435,35 @@ impl Flow<'_> {
             let string_meta = lib::STRING_META.at();
             let string_lib = lib::library("string").map_or(0, Value::at);
             let mut string_written = written.clone();
-            let mut saw_host_fn = false;
-            for &o in written.functions() {
-                if is_level(o) || is_loader(o) {
-                    string_written = string_written.without_obj(o);
-                } else if o >= HOST {
-                    string_written = string_written.without_obj(o);
-                    saw_host_fn = true;
+            if let Some(objs) = &written.objs {
+                let mut changed = false;
+                let mut saw_host_fn = false;
+                let mut kept = Vec::with_capacity(objs.items().len());
+                for &o in objs.items() {
+                    if o >= FUNCTION && (is_level(o) || is_loader(o)) {
+                        changed = true;
+                    } else if o >= HOST {
+                        changed = true;
+                        saw_host_fn = true;
+                    } else {
+                        kept.push(o);
+                    }
                 }
-            }
-            if saw_host_fn {
-                string_written.join(&Ty::obj(string_host));
+                if saw_host_fn {
+                    kept.push(string_host);
+                }
+                if changed {
+                    string_written.objs = Set::of(kept);
+                    if string_written
+                        .objs
+                        .as_ref()
+                        .is_none_or(|s| s.functions().is_empty())
+                    {
+                        string_written.tags &= !FUNC;
+                    } else {
+                        string_written.tags |= FUNC;
+                    }
+                }
             }
             let string_meta_index = self.field(string_meta_class, &Name::from(&b"__index"[..]));
             let string_meta_handler = Ty::obj(string_class as Obj).or(&Ty::obj(string_host));

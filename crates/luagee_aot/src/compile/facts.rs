@@ -54,8 +54,12 @@ pub struct Facts<'a, 'f> {
     finalizers: &'a HashSet<FuncId>,
     /// Those that go by it that nobody sees the collector at work.
     minding: &'a [FuncId],
-    /// By place: the functions that rely on it.
-    needed: BTreeMap<LocId, BTreeSet<FuncId>>,
+    /// By place: extra functions that `emit` noted looking at.
+    looked: HashMap<LocId, Vec<FuncId>>,
+    /// Reached functions that call through `flow.anyone`, sorted.
+    through_anyone: Vec<FuncId>,
+    /// Scratch buffer reused across places to avoid repeated allocations.
+    needed_buf: Vec<FuncId>,
     absent: BTreeMap<ClassId, BTreeMap<Name, BTreeSet<FuncId>>>,
     /// How a constant string is written.
     value_of: &'a mut dyn FnMut(&Name) -> u64,
@@ -69,21 +73,21 @@ pub fn told(
     (entered, finalizers, minding): (&HashSet<FuncId>, &HashSet<FuncId>, &[FuncId]),
     value_of: &mut dyn FnMut(&Name) -> u64,
 ) -> Vec<u8> {
-    let mut needed: BTreeMap<LocId, BTreeSet<FuncId>> = BTreeMap::new();
-    for (loc, place) in flow.locs.iter().enumerate() {
-        let all = flow.readers_of(place);
-        if !all.is_empty() {
-            needed.insert(loc, all);
-        }
-    }
-    for (loc, f) in looks.places.borrow().iter() {
-        needed.entry(*loc).or_default().insert(*f);
+    let mut looked: HashMap<LocId, Vec<FuncId>> = HashMap::default();
+    for &(loc, f) in looks.places.borrow().iter() {
+        looked.entry(loc).or_default().push(f);
     }
     let mut absent: BTreeMap<ClassId, BTreeMap<Name, BTreeSet<FuncId>>> = BTreeMap::new();
     for (c, name, f) in looks.absent.borrow().iter() {
         let names = absent.entry(*c).or_default();
         names.entry(name.clone()).or_default().insert(*f);
     }
+    let through_anyone: Vec<FuncId> = flow
+        .through_anyone
+        .iter()
+        .copied()
+        .filter(|&f| flow.infos[f].reached)
+        .collect();
     let mut facts = Facts {
         flow,
         plan,
@@ -92,7 +96,9 @@ pub fn told(
         entered,
         finalizers,
         minding,
-        needed,
+        looked,
+        through_anyone,
+        needed_buf: Vec::new(),
         absent,
         value_of,
     };
@@ -203,20 +209,27 @@ impl Facts<'_, '_> {
         mut ty: Ty,
         nil: bool,
     ) -> bool {
-        let Some(needed) = self.needed.get(&loc).cloned() else {
+        let place = &self.flow.locs[loc];
+        let extra = self.looked.get(&loc).map(Vec::as_slice);
+        if place.is_unread() && extra.is_none() {
             return false;
-        };
+        }
         if nil {
             ty.join(&Ty::NIL);
         }
         if self.flow.holds_anything(&ty) {
             return false;
         }
+        self.flow
+            .readers_into(place, &self.through_anyone, extra, &mut self.needed_buf);
+        if self.needed_buf.is_empty() {
+            return false;
+        }
         let kind = self.kind(&ty);
         let ordered = self.flow.order.is_relied_on(loc);
         out.number(tag * 2 + usize::from(ordered));
         out.number(kind);
-        out.functions(&needed.into_iter().collect::<Vec<_>>());
+        out.functions(&self.needed_buf);
         true
     }
 
@@ -343,6 +356,13 @@ impl Facts<'_, '_> {
 
     /// What each function may be given, and who calls it.
     fn functions(&mut self, out: &mut Writer) {
+        let mut anyone_callers: Vec<FuncId> = self.flow.infos[self.flow.anyone]
+            .callers
+            .iter()
+            .map(|caller| caller.func)
+            .collect();
+        anyone_callers.sort_unstable();
+        anyone_callers.dedup();
         out.number(self.flow.hir.funcs.len());
         for (f, func) in self.flow.hir.funcs.iter().enumerate() {
             let info = &self.flow.infos[f];
@@ -385,8 +405,21 @@ impl Facts<'_, '_> {
             let env = self.flow.locs[info.env].ty.clone();
             let kind = self.kind(&env);
             out.number(kind);
-            let callers: BTreeSet<FuncId> = info.callers.iter().map(|caller| caller.func).collect();
-            out.functions(&callers.into_iter().collect::<Vec<_>>());
+            self.needed_buf.clear();
+            let mut saw_anyone = false;
+            for caller in &info.callers {
+                if caller.func == self.flow.anyone {
+                    saw_anyone = true;
+                } else {
+                    self.needed_buf.push(caller.func);
+                }
+            }
+            if saw_anyone {
+                self.needed_buf.extend_from_slice(&anyone_callers);
+            }
+            self.needed_buf.sort_unstable();
+            self.needed_buf.dedup();
+            out.functions(&self.needed_buf);
         }
     }
 

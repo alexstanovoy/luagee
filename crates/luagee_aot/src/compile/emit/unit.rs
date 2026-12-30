@@ -915,7 +915,19 @@ impl Lower<'_, '_, '_> {
         let results = self.emit.flow.many.get(&e.id);
         let count = results.and_then(Many::exact).unwrap_or(0);
         let mut called = self.emit.plan.calls.get(&e.id).into_iter().flatten();
-        let fixed = called.any(|f| matches!(self.emit.plan.funcs[*f].ret, Some(Ret::Fixed(_))));
+        let fixed = called.any(|f| {
+            if *f == self.emit.flow.anyone {
+                self.emit
+                    .plan
+                    .calls
+                    .get(&self.emit.flow.anything)
+                    .into_iter()
+                    .flatten()
+                    .any(|g| matches!(self.emit.plan.funcs[*g].ret, Some(Ret::Fixed(_))))
+            } else {
+                matches!(self.emit.plan.funcs[*f].ret, Some(Ret::Fixed(_)))
+            }
+        });
         match results {
             Some(results) if count <= 4 || fixed => (0..count).map(|i| results.get(i)).collect(),
             _ => Vec::new(),

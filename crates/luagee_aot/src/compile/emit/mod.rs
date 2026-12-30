@@ -267,7 +267,7 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> String {
     let mut emit = Emit::new(flow, plan, options);
     emit.find_pure();
     for (f, info) in flow.infos.iter().enumerate() {
-        if info.callers.iter().any(|caller| !caller.direct) {
+        if info.reached && info.callers.iter().any(|caller| !caller.direct) {
             emit.by_value.insert(f);
         }
     }
@@ -371,9 +371,18 @@ impl Emit<'_, '_> {
     fn note_entered(&mut self) {
         let (flow, plan) = (self.flow, self.plan);
         self.entered.extend(flow.modules.values());
+        let anyone_caller_exits = flow.infos[flow.anyone]
+            .callers
+            .iter()
+            .any(|caller| plan.funcs[caller.func].exits);
         for (f, info) in flow.infos.iter().enumerate() {
-            let mut callers = info.callers.iter();
-            let evaluated = callers.any(|caller| plan.funcs[caller.func].exits);
+            let evaluated = info.callers.iter().any(|caller| {
+                if caller.func == flow.anyone {
+                    anyone_caller_exits
+                } else {
+                    plan.funcs[caller.func].exits
+                }
+            });
             if info.reached && (evaluated || flow.is_function_known(f)) {
                 self.entered.insert(f);
             }
@@ -2579,7 +2588,7 @@ impl Emit<'_, '_> {
         let exported = flow.exported();
         let mut protos = String::new();
         for (f, func) in flow.hir.funcs.iter().enumerate() {
-            let twin = if plan.funcs[f].twin && self.has_entry(f) {
+            let twin = if flow.infos[f].reached && plan.funcs[f].twin && self.has_entry(f) {
                 format!("Some(b{f})")
             } else {
                 "None".to_owned()

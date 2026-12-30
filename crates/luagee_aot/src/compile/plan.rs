@@ -550,8 +550,16 @@ impl Plan {
             return;
         };
         // Whether a module's code ran already, only the runtime knows.
-        let modules = flow.modules.values().flat_map(|f| &flow.infos[*f].callers);
-        self.unsure = modules.map(|caller| caller.site).collect();
+        for &m in flow.modules.values() {
+            for caller in &flow.infos[m].callers {
+                if caller.func == flow.anyone {
+                    self.unsure
+                        .extend(flow.infos[flow.anyone].callers.iter().map(|c| c.site));
+                } else {
+                    self.unsure.insert(caller.site);
+                }
+            }
+        }
         self.unsure.extend(&strangers.meetings);
         let mut disturbed = self.unsure.clone();
         disturbed.extend(&strangers.sites);
@@ -581,9 +589,19 @@ impl Plan {
         // function that waits is called like any other, by its value, a handler's name or the library, it does.
         let calls = &waiting - &waits_in_sight(flow);
         let keeps = |f: &FuncId| flow.hir.funcs[*f].body.has_any(&calls);
+        let anyone_keeps = self
+            .calls
+            .get(&flow.anything)
+            .is_some_and(|fs| fs.iter().any(keeps));
         let creations = strangers.creations.iter().copied();
         self.recorded = creations
-            .filter(|site| self.calls.get(site).into_iter().flatten().any(keeps))
+            .filter(|site| {
+                self.calls
+                    .get(site)
+                    .into_iter()
+                    .flatten()
+                    .any(|f| (*f == flow.anyone && anyone_keeps) || keeps(f))
+            })
             .collect();
         debug_assert_eq!(self.leading_to(flow, &self.asked_at).1, self.asked_at);
     }
@@ -608,7 +626,9 @@ impl Plan {
                 if made.is_some_and(|made| made.contains(&caller.site)) {
                     continue;
                 }
-                leading.insert(caller.site);
+                if caller.func != flow.anyone {
+                    leading.insert(caller.site);
+                }
                 if !std::mem::replace(&mut found[caller.func], true) {
                     next.push(caller.func);
                 }
@@ -674,7 +694,7 @@ impl Plan {
         for (f, func) in flow.hir.funcs.iter().enumerate() {
             let mut sites = Vec::new();
             let mut loops = Vec::new();
-            if flow.infos[f].reached {
+            if flow.infos[f].reached || (f == flow.anyone && !flow.infos[f].callers.is_empty()) {
                 sites_of(&func.body, &mut sites, &mut loops);
             }
             for e in &sites {

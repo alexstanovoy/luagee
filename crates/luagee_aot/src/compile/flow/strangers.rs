@@ -42,6 +42,10 @@ pub struct Strangers {
     loaded: BTreeMap<usize, BTreeSet<FuncId>>,
     /// The tables and functions the program hands them, by itself.
     handed: BTreeSet<Obj>,
+    /// Sets already handed over in this pass, by `Set::id`.
+    handed_sets: HashSet<u32>,
+    /// Cached `familiar` results by `Set::id`.
+    familiar: HashMap<u32, Ty>,
     /// All they can get at.
     pub known: BTreeSet<Obj>,
     /// The places whose types are what their values have in common.
@@ -95,6 +99,8 @@ impl Flow<'_> {
             untold: HashSet::default(),
             loaded: BTreeMap::new(),
             handed: BTreeSet::new(),
+            handed_sets: HashSet::default(),
+            familiar: HashMap::default(),
             known: BTreeSet::new(),
             wide: HashSet::default(),
             varies: varies.collect(),
@@ -131,6 +137,7 @@ impl Flow<'_> {
             strangers.stores.clear();
             strangers.untold.clear();
             strangers.handed.clear();
+            strangers.handed_sets.clear();
         }
         if let Some(environment) = self.strangers.as_ref().map(|s| s.environment) {
             self.join(environment, &Ty::obj(GLOBALS as Obj));
@@ -160,7 +167,21 @@ impl Flow<'_> {
 
     /// Whether a value may be a table or a function whose maker nobody knows.
     pub fn may_be_strange(&self, ty: &Ty) -> bool {
-        self.strangers.is_some() && ty.objects().iter().any(|o| self.is_strangers(*o))
+        let (Some(strangers), Some(objs)) = (&self.strangers, &ty.objs) else {
+            return false;
+        };
+        if objs
+            .tables()
+            .binary_search(&(strangers.class as Obj))
+            .is_ok()
+        {
+            return true;
+        }
+        objs.functions()
+            .iter()
+            .rev()
+            .take_while(|o| **o >= HOST)
+            .any(|o| self.is_strangers(*o))
     }
 
     /// Whether an object stands for those of strangers. What some functions of a host do is known.
@@ -220,8 +241,10 @@ impl Flow<'_> {
 
     /// Notes that strangers have some values from here on.
     pub(super) fn hand_over(&mut self, ty: &Ty) {
-        if let Some(strangers) = &mut self.strangers {
-            strangers.handed.extend(ty.objects());
+        if let (Some(strangers), Some(objs)) = (&mut self.strangers, &ty.objs)
+            && strangers.handed_sets.insert(objs.id())
+        {
+            strangers.handed.extend(objs.items());
         }
     }
 
@@ -380,12 +403,29 @@ impl Flow<'_> {
     }
 
     /// The tables and functions of the program itself among some values.
-    fn familiar(&self, ty: &Ty) -> Ty {
-        let mut left = Ty::BOTTOM;
-        for o in ty.objects().iter().filter(|o| !self.is_strangers(**o)) {
-            left.join(&Ty::obj(*o));
+    fn familiar(&mut self, ty: &Ty) -> Ty {
+        let Some(objs) = &ty.objs else {
+            return Ty::BOTTOM;
+        };
+        let id = objs.id();
+        if let Some(known) = self.strangers.as_ref().and_then(|s| s.familiar.get(&id)) {
+            return known.clone();
         }
-        left
+        let result = if !self.may_be_strange(ty) {
+            ty.keep(ty::TABLE | ty::FUNC)
+        } else {
+            let left: Vec<Obj> = objs
+                .items()
+                .iter()
+                .copied()
+                .filter(|o| !self.is_strangers(*o))
+                .collect();
+            Ty::objs(left)
+        };
+        if let Some(strangers) = &mut self.strangers {
+            strangers.familiar.insert(id, result.clone());
+        }
+        result
     }
 
     /// Notes that the call being walked asks for what only a run can tell. False in a program without strangers, where
@@ -434,11 +474,12 @@ impl Flow<'_> {
     /// other source gets there.
     pub(super) fn known_sources(&self, site: usize) -> Many {
         let loaded = self.strangers.as_ref().and_then(|s| s.loaded.get(&site));
-        let mut known = Ty::BOTTOM;
-        for f in loaded.into_iter().flatten() {
-            known.join(&Ty::obj(FUNCTION + *f as Obj));
-        }
-        Many::one(known)
+        let objs: Vec<Obj> = loaded
+            .into_iter()
+            .flatten()
+            .map(|f| FUNCTION + *f as Obj)
+            .collect();
+        Many::one(Ty::objs(objs))
     }
 
     /// Walks a call that may ask for something only a run can tell: then it gives anything besides, or code nobody knows
@@ -715,7 +756,8 @@ impl Flow<'_> {
                         found.insert(loc);
                     }
                 }
-                classes = self.classes_of(&self.familiar(&held));
+                let known = self.familiar(&held);
+                classes = self.classes_of(&known);
             }
         }
         let mut called = BTreeSet::new();
@@ -849,5 +891,60 @@ mod tests {
         counter.widen(Num::int(0.0, 5.0));
         assert!(counter.num.far);
         assert_eq!(in_common(&counter, 2), counter);
+    }
+
+    #[test]
+    fn familiar_and_known_sources_intern_at_most_one_set_on_large_inputs() {
+        use super::super::super::Folders;
+        use super::super::super::hir::Hir;
+        use super::super::super::set::Set;
+
+        Set::forget();
+        let mut hir = Hir::default();
+        let main = hir.add_chunk(b"return 1", b"=main").expect("parse");
+        let mut folders = Folders::default();
+        let mut flow = Flow::new(hir, main, &mut folders);
+        flow.meet_strangers(&[], false);
+        let strange_class = flow.strangers.as_ref().expect("strangers").class as Obj;
+
+        const N: usize = 512;
+        let mut raw = Vec::with_capacity(N + 2);
+        let mut expected_familiar = Vec::with_capacity(N);
+        for i in 0..N {
+            let obj = FUNCTION + i as Obj;
+            raw.push(obj);
+            expected_familiar.push(obj);
+        }
+        raw.push(strange_class);
+        raw.push(HOST);
+        let mixed = Ty::objs(raw).or(&Ty::STR);
+
+        let before_familiar = Set::count();
+        let got = flow.familiar(&mixed);
+        let added_familiar = Set::count() - before_familiar;
+        assert_eq!(got.objects(), &expected_familiar[..]);
+        assert!(got.only(ty::FUNC));
+        assert!(
+            added_familiar <= 1,
+            "familiar must intern at most 1 Set for N={N}, interned {added_familiar}"
+        );
+
+        // No strange objects: fast path interns 0 additional sets.
+        let before_clean = Set::count();
+        let clean = flow.familiar(&got);
+        assert_eq!(Set::count() - before_clean, 0);
+        assert_eq!(clean, got);
+
+        for f in 0..N {
+            flow.note_known_source(0, f);
+        }
+        let before_sources = Set::count();
+        let sources = flow.known_sources(0);
+        let added_sources = Set::count() - before_sources;
+        assert_eq!(sources.get(0).objects(), &expected_familiar[..]);
+        assert!(
+            added_sources <= 1,
+            "known_sources must intern at most 1 Set for N={N}, interned {added_sources}"
+        );
     }
 }

@@ -1700,10 +1700,12 @@ impl Emit<'_, '_> {
                 "if {choice} == [NIL; 2] {{ {choice}[1] = vm.no_file({given}, {opening}){fails}; }}"
             ));
         }
-        let functions = known
+        let functions: Vec<u32> = known
             .iter()
-            .filter_map(|(_, known)| known.as_ref()?.as_ref().ok());
-        let function = functions.fold(Ty::NIL, |ty, f| ty.or(&Ty::obj(FUNCTION + *f as u32)));
+            .filter_map(|(_, known)| known.as_ref()?.as_ref().ok())
+            .map(|f| FUNCTION + *f as u32)
+            .collect();
+        let function = Ty::objs(functions).or(&Ty::NIL);
         [(0, function), (1, Ty::STR.or(&Ty::NIL))].map(|(i, ty)| Val {
             code: format!("{choice}[{i}]"),
             repr: Repr::Value,

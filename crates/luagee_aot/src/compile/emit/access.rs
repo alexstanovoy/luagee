@@ -614,7 +614,7 @@ impl Emit<'_, '_> {
                     && !place.ty.has(NIL)
                     && !place.ty.is_bottom()
                     && !self.flow.forgets(c)
-                    && self.flow.readers_of(place).contains(&self.cur)
+                    && self.flow.is_read_by(place, self.cur)
             })
     }
 
