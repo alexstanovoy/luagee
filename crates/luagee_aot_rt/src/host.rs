@@ -873,8 +873,26 @@ impl Lua {
         }
     }
 
-    /// The state for calls that need no call of the program around them.
+    /// A trusted top-level setup borrow with fresh per-call fuel, independent of the last script call.
+    /// Setup never spends tick fuel; host callbacks receive their active VM directly and share the
+    /// executing call's budget.
     pub fn vm(&mut self) -> Vm<'_> {
+        let base = self.vm.top;
+        if self.vm.x.hosting == 0 {
+            self.vm.forget_error();
+            let budget = match self.vm.x.program.counts {
+                true => i64::try_from(self.limits.fuel_per_call).unwrap_or(rt::ENDLESS),
+                false => rt::ENDLESS,
+            };
+            self.vm.fuel.fill(budget);
+        }
+        Vm {
+            vm: &mut self.vm,
+            base,
+        }
+    }
+
+    fn unarmed_vm(&mut self) -> Vm<'_> {
         let base = self.vm.top;
         Vm {
             vm: &mut self.vm,
@@ -983,7 +1001,8 @@ impl Lua {
     /// What it raised.
     pub fn run(&mut self, args: &[Value]) -> Result<Vec<Value>, Error> {
         let (budget, limit) = self.call_budget();
-        if let Err(error) = self.vm().check_given(args) {
+        self.vm.forget_error();
+        if let Err(error) = self.unarmed_vm().check_given(args) {
             return Err(self.taken(error, limit));
         }
         let main = rt::Value::func(self.vm.x.program.main_index);
@@ -1022,7 +1041,8 @@ impl Lua {
         limit: Limit,
         charge_tick: bool,
     ) -> (Result<Vec<Value>, Error>, u64) {
-        if let Err(error) = self.vm().check_call(function.into(), args) {
+        self.vm.forget_error();
+        if let Err(error) = self.unarmed_vm().check_call(function.into(), args) {
             return (Err(self.taken(error, limit)), 0);
         }
         self.enter(function.into(), args, budget, limit, charge_tick)
@@ -1091,7 +1111,7 @@ impl Lua {
         let prev_floor = self
             .vm
             .set_stack_floor(stack_size(&self.limits), CALL_STACK);
-        let result = f(&mut self.vm());
+        let result = f(&mut self.unarmed_vm());
         self.vm.restore_stack_floor(prev_floor);
         self.vm.top = top;
         self.vm.x.c_depth = 0;
@@ -1165,7 +1185,11 @@ impl Lua {
     }
 
     fn gives<T>(&mut self, f: impl FnOnce(&mut Vm<'_>) -> Result<T, LuaError>) -> Result<T, Error> {
-        f(&mut self.vm()).map_err(|error| self.taken(error, Limit::FuelPerCall))
+        if self.vm.x.hosting == 0 {
+            self.vm.forget_error();
+            self.vm.fuel.fill(rt::ENDLESS);
+        }
+        f(&mut self.unarmed_vm()).map_err(|error| self.taken(error, Limit::FuelPerCall))
     }
 
     /// Gives a tick its fuel.
@@ -1246,7 +1270,7 @@ impl Lua {
             Some(proto) if proto.globals == Globals::Program && program.loading.is_none() => {
                 return Err(runtime(&format!(
                     "{} was compiled to have the program's globals",
-                    self.vm().place(proto)
+                    self.unarmed_vm().place(proto)
                 )));
             }
             None if !is_loaded(proto) => return Err(runtime("Lua function expected")),
@@ -1758,5 +1782,60 @@ mod tests {
                 "lost an unstarted finalizer at tick budget {budget}"
             );
         }
+    }
+
+    #[cfg(feature = "fuel")]
+    #[test]
+    fn lua_vm_arms_per_call_fuel_and_restores_on_drop() {
+        static COUNTED: Program = rt::empty_program(true);
+        let keys = Keys {
+            hash: [1, 2],
+            random: 0,
+        };
+        let limits = Limits::DEFAULT
+            .with_fuel_per_call(0)
+            .with_fuel_per_tick(500);
+        let mut lua = Lua::open(&COUNTED, limits, keys);
+        let globals = lua.globals();
+
+        assert_eq!(
+            lua.vm().raw_get_field(globals, b"math"),
+            Err(LuaError::Limit(Limit::FuelPerCall))
+        );
+        assert_eq!(
+            lua.vm().new_table(),
+            Err(LuaError::Limit(Limit::FuelPerCall))
+        );
+        // Top-level setup borrow never spends tick fuel and restores ENDLESS on drop.
+        assert_eq!(lua.tick_fuel_left(), 500);
+        assert!(lua.global("math").is_ok());
+
+        // Fresh per-call budget per borrow, independent of tick fuel and prior borrows.
+        lua.set_limits(
+            Limits::DEFAULT
+                .with_fuel_per_call(20)
+                .with_fuel_per_tick(500),
+        )
+        .expect("limits");
+        {
+            let mut vm = lua.vm();
+            assert_eq!(vm.fuel_left(), 20);
+            vm.charge_fuel(15).expect("15 <= 20");
+            assert_eq!(vm.fuel_left(), 5);
+            assert_eq!(vm.charge_fuel(6), Err(LuaError::Limit(Limit::FuelPerCall)));
+        }
+        assert_eq!(lua.tick_fuel_left(), 500);
+        assert_eq!(lua.vm().fuel_left(), 20);
+        assert!(lua.vm().raw_get_field(globals, b"math").is_ok());
+        assert_eq!(lua.tick_fuel_left(), 500);
+
+        // `with_budget` uses its own explicit budget rather than `limits.fuel_per_call`.
+        let (res, spent) = lua.with_budget(100, Limit::FuelPerCall, |vm| {
+            assert_eq!(vm.fuel_left(), 100);
+            vm.charge_fuel(35)?;
+            Ok(vm.fuel_left())
+        });
+        assert_eq!(res, Ok(65));
+        assert_eq!(spent, 35);
     }
 }

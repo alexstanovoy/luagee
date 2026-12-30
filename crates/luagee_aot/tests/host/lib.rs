@@ -1637,6 +1637,45 @@ mod with_fuel {
             assert_eq!((given, spent), (Err(Error::Limit(Limit::FuelPerCall)), 10_000));
         });
     }
+
+    #[test]
+    fn lua_vm_arms_per_call_fuel_and_matches_interpreter() {
+        with(|world| {
+            let globals = world.lua.globals();
+            world.lua.set_limits(limits().with_fuel_per_call(0).with_fuel_per_tick(50_000)).expect("limits");
+            assert!(matches!(
+                world.lua.vm().raw_get_field(globals, b"math"),
+                Err(LuaError::Limit(Limit::FuelPerCall))
+            ));
+            assert!(matches!(
+                world.lua.vm().new_table(),
+                Err(LuaError::Limit(Limit::FuelPerCall))
+            ));
+            // Top-level Lua::vm() borrows never spend tick fuel, and Lua::global stays unmetered at top level.
+            assert_eq!(world.lua.tick_fuel_left(), 50_000);
+            assert!(matches!(world.lua.global("math"), Ok(Value::Table(_))));
+
+            // Tight per-call budget applies across calls on one borrow and refreshes on the next.
+            world.lua.set_limits(limits().with_fuel_per_call(25).with_fuel_per_tick(50_000)).expect("limits");
+            {
+                let vm = &mut world.lua.vm();
+                assert_eq!(vm.fuel_left(), 25);
+                assert!(matches!(vm.raw_get_field(globals, b"math"), Ok(Value::Table(_))));
+                assert!(vm.fuel_left() < 25);
+                assert!(matches!(vm.charge_fuel(25), Err(LuaError::Limit(Limit::FuelPerCall))));
+            }
+            assert_eq!(world.lua.tick_fuel_left(), 50_000);
+            assert_eq!(world.lua.vm().fuel_left(), 25);
+
+            // Restoring normal limits preserves exact call and callback fuel accounting.
+            world.lua.set_limits(limits().with_fuel_per_call(10_000).with_fuel_per_tick(50_000)).expect("limits");
+            let charge = world.lua.global("Charge").expect("Charge");
+            let (given, spent) = world.lua.call_with_budget(charge, &[Value::Number(1_234.0)], 5_000, Limit::FuelPerCall, true);
+            assert_eq!(given, Ok(Vec::new()));
+            assert!((1_234..1_350).contains(&spent), "{spent}");
+            assert_eq!(world.lua.tick_fuel_left(), 50_000 - spent);
+        });
+    }
 }
 
 #[cfg(not(feature = "counts"))]
