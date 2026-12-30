@@ -15,7 +15,9 @@ use luagee_core::{Fuel, Limit, Limits, shown};
 
 use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
 use crate::lexer::SyntaxError;
-use crate::parser::{CaptureMode, ParseError, ParsedChunk, parse};
+use crate::parser::{
+    CaptureMode, ParseError, ParsedChunk, StackGuard, parse_with_work_and_stack_guard,
+};
 use crate::scope::ScopeIndex;
 
 /// The registers a function may use (Lua 5.1's limit is 250).
@@ -34,6 +36,8 @@ pub enum CheckError {
     Syntax(SyntaxError),
     /// Hard resource limit hit during parsing (memory or fuel).
     Limit(Limit),
+    /// Native stack floor reached during recursive parsing or validation.
+    StackOverflow,
 }
 
 impl From<ParseError> for CheckError {
@@ -41,6 +45,7 @@ impl From<ParseError> for CheckError {
         match error {
             ParseError::Syntax(syntax) => CheckError::Syntax(syntax),
             ParseError::Limit(limit) => CheckError::Limit(limit),
+            ParseError::StackOverflow => CheckError::StackOverflow,
         }
     }
 }
@@ -65,7 +70,7 @@ impl CheckError {
                 error.line,
                 format!("{chunk}:{}: {}", error.line, error.message),
             )),
-            CheckError::Limit(_) => None,
+            CheckError::Limit(_) | CheckError::StackOverflow => None,
         }
     }
 }
@@ -77,17 +82,36 @@ pub fn parse_and_check(
     limits: &Limits,
     fuel: &mut Fuel,
 ) -> Result<ParsedChunk, CheckError> {
+    parse_and_check_with_stack_guard(source, limits, fuel, None)
+}
+
+/// Parses and validates `source` with optional native stack-floor protection at every recursive
+/// parser and semantic checker entry.
+pub fn parse_and_check_with_stack_guard(
+    source: &[u8],
+    limits: &Limits,
+    fuel: &mut Fuel,
+    stack_guard: StackGuard,
+) -> Result<ParsedChunk, CheckError> {
     if source.first() == Some(&0x1b) {
         return Err(CheckError::Bytecode);
     }
-    let chunk = parse(
+    let chunk = parse_with_work_and_stack_guard(
         source,
         limits.syntax_depth,
         limits.string_length,
         limits.memory,
         fuel,
+        NoWork,
+        stack_guard,
     )?;
-    validate(&chunk, limits.syntax_depth, limits.function_upvalues, fuel)?;
+    validate_with_stack_guard(
+        &chunk,
+        limits.syntax_depth,
+        limits.function_upvalues,
+        fuel,
+        stack_guard,
+    )?;
     Ok(chunk)
 }
 
@@ -99,6 +123,17 @@ pub fn validate(
     max_upvalues: u8,
     fuel: &mut Fuel,
 ) -> Result<(), CheckError> {
+    validate_with_stack_guard(chunk, max_depth, max_upvalues, fuel, None)
+}
+
+/// Validates a parsed chunk with optional native stack-floor protection.
+pub fn validate_with_stack_guard(
+    chunk: &ParsedChunk,
+    max_depth: u32,
+    max_upvalues: u8,
+    fuel: &mut Fuel,
+    stack_guard: StackGuard,
+) -> Result<(), CheckError> {
     let mut checker = Checker {
         functions: Vec::new(),
         scope: ScopeIndex::new(),
@@ -107,6 +142,7 @@ pub fn validate(
         depth: 0,
         max_depth,
         max_upvalues: usize::from(max_upvalues),
+        stack_guard,
         goto_order: 0,
         fuel,
     };
@@ -191,6 +227,7 @@ struct Checker<'c, 'f> {
     depth: u32,
     max_depth: u32,
     max_upvalues: usize,
+    stack_guard: StackGuard,
     goto_order: usize,
     fuel: &'f mut Fuel,
 }
@@ -233,6 +270,11 @@ impl Checker<'_, '_> {
                 line: self.functions.last().map_or(0, |f| f.line),
                 message: "chunk has too many syntax levels".into(),
             }));
+        }
+        if let Some((floor, below)) = self.stack_guard
+            && below(floor)
+        {
+            return Err(CheckError::StackOverflow);
         }
         Ok(())
     }

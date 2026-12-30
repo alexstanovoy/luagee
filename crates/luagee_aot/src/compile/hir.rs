@@ -394,6 +394,7 @@ impl Hir {
         let tree = match parse_and_check(source, &limits, &mut fuel) {
             Ok(tree) => tree,
             Err(CheckError::Limit(limit)) => return Err(limit.to_string()),
+            Err(CheckError::StackOverflow) => return Err("stack overflow".to_owned()),
             Err(err) => {
                 let (_, message) = err
                     .format_for_chunk(&shown)

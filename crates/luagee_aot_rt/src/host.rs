@@ -958,13 +958,24 @@ impl Lua {
     ///
     /// By default, the runtime computes its native stack guard from [`stack_size`]`(&limits)`,
     /// which assumes the thread was spawned with that full stack reservation. Hosts running on
-    /// smaller fixed-size worker threads (for example 8 MiB or 16 MiB) call `set_stack_bytes` with
-    /// the thread's real stack size so compiled and dynamic recursion raises Lua's catchable
-    /// `"stack overflow"` error before reaching the OS stack guard page.
+    /// smaller fixed-size worker threads (for example 8 MiB or 16 MiB) should call
+    /// `set_stack_bytes` near the top of the thread with the thread's total stack size. The stack
+    /// floor is anchored to the call site and thread where `set_stack_bytes` is called so multiple
+    /// `Lua` states on the same thread, deep host call frames above a Lua entry, and native
+    /// recursion in dynamic parsing (`syntax_depth`) or pattern matching (`pattern_depth`) all
+    /// raise Lua's catchable `"stack overflow"` error before reaching the OS stack guard page.
+    ///
+    /// If a `Send` state is moved to another thread, call `set_stack_bytes` again near the top of
+    /// the new thread; otherwise the guard falls back to the entry frame of each call.
     ///
     /// Passing `0` restores the default [`stack_size`]`(&limits)` behavior.
     pub fn set_stack_bytes(&mut self, bytes: usize) {
         self.vm.x.host_stack_bytes = (bytes != 0).then_some(bytes);
+        if bytes != 0 {
+            self.vm.note_stack_top();
+        } else {
+            self.vm.clear_stack_top();
+        }
     }
 
     /// The host-supplied native stack budget configured by [`Lua::set_stack_bytes`], if any.
@@ -1090,12 +1101,14 @@ impl Lua {
         }
         if let Some(loading) = program.loading {
             let name = format!("@{chunk}");
+            let prev_floor = self.vm.ensure_host_stack_floor();
             let loaded = self.gives(|vm| {
                 let name = vm.new_string(name.as_bytes())?;
                 let loaded = (loading.load)(vm.vm, source, name.into());
                 vm.spent(loaded)
-            })?;
-            return match loaded {
+            });
+            self.vm.restore_stack_floor(prev_floor);
+            return match loaded? {
                 Ok(function) => Ok(function.into()),
                 Err(fault) => Err(Error::Syntax {
                     chunk: chunk.to_owned(),

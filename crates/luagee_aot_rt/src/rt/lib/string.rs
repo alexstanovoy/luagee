@@ -8,7 +8,8 @@ use luagee_core::format::{
 };
 use luagee_core::fuel;
 use luagee_core::pattern::{
-    AnalyzedPattern, CaptureBuf, PatternError, is_plain, search_analyzed_or_fallback,
+    AnalyzedPattern, CaptureBuf, PatternError, is_plain,
+    search_analyzed_or_fallback_with_stack_guard,
 };
 use luagee_core::string::{
     self as core_str, PLAIN_STACK_LEN, RepError, ResolvedCapture, build_rep, byte_at, byte_range,
@@ -125,6 +126,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn pattern_error(&mut self, e: PatternError) -> Thrown {
         match e {
+            PatternError::Message("stack overflow") => self.stack_overflow(),
             PatternError::Message(message) => self.error(message),
             PatternError::Limit(limit) => self.end(limit),
         }
@@ -187,8 +189,9 @@ impl Vm {
         let compiled = self.compile_cached(p, anchors)?;
         let (mut a, mut b) = ([0; 8], [0; 8]);
         let max_depth = self.x.limits.pattern_depth;
+        let guard = self.stack_floor_guard();
         let found = self.with_core_fuel(|fuel| {
-            search_analyzed_or_fallback(
+            search_analyzed_or_fallback_with_stack_guard(
                 compiled.as_deref(),
                 self.bytes(s, &mut a),
                 self.bytes(p, &mut b),
@@ -199,6 +202,7 @@ impl Vm {
                 &mut fuel.left,
                 fuel.limit,
                 &mut NoWork,
+                guard,
             )
         });
         found.map_err(|e| self.pattern_error(e))
@@ -335,8 +339,9 @@ impl Vm {
             source.len(),
             max,
             |vm, at, max_depth| {
+                let guard = vm.stack_floor_guard();
                 vm.with_core_fuel(|fuel| {
-                    search_analyzed_or_fallback(
+                    search_analyzed_or_fallback_with_stack_guard(
                         compiled,
                         source,
                         pattern,
@@ -347,6 +352,7 @@ impl Vm {
                         &mut fuel.left,
                         fuel.limit,
                         &mut NoWork,
+                        guard,
                     )
                 })
                 .map_err(|e| vm.pattern_error(e))
@@ -424,9 +430,10 @@ impl Vm {
                 len,
                 max,
                 |vm, at, max_depth| {
+                    let guard = vm.stack_floor_guard();
                     vm.with_core_fuel(|fuel| {
                         let (mut a, mut b) = ([0; 8], [0; 8]);
-                        search_analyzed_or_fallback(
+                        search_analyzed_or_fallback_with_stack_guard(
                             compiled.as_deref(),
                             vm.bytes(s, &mut a),
                             vm.bytes(p, &mut b),
@@ -437,6 +444,7 @@ impl Vm {
                             &mut fuel.left,
                             fuel.limit,
                             &mut NoWork,
+                            guard,
                         )
                     })
                     .map_err(|e| vm.pattern_error(e))

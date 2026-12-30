@@ -12,7 +12,7 @@ use crate::work::{NoWork, Work, WorkSink};
 
 use super::{
     ByteSet, CaptureBuf, ERR_PATTERN_TOO_COMPLEX, MAX_CAPTURES, Matcher, POSITION, PatternError,
-    balance_bounded, class_end, find_byte, run_find,
+    StackGuard, balance_bounded, class_end, find_byte, run_find,
 };
 
 /// Maximum analyzed operations stored inline in [`AnalyzedPattern`].
@@ -261,11 +261,59 @@ pub fn search_analyzed_or_fallback<W: WorkSink>(
     fuel_limit: Limit,
     work: &mut W,
 ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
+    search_analyzed_or_fallback_with_stack_guard(
+        analyzed,
+        source,
+        raw_pattern,
+        from,
+        anchors,
+        check_captures,
+        max_depth,
+        fuel,
+        fuel_limit,
+        work,
+        None,
+    )
+}
+
+/// Searches `source` using `analyzed` when present, otherwise falling back to [`Matcher`],
+/// checking `stack_guard` at every native pattern recursion step.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn search_analyzed_or_fallback_with_stack_guard<W: WorkSink>(
+    analyzed: Option<&AnalyzedPattern>,
+    source: &[u8],
+    raw_pattern: &[u8],
+    from: usize,
+    anchors: bool,
+    check_captures: bool,
+    max_depth: u32,
+    fuel: &mut u64,
+    fuel_limit: Limit,
+    work: &mut W,
+    stack_guard: StackGuard,
+) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
     match analyzed {
-        Some(analyzed) => analyzed.search(source, from, max_depth, fuel, fuel_limit, work),
+        Some(analyzed) => analyzed.search_with_stack_guard(
+            source,
+            from,
+            max_depth,
+            fuel,
+            fuel_limit,
+            work,
+            stack_guard,
+        ),
         None => {
             let anchored = anchors && raw_pattern.first() == Some(&b'^');
-            let mut m = Matcher::with_work(source, raw_pattern, max_depth, *fuel, fuel_limit, work);
+            let mut m = Matcher::with_work_and_stack_guard(
+                source,
+                raw_pattern,
+                max_depth,
+                *fuel,
+                fuel_limit,
+                work,
+                stack_guard,
+            );
             let outcome = run_find(&mut m, from, anchored, check_captures);
             *fuel = m.fuel;
             let Some((start, end)) = outcome? else {
@@ -817,14 +865,43 @@ impl AnalyzedPattern {
         fuel_limit: Limit,
         work: &mut W,
     ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
+        self.search_with_stack_guard(source, at, max_depth, fuel, fuel_limit, work, None)
+    }
+
+    /// Searches `source` from `from`, enforcing `max_depth` and optional native `stack_guard`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_stack_guard<W: WorkSink>(
+        &self,
+        source: &[u8],
+        at: usize,
+        max_depth: u32,
+        fuel: &mut u64,
+        fuel_limit: Limit,
+        work: &mut W,
+        stack_guard: StackGuard,
+    ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
         match usize::from(self.capture_len) {
-            0 => self.search_n::<0, W>(source, at, max_depth, fuel, fuel_limit, work),
-            1..=4 => self.search_n::<4, W>(source, at, max_depth, fuel, fuel_limit, work),
-            5..=8 => self.search_n::<8, W>(source, at, max_depth, fuel, fuel_limit, work),
-            _ => self.search_n::<MAX_CAPTURES, W>(source, at, max_depth, fuel, fuel_limit, work),
+            0 => self.search_n::<0, W>(source, at, max_depth, fuel, fuel_limit, work, stack_guard),
+            1..=4 => {
+                self.search_n::<4, W>(source, at, max_depth, fuel, fuel_limit, work, stack_guard)
+            }
+            5..=8 => {
+                self.search_n::<8, W>(source, at, max_depth, fuel, fuel_limit, work, stack_guard)
+            }
+            _ => self.search_n::<MAX_CAPTURES, W>(
+                source,
+                at,
+                max_depth,
+                fuel,
+                fuel_limit,
+                work,
+                stack_guard,
+            ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_n<const N: usize, W: WorkSink>(
         &self,
         source: &[u8],
@@ -833,6 +910,7 @@ impl AnalyzedPattern {
         fuel: &mut u64,
         fuel_limit: Limit,
         work: &mut W,
+        stack_guard: StackGuard,
     ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
         if at > source.len() {
             return Ok(None);
@@ -841,6 +919,7 @@ impl AnalyzedPattern {
             captures: [(0, 0); N],
             depth: 0,
             max_depth,
+            stack_guard,
             fuel,
             fuel_limit,
             work,
@@ -1059,6 +1138,7 @@ struct ExecTrial<'a, const N: usize, W: WorkSink> {
     captures: [(usize, usize); N],
     depth: u32,
     max_depth: u32,
+    stack_guard: StackGuard,
     fuel: &'a mut u64,
     fuel_limit: Limit,
     work: &'a mut W,
@@ -1100,6 +1180,11 @@ impl<const N: usize, W: WorkSink> ExecTrial<'_, N, W> {
     fn enter(&mut self) -> Result<(), PatternError> {
         if self.depth >= self.max_depth {
             return Err(PatternError::Message(ERR_PATTERN_TOO_COMPLEX));
+        }
+        if let Some((floor, below)) = self.stack_guard
+            && below(floor)
+        {
+            return Err(PatternError::Message("stack overflow"));
         }
         self.depth += 1;
         Ok(())

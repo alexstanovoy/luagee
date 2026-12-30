@@ -2820,6 +2820,36 @@ function Small(n)
   return pcall(step, n)
 end
 
+function RecurseAndCall(n, cb)
+  if n <= 0 then
+    return cb()
+  end
+  local a, b, c, d = n + 1, n + 2, n + 3, n + 4
+  local r1, r2 = RecurseAndCall(n - 1, cb)
+  return r1, r2, a + b + c + d
+end
+
+function RecurseToFloorThen(cb)
+  local called = false
+  local out_ok, out_err
+  local function step(n)
+    if n <= 0 then
+      local ok, err = pcall(step, 48)
+      if not ok then
+        assert(string.find(tostring(err), "stack overflow"), "expected stack overflow at floor, got: " .. tostring(err))
+        called = true
+        out_ok, out_err = pcall(cb)
+      end
+      return 0
+    end
+    local v1, v2, v3, v4, v5, v6, v7, v8 = n, n+1, n+2, n+3, n+4, n+5, n+6, n+7
+    local sub = step(n - 1)
+    return sub + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8
+  end
+  step(48)
+  return called, out_ok, out_err
+end
+
 function Ping(x)
   return x + 1
 end
@@ -2846,27 +2876,11 @@ const HOST_STACK_BUDGET_RUNNER: &str = r##"
 mod closed_prog;
 mod open_prog;
 
+use std::sync::{Arc, Mutex};
+
 const HASH: [u64; 2] = [0x2468_1357_9bdf_ace0, 0x1357_2468_ace0_9bdf];
 
-const MAIN_SRC: &str = r#"
-local deep60 = require("deep60")
-
-function Probe(n)
-  return pcall(deep60.rec, n)
-end
-
-function Small(n)
-  local function step(k)
-    if k <= 0 then return 1 end
-    return 1 + step(k - 1)
-  end
-  return pcall(step, n)
-end
-
-function Ping(x)
-  return x + 1
-end
-"#;
+const MAIN_SRC: &str = include_str!("scripts/main.lua");
 
 fn deep60_dynamic_source() -> String {
     let mut s = String::from("local function rec(n)\n");
@@ -2974,6 +2988,332 @@ fn run_budget_check(
     }
 }
 
+fn nested_parens_source(depth: usize) -> String {
+    let mut s = String::with_capacity(depth * 2 + 16);
+    s.push_str("return ");
+    for _ in 0..depth {
+        s.push('(');
+    }
+    s.push('1');
+    for _ in 0..depth {
+        s.push(')');
+    }
+    s
+}
+
+fn eq_chain_source(terms: usize) -> String {
+    let mut s = String::with_capacity(terms * 5 + 16);
+    s.push_str("local x = 1; return x");
+    for _ in 1..terms {
+        s.push_str(" == x");
+    }
+    s
+}
+
+#[inline(never)]
+fn burn_host_stack<R>(frames_32k: usize, f: impl FnOnce() -> R) -> R {
+    if frames_32k == 0 {
+        return f();
+    }
+    let mut buf = [0u8; 32 << 10];
+    buf[0] = frames_32k as u8;
+    let keep = std::hint::black_box(buf);
+    let out = burn_host_stack(frames_32k - 1, f);
+    std::hint::black_box(keep[0]);
+    out
+}
+
+fn run_two_states_one_thread(program: &'static luagee_aot_rt::rt::Program, label: &'static str) {
+    let stack_bytes = 16 << 20;
+    std::thread::Builder::new()
+        .name(format!("two-states-{label}"))
+        .stack_size(stack_bytes)
+        .spawn(move || {
+            let limits = luagee_aot_rt::host::Limits::DEFAULT
+                .with_call_depth(10_000)
+                .with_fuel_per_call(125_000_000)
+                .with_fuel_per_tick(750_000_000);
+            let mut state_a = luagee_aot_rt::host::Lua::open(
+                program,
+                limits,
+                luagee_aot_rt::host::Keys {
+                    hash: HASH,
+                    random: 0,
+                },
+            );
+            let mut state_b = luagee_aot_rt::host::Lua::open(
+                program,
+                limits,
+                luagee_aot_rt::host::Keys {
+                    hash: HASH,
+                    random: 1,
+                },
+            );
+            // Both states anchor near the top of the 16 MiB thread.
+            state_a.set_stack_bytes(stack_bytes);
+            state_b.set_stack_bytes(stack_bytes);
+
+            let main_a = state_a.load("main", MAIN_SRC.as_bytes()).expect("load A");
+            state_a.call(main_a, &[]).expect("run A");
+            let main_b = state_b.load("main", MAIN_SRC.as_bytes()).expect("load B");
+            state_b.call(main_b, &[]).expect("run B");
+            let probe_b = state_b.global("Probe").expect("Probe B");
+            let state_b = Arc::new(Mutex::new(state_b));
+
+            let b_ref = Arc::clone(&state_b);
+            let invoke_b = state_a
+                .function(
+                    "InvokeB",
+                    Arc::new(move |vm, _| {
+                        let mut b = b_ref.lock().expect("lock B");
+                        let out = b
+                            .call(probe_b, &[luagee_aot_rt::host::Value::Number(10_000.0)])
+                            .expect("B pcall Probe(10000)");
+                        assert_eq!(out[0], luagee_aot_rt::host::Value::Boolean(false));
+                        let msg = String::from_utf8_lossy(b.bytes(out[1]).unwrap_or_default())
+                            .into_owned();
+                        assert!(
+                            msg.contains("stack overflow"),
+                            "State B expected stack overflow, got {msg:?}"
+                        );
+                        vm.results(&[luagee_aot_rt::host::Value::Boolean(true)])
+                    }),
+                )
+                .expect("InvokeB");
+            state_a.pin(invoke_b).expect("pin InvokeB");
+
+            let rec_a = state_a.global("RecurseAndCall").expect("RecurseAndCall");
+            for depth in [100.0, 1_000.0, 2_500.0, 5_000.0] {
+                state_a.begin_tick();
+                match state_a.call(rec_a, &[luagee_aot_rt::host::Value::Number(depth), invoke_b]) {
+                    Ok(res) => assert_eq!(res[0], luagee_aot_rt::host::Value::Boolean(true)),
+                    Err(luagee_aot_rt::host::Error::Runtime { message, .. }) => {
+                        assert!(
+                            message.contains("stack overflow"),
+                            "{label} depth {depth}: unexpected error {message:?}"
+                        );
+                    }
+                    Err(other) => panic!("{label} depth {depth}: unexpected {other:?}"),
+                }
+            }
+        })
+        .expect("spawn two-states")
+        .join()
+        .expect("two-states thread must not abort");
+}
+
+fn run_host_frames_above_lua(program: &'static luagee_aot_rt::rt::Program, label: &'static str) {
+    let stack_bytes = 16 << 20;
+    std::thread::Builder::new()
+        .name(format!("host-frames-{label}"))
+        .stack_size(stack_bytes)
+        .spawn(move || {
+            let limits = luagee_aot_rt::host::Limits::DEFAULT
+                .with_call_depth(10_000)
+                .with_fuel_per_call(125_000_000)
+                .with_fuel_per_tick(750_000_000);
+            let mut lua = luagee_aot_rt::host::Lua::open(
+                program,
+                limits,
+                luagee_aot_rt::host::Keys {
+                    hash: HASH,
+                    random: 0,
+                },
+            );
+            lua.set_stack_bytes(stack_bytes);
+            let main = lua.load("main", MAIN_SRC.as_bytes()).expect("load main");
+            lua.call(main, &[]).expect("run main");
+            let probe = lua.global("Probe").expect("Probe");
+
+            // ~3 MiB of host frames above Lua on a 16 MiB thread.
+            burn_host_stack(96, || {
+                let out = lua
+                    .call(probe, &[luagee_aot_rt::host::Value::Number(10_000.0)])
+                    .expect("pcall Probe under 3 MiB host frames");
+                assert_eq!(out[0], luagee_aot_rt::host::Value::Boolean(false));
+                let msg =
+                    String::from_utf8_lossy(lua.bytes(out[1]).unwrap_or_default()).into_owned();
+                assert!(
+                    msg.contains("stack overflow"),
+                    "{label}: expected stack overflow under 3 MiB host frames, got {msg:?}"
+                );
+            });
+        })
+        .expect("spawn host-frames")
+        .join()
+        .expect("host-frames thread must not abort");
+}
+
+fn run_loadstring_at_floor(stack_bytes: usize, syntax_depth: u32, nested_depth: usize) {
+    std::thread::Builder::new()
+        .name(format!("load-floor-{}k-d{syntax_depth}", stack_bytes >> 10))
+        .stack_size(stack_bytes)
+        .spawn(move || {
+            let limits = luagee_aot_rt::host::Limits::DEFAULT
+                .with_call_depth(10_000)
+                .with_syntax_depth(syntax_depth)
+                .with_fuel_per_call(125_000_000)
+                .with_fuel_per_tick(750_000_000);
+            let mut lua = luagee_aot_rt::host::Lua::open(
+                &open_prog::PROGRAM,
+                limits,
+                luagee_aot_rt::host::Keys {
+                    hash: HASH,
+                    random: 0,
+                },
+            );
+            lua.set_stack_bytes(stack_bytes);
+            let main = lua.load("main", MAIN_SRC.as_bytes()).expect("load main");
+            lua.call(main, &[]).expect("run main");
+
+            // Shallow loadstring still succeeds at top level even with large syntax_depth.
+            let shallow = lua
+                .load("shallow", b"return assert(loadstring('return 42'))()")
+                .expect("load shallow");
+            assert_eq!(
+                lua.call(shallow, &[]).expect("run shallow"),
+                vec![luagee_aot_rt::host::Value::Number(42.0)]
+            );
+
+            let parens = nested_parens_source(nested_depth);
+            let eqs = eq_chain_source(nested_depth.min(2_000));
+            let floor_fn = lua
+                .global("RecurseToFloorThen")
+                .expect("RecurseToFloorThen");
+
+            for (name, src) in [("parens", parens), ("eq_chain", eqs)] {
+                lua.begin_tick();
+                let src_val = lua.string(src.as_bytes()).expect("src");
+                lua.set_global("TargetSrc", src_val).expect("TargetSrc");
+
+                // 1. Direct loadstring at depth 0 never aborts.
+                let top_probe = lua
+                    .load("top_probe", b"return pcall(loadstring, TargetSrc)")
+                    .expect("load top_probe");
+                let top_res = lua.call(top_probe, &[]).expect("call top_probe");
+                if top_res[0] == luagee_aot_rt::host::Value::Boolean(false) {
+                    let msg = String::from_utf8_lossy(lua.bytes(top_res[1]).unwrap_or_default())
+                        .into_owned();
+                    assert!(
+                        msg.contains("stack overflow"),
+                        "top {name} unexpected error: {msg:?}"
+                    );
+                }
+
+                // 2. loadstring right at the pcall stack floor never aborts.
+                let cb = lua
+                    .load("floor_cb", b"return loadstring(TargetSrc)")
+                    .expect("load floor_cb");
+                let out = lua.call(floor_fn, &[cb]).expect("call RecurseToFloorThen");
+                assert_eq!(
+                    out[0],
+                    luagee_aot_rt::host::Value::Boolean(true),
+                    "floor {name} did not reach stack floor: {out:?}"
+                );
+                assert_eq!(
+                    out[1],
+                    luagee_aot_rt::host::Value::Boolean(false),
+                    "floor {name} (stack={}KiB, syntax_depth={syntax_depth}) expected pcall false, got {out:?}",
+                    stack_bytes >> 10
+                );
+                let msg =
+                    String::from_utf8_lossy(lua.bytes(out[2]).unwrap_or_default()).into_owned();
+                assert!(
+                    msg.contains("stack overflow"),
+                    "floor {name} expected stack overflow, got {msg:?}"
+                );
+            }
+        })
+        .expect("spawn loadstring-floor")
+        .join()
+        .expect("loadstring-floor thread must not abort");
+}
+
+fn run_pattern_at_floor() {
+    let stack_bytes = 512 << 10;
+    std::thread::Builder::new()
+        .name("pattern-floor-512k".to_owned())
+        .stack_size(stack_bytes)
+        .spawn(move || {
+            let limits = luagee_aot_rt::host::Limits::DEFAULT
+                .with_call_depth(10_000)
+                .with_pattern_depth(200)
+                .with_fuel_per_call(125_000_000)
+                .with_fuel_per_tick(750_000_000);
+            let mut lua = luagee_aot_rt::host::Lua::open(
+                &open_prog::PROGRAM,
+                limits,
+                luagee_aot_rt::host::Keys {
+                    hash: HASH,
+                    random: 0,
+                },
+            );
+            lua.set_stack_bytes(stack_bytes);
+            let main = lua.load("main", MAIN_SRC.as_bytes()).expect("load main");
+            lua.call(main, &[]).expect("run main");
+
+            // Shallow string.find succeeds on 512 KiB thread.
+            let ok_find = lua
+                .load("ok_find", b"return string.find('hello world', 'world')")
+                .expect("load ok_find");
+            assert_eq!(
+                lua.call(ok_find, &[]).expect("ok_find"),
+                vec![
+                    luagee_aot_rt::host::Value::Number(7.0),
+                    luagee_aot_rt::host::Value::Number(11.0),
+                ]
+            );
+
+            // 150-item recursive pattern at depth 0 and at pcall floor (matches linearly in O(N)).
+            let pat_cb = lua
+                .load(
+                    "pat_cb",
+                    b"local pat = string.rep('a?', 150)\n\
+                      local subj = string.rep('a', 150)\n\
+                      return string.find(subj, pat)",
+                )
+                .expect("load pat_cb");
+            let top_pat = lua
+                .load("top_pat", b"local cb = ... return pcall(cb)")
+                .expect("load top_pat");
+            let top_res = lua.call(top_pat, &[pat_cb]).expect("top_pat");
+            if top_res[0] == luagee_aot_rt::host::Value::Boolean(false) {
+                let msg = String::from_utf8_lossy(lua.bytes(top_res[1]).unwrap_or_default())
+                    .into_owned();
+                assert!(
+                    msg.contains("stack overflow") || msg.contains("pattern too complex"),
+                    "top pattern unexpected error: {msg:?}"
+                );
+            }
+
+            let floor_fn = lua
+                .global("RecurseToFloorThen")
+                .expect("RecurseToFloorThen");
+            let out = lua
+                .call(floor_fn, &[pat_cb])
+                .expect("floor string.find must not abort");
+            assert_eq!(
+                out[0],
+                luagee_aot_rt::host::Value::Boolean(true),
+                "floor pattern did not reach stack floor: {out:?}"
+            );
+            assert_eq!(
+                out[1],
+                luagee_aot_rt::host::Value::Boolean(false),
+                "floor pattern expected pcall false, got {out:?}"
+            );
+            let msg =
+                String::from_utf8_lossy(lua.bytes(out[2]).unwrap_or_default()).into_owned();
+            assert!(
+                msg.contains("stack overflow") || msg.contains("pattern too complex"),
+                "floor pattern unexpected error: {msg:?}"
+            );
+        })
+        .expect("spawn pattern-floor")
+        .join()
+        .expect("pattern-floor thread must not abort");
+}
+
 fn main() {
     for stack_bytes in [16 << 20, 8 << 20] {
         std::thread::Builder::new()
@@ -2997,6 +3337,15 @@ fn main() {
             .join()
             .expect("fixed-stack worker thread must not abort or panic");
     }
+
+    run_two_states_one_thread(&closed_prog::PROGRAM, "closed");
+    run_two_states_one_thread(&open_prog::PROGRAM, "open");
+    run_host_frames_above_lua(&closed_prog::PROGRAM, "closed");
+    run_host_frames_above_lua(&open_prog::PROGRAM, "open");
+    run_loadstring_at_floor(2 << 20, 200, 195);
+    run_loadstring_at_floor(16 << 20, 4_000, 3_900);
+    run_pattern_at_floor();
+
     println!("HOST_STACK_BUDGET_OK");
 }
 "##;
@@ -3029,12 +3378,24 @@ fn hosted_fixed_stack_budget_catches_deep_60_local_recursion_without_abort() {
         own_globals: false,
     };
     let host_closed = Host {
-        takes: vec!["Probe".to_owned(), "Small".to_owned(), "Ping".to_owned()],
+        takes: vec![
+            "Probe".to_owned(),
+            "Small".to_owned(),
+            "RecurseAndCall".to_owned(),
+            "RecurseToFloorThen".to_owned(),
+            "Ping".to_owned(),
+        ],
         ..Host::default()
     };
     let host_open = Host {
         loads_more: true,
-        takes: vec!["Probe".to_owned(), "Small".to_owned(), "Ping".to_owned()],
+        takes: vec![
+            "Probe".to_owned(),
+            "Small".to_owned(),
+            "RecurseAndCall".to_owned(),
+            "RecurseToFloorThen".to_owned(),
+            "Ping".to_owned(),
+        ],
         ..Host::default()
     };
     let closed_opts = Options {
@@ -3078,7 +3439,8 @@ fn hosted_fixed_stack_budget_catches_deep_60_local_recursion_without_abort() {
          [workspace]\n\n\
          [dependencies]\n\
          luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"open\", \"fuel\", \"send\"] }}\n\n\
-         [profile.dev]\nopt-level = 1\ndebug = false\n",
+         [profile.dev]\nopt-level = 0\ndebug = false\n\n\
+         [profile.release]\nopt-level = 2\ndebug = false\n",
         own.join("../luagee_aot_rt")
     );
     let manifest_path = folder.join("Cargo.toml");
@@ -3086,19 +3448,25 @@ fn hosted_fixed_stack_budget_catches_deep_60_local_recursion_without_abort() {
         std::fs::write(&manifest_path, manifest).expect("write manifest");
     }
 
-    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args(["run", "--offline", "--quiet", "--manifest-path"])
-        .arg(&manifest_path)
-        .arg("--target-dir")
-        .arg(folder.with_file_name("target_host_stack_budget"))
-        .output()
-        .expect("run host stack budget binary");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("HOST_STACK_BUDGET_OK"),
-        "host stack budget test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    for (label, extra_args) in [
+        ("opt-level=0", &[][..]),
+        ("opt-level=2", &["--release"][..]),
+    ] {
+        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cmd.args(["run", "--offline", "--quiet"])
+            .args(extra_args)
+            .arg("--manifest-path")
+            .arg(&manifest_path)
+            .arg("--target-dir")
+            .arg(folder.with_file_name("target_host_stack_budget"));
+        let output = cmd.output().expect("run host stack budget binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("HOST_STACK_BUDGET_OK"),
+            "host stack budget test ({label}) failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }
 
 const MISSING_READS_COMPILED_SCRIPT: &str = r#"

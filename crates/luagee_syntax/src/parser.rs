@@ -11,10 +11,15 @@ use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statem
 use crate::lexer::{Lexer, SyntaxError, Token};
 use crate::scope::ScopeIndex;
 
+/// Optional native stack guard `(floor, check)` where `check(floor)` returns `true` once the
+/// current native stack pointer has crossed `floor`.
+pub type StackGuard = Option<(usize, fn(usize) -> bool)>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseError {
     Syntax(SyntaxError),
     Limit(Limit),
+    StackOverflow,
 }
 
 impl From<SyntaxError> for ParseError {
@@ -160,6 +165,7 @@ struct Parser<'a, 'f, W: WorkSink> {
     depth: u32,
     max_depth: u32,
     max_depth_seen: u32,
+    stack_guard: StackGuard,
     /// Bytes of tree the parser may still build.
     budget: usize,
     captures: CaptureTracker,
@@ -207,7 +213,20 @@ pub fn parse_with_work<W: WorkSink>(
     max_string: usize,
     budget: usize,
     fuel: &mut Fuel,
+    work: W,
+) -> Parse<ParsedChunk> {
+    parse_with_work_and_stack_guard(source, max_depth, max_string, budget, fuel, work, None)
+}
+
+/// Parses a chunk with optional native stack-floor protection at every recursive parser entry.
+pub fn parse_with_work_and_stack_guard<W: WorkSink>(
+    source: &[u8],
+    max_depth: u32,
+    max_string: usize,
+    budget: usize,
+    fuel: &mut Fuel,
     mut work: W,
+    stack_guard: StackGuard,
 ) -> Parse<ParsedChunk> {
     let mut lexer = Lexer::new(source, max_string);
     let token = read_token(&mut lexer, fuel, &mut work)?;
@@ -224,6 +243,7 @@ pub fn parse_with_work<W: WorkSink>(
         depth: 0,
         max_depth,
         max_depth_seen: 0,
+        stack_guard,
         budget,
         captures: CaptureTracker::new(),
         work,
@@ -377,6 +397,11 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                 line: self.depth_line(),
                 message: "chunk has too many syntax levels".into(),
             }));
+        }
+        if let Some((floor, below)) = self.stack_guard
+            && below(floor)
+        {
+            return Err(ParseError::StackOverflow);
         }
         Ok(())
     }

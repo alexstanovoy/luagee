@@ -200,6 +200,12 @@ impl Vm {
         Thrown
     }
 
+    /// Signals a catchable native/Lua `"stack overflow"` error.
+    #[cold]
+    pub(crate) fn stack_overflow(&mut self) -> Thrown {
+        self.thrown(Kind::Overflow)
+    }
+
     /// An error that is the end of a limit.
     pub(crate) fn end(&mut self, limit: Limit) -> Thrown {
         self.thrown(Kind::Limit(limit))

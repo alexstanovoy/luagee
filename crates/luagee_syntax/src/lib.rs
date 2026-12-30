@@ -10,8 +10,14 @@ pub mod parser;
 pub mod scope;
 
 pub use ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Name, Statement, UnOp};
-pub use check::{CheckError, MAX_LOCALS, MAX_REGISTERS, parse_and_check, validate};
+pub use check::{
+    CheckError, MAX_LOCALS, MAX_REGISTERS, parse_and_check, parse_and_check_with_stack_guard,
+    validate, validate_with_stack_guard,
+};
 pub use lexer::{Lexer, SyntaxError, Token};
 pub use luagee_core::Fuel;
-pub use parser::{CaptureMode, ParseError, ParsedChunk, TOKEN_FUEL, parse, parse_with_work};
+pub use parser::{
+    CaptureMode, ParseError, ParsedChunk, StackGuard, TOKEN_FUEL, parse, parse_with_work,
+    parse_with_work_and_stack_guard,
+};
 pub use scope::ScopeIndex;

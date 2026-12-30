@@ -7,7 +7,7 @@ use luagee_core::base::{
     STATUS_RUNNING, STATUS_SUSPENDED,
 };
 use luagee_core::fuel::ByteFuel;
-use luagee_core::pattern::search_analyzed_or_fallback;
+use luagee_core::pattern::search_analyzed_or_fallback_with_stack_guard;
 use luagee_core::string as core_str;
 use luagee_core::table as core_table;
 use luagee_core::work::NoWork;
@@ -395,8 +395,9 @@ async fn gsub(cx: Cx, a: Args) -> R<usize> {
         let (mut at, mut copied, mut count) = (0_usize, 0_usize, 0_i64);
         while count < max {
             let found = cx.with(|vm| {
+                let guard = vm.stack_floor_guard();
                 vm.with_core_fuel(|fuel| {
-                    search_analyzed_or_fallback(
+                    search_analyzed_or_fallback_with_stack_guard(
                         compiled.as_deref(),
                         &source,
                         &pattern,
@@ -407,6 +408,7 @@ async fn gsub(cx: Cx, a: Args) -> R<usize> {
                         &mut fuel.left,
                         fuel.limit,
                         &mut NoWork,
+                        guard,
                     )
                 })
                 .map_err(|e| vm.pattern_error(e))

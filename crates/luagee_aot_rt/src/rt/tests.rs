@@ -479,10 +479,22 @@ fn host_stack_bytes_installs_tight_floor_and_direct_guard() {
     let high_depth = Limits::DEFAULT.with_call_depth(10_000);
     vm.set_limits(&high_depth);
     vm.x.host_stack_bytes = Some(16 << 20);
+    vm.note_stack_top();
 
     let saved = vm.set_host_stack_floor(&high_depth);
     let floor = vm.x.stack_floor;
     assert_ne!(floor, 0);
+    // Calling set_host_stack_floor from a deeper frame on the same thread still anchors from the top.
+    #[inline(never)]
+    fn deeper_floor(vm: &mut Vm, limits: &Limits) -> usize {
+        let pad = std::hint::black_box([0u8; 64 << 10]);
+        let g = vm.set_host_stack_floor(limits);
+        let f = vm.x.stack_floor;
+        vm.restore_stack_floor(g);
+        std::hint::black_box(pad[0]);
+        f
+    }
+    assert_eq!(deeper_floor(&mut vm, &high_depth), floor);
     // Tight host stack uses direct floor checking (stack_unit == 0) so deep non-overflowing
     // recursion is not prematurely capped by per-call CALL_STACK estimates.
     assert_eq!(vm.x.stack_unit, 0);

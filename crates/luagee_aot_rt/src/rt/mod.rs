@@ -537,6 +537,8 @@ pub struct Cold {
     pub(crate) stack_unit: usize,
     /// Optional host-supplied thread stack size in bytes (from `host::Lua::set_stack_bytes`).
     pub(crate) host_stack_bytes: Option<usize>,
+    /// Where the stack pointer was when the host named its stack size, and on which thread.
+    host_stack_top: Option<(usize, StackThread)>,
     /// OS thread whose stack `stack_floor` belongs to (`None` when disabled).
     stack_thread: Option<StackThread>,
     until_left: u32,
@@ -737,6 +739,7 @@ impl Vm {
             stack_floor: 0,
             stack_unit: 0,
             host_stack_bytes: None,
+            host_stack_top: None,
             stack_thread: None,
             until_left: 0,
             explaining: explain::Explaining::Off,
@@ -838,6 +841,13 @@ impl Vm {
         std::ptr::from_ref(&here).addr() <= self.x.stack_floor
     }
 
+    /// Optional `(floor, check)` guard passed to `luagee_syntax` and `luagee_core::pattern`
+    /// so recursive parsing, semantic validation, and pattern matching never cross `stack_floor`.
+    #[inline(always)]
+    pub(crate) fn stack_floor_guard(&self) -> luagee_core::pattern::StackGuard {
+        (self.x.stack_floor != 0).then_some((self.x.stack_floor, sp_below_floor))
+    }
+
     /// Raises the native stack charge in `d`'s upper half when real remaining stack headroom
     /// falls below what the remaining native budget could consume, or overflows immediately when
     /// the stack pointer has reached `stack_floor`.
@@ -933,6 +943,24 @@ impl Vm {
         prev
     }
 
+    #[inline(never)]
+    pub(crate) fn note_stack_top(&mut self) {
+        let here = 0u8;
+        self.x.host_stack_top = Some((std::ptr::from_ref(&here).addr(), this_thread()));
+    }
+
+    pub(crate) fn clear_stack_top(&mut self) {
+        self.x.host_stack_top = None;
+    }
+
+    /// The highest address the budget may be counted from: never the frame of a call made deep in the stack.
+    fn stack_top(&self, here: usize) -> usize {
+        match self.x.host_stack_top {
+            Some((top, thread)) if thread == this_thread() && top > here => top,
+            _ => here,
+        }
+    }
+
     /// Installs a top-level host stack guard from `host_stack_bytes` when configured, or from
     /// `host::stack_size(limits)` otherwise. Returns the previous guard for restoration on exit.
     #[inline(never)]
@@ -942,13 +970,13 @@ impl Vm {
             return self.set_stack_floor(default_bytes, crate::host::CALL_STACK);
         };
         let prev = self.stack_guard();
-        if bytes == 0 || cfg!(target_family = "wasm") {
+        if cfg!(target_family = "wasm") {
             self.install_stack_floor(0, 0, None);
         } else {
             let (room, _margin, unit) = host_stack_params(bytes, default_bytes);
             let here = 0u8;
-            let floor = std::ptr::from_ref(&here).addr().saturating_sub(room).max(1);
-            self.install_stack_floor(floor, unit, Some(this_thread()));
+            let top = self.stack_top(std::ptr::from_ref(&here).addr());
+            self.install_stack_floor(top.saturating_sub(room).max(1), unit, Some(this_thread()));
         }
         prev
     }
@@ -962,7 +990,7 @@ impl Vm {
             return self.ensure_stack_floor(default_bytes, crate::host::CALL_STACK);
         };
         let prev = self.stack_guard();
-        if bytes > 0 && !cfg!(target_family = "wasm") {
+        if !cfg!(target_family = "wasm") {
             let (room, margin, unit) = host_stack_params(bytes, default_bytes);
             let here = 0u8;
             let here = std::ptr::from_ref(&here).addr();
@@ -972,7 +1000,8 @@ impl Vm {
                 && (prev.floor.saturating_sub(margin)..=prev.floor.saturating_add(room))
                     .contains(&here);
             if !same_stack {
-                self.install_stack_floor(here.saturating_sub(room).max(1), unit, Some(thread));
+                let top = self.stack_top(here);
+                self.install_stack_floor(top.saturating_sub(room).max(1), unit, Some(thread));
             }
         }
         prev
@@ -1443,20 +1472,28 @@ impl Vm {
     }
 }
 
-/// The thread this runs on. Without the feature `send` a state never leaves its thread, so there is nothing to ask.
+/// Returns `true` when the current native stack pointer has reached or crossed `floor`.
+#[inline(never)]
+pub(crate) fn sp_below_floor(floor: usize) -> bool {
+    let here = 0u8;
+    std::ptr::from_ref(&here).addr() <= floor
+}
+
+/// The thread this runs on. Without the feature `send` (or on wasm) a state never leaves its thread,
+/// so there is nothing to ask.
 #[inline(always)]
 fn this_thread() -> StackThread {
-    #[cfg(feature = "send")]
+    #[cfg(all(feature = "send", not(target_family = "wasm")))]
     return std::thread::current().id();
-    #[cfg(not(feature = "send"))]
+    #[cfg(not(all(feature = "send", not(target_family = "wasm"))))]
     StackThread
 }
 
-#[cfg(feature = "send")]
+#[cfg(all(feature = "send", not(target_family = "wasm")))]
 type StackThread = std::thread::ThreadId;
 
-/// The only thread there is for a state without the feature `send`.
-#[cfg(not(feature = "send"))]
+/// The only thread there is for a state without the feature `send` (or on wasm).
+#[cfg(not(all(feature = "send", not(target_family = "wasm"))))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StackThread;
 

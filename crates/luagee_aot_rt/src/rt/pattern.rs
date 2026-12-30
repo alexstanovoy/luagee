@@ -21,6 +21,7 @@ pub struct Trial<const N: usize> {
     pub captures: [Span; N],
     depth: u32,
     max_depth: u32,
+    stack_floor: usize,
     #[cfg(feature = "fuel")]
     left: i64,
 }
@@ -32,13 +33,14 @@ impl<const N: usize> Trial<N> {
     }
 
     #[inline(always)]
-    fn with_max_depth(_vm: &Vm, max_depth: u32) -> Trial<N> {
+    fn with_max_depth(vm: &Vm, max_depth: u32) -> Trial<N> {
         Trial {
             captures: [(0, 0); N],
             depth: 0,
             max_depth,
+            stack_floor: vm.x.stack_floor,
             #[cfg(feature = "fuel")]
-            left: _vm.fuel.left(),
+            left: vm.fuel.left(),
         }
     }
 
@@ -81,11 +83,14 @@ impl<const N: usize> Trial<N> {
         Ok(())
     }
 
-    /// Enters one pattern recursion level, enforcing `Limits::pattern_depth`.
+    /// Enters one pattern recursion level, enforcing `Limits::pattern_depth` and the native stack floor.
     #[inline(always)]
     pub fn enter(&mut self) -> Result<(), PatternError> {
         if self.depth >= self.max_depth {
             return Err(PatternError::Message(ERR_PATTERN_TOO_COMPLEX));
+        }
+        if self.stack_floor != 0 && super::sp_below_floor(self.stack_floor) {
+            return Err(PatternError::Message("stack overflow"));
         }
         self.depth += 1;
         Ok(())

@@ -9,6 +9,7 @@ use luagee_syntax::{
     BinOp, Block, Expr, ExprKind, Field, FunctionBody, ParsedChunk, Statement, UnOp,
 };
 
+use super::super::error::R;
 use super::super::facts::SeededBuildHasher;
 use super::super::{NIL, Op as Arithmetic, Site, Value, Vm};
 use super::LOADED;
@@ -70,14 +71,17 @@ pub(super) struct Compiler<'a> {
     fuel: FuelAnalyzer,
 }
 
-/// Compiles a chunk with a name.
+/// Compiles a chunk with a name, guarding recursive AST walks against the active native stack floor.
 pub(super) fn compile(
     vm: &mut Vm,
     slot: u32,
     source: Value,
     shown: String,
     tree: ParsedChunk,
-) -> Unit {
+) -> R<Unit> {
+    if vm.stack_below_floor() {
+        return Err(vm.stack_overflow());
+    }
     let fuel = FuelAnalyzer::for_chunk(&tree.block, &tree.captured);
     let hasher = SeededBuildHasher::new(vm.seed.0);
     let mut compiler = Compiler {
@@ -92,8 +96,8 @@ pub(super) fn compile(
         variables: Map::with_hasher(hasher),
         fuel,
     };
-    compiler.function(&[], true, &tree.block, (0, tree.end_line));
-    Unit {
+    compiler.function(&[], true, &tree.block, (0, tree.end_line))?;
+    Ok(Unit {
         slot,
         source,
         texts: compiler.texts.into(),
@@ -101,7 +105,7 @@ pub(super) fn compile(
         functions: compiler.functions.into(),
         made: Box::default(),
         forms: Box::default(),
-    }
+    })
 }
 
 impl Compiler<'_> {
@@ -265,7 +269,10 @@ impl Compiler<'_> {
         vararg: bool,
         body: &Block,
         (line, end_line): (u32, u32),
-    ) -> u32 {
+    ) -> R<u32> {
+        if self.vm.stack_below_floor() {
+            return Err(self.vm.stack_overflow());
+        }
         // The chunk's own function is the first.
         let number = self.functions.len() as u32;
         self.functions.push(Function::default());
@@ -291,7 +298,7 @@ impl Compiler<'_> {
         let plan = self.fuel.block_plan(body);
         let entry = function_entry_burn(params.len(), plan.entry_weight);
         self.emit_burn(entry, line);
-        self.statements_with_plan(body, &plan, false);
+        self.statements_with_plan(body, &plan, false)?;
         let height = self.height();
         self.emit(Op::Return(height), end_line, 0);
         self.leave();
@@ -307,7 +314,7 @@ impl Compiler<'_> {
             line: under.line,
             end_line: under.end_line,
         };
-        number
+        Ok(number)
     }
 
     fn open(&mut self, block: &Block) {
@@ -331,11 +338,12 @@ impl Compiler<'_> {
         }
     }
 
-    fn block_with_plan(&mut self, block: &Block, plan: &BlockPlan, line: u32) {
+    fn block_with_plan(&mut self, block: &Block, plan: &BlockPlan, line: u32) -> R<()> {
         let height = self.height();
         self.open(block);
-        self.statements_with_plan(block, plan, false);
+        self.statements_with_plan(block, plan, false)?;
         self.close(height, line);
+        Ok(())
     }
 
     /// The end of the innermost block: its variables go.
@@ -352,7 +360,7 @@ impl Compiler<'_> {
     }
 
     /// The statements of the block that is open. `tested`: what comes after them still sees its variables.
-    fn statements_with_plan(&mut self, block: &Block, plan: &BlockPlan, tested: bool) {
+    fn statements_with_plan(&mut self, block: &Block, plan: &BlockPlan, tested: bool) -> R<()> {
         let base = self.height();
         let is_label = |statement: &&Statement| matches!(statement, Statement::Label { .. });
         let labels = block.statements.iter().rev().take_while(is_label).count();
@@ -369,14 +377,15 @@ impl Compiler<'_> {
             if plan.before_stmt[i] > 0 {
                 self.emit_burn(plan.before_stmt[i], 0);
             }
-            self.statement(statement);
+            self.statement(statement)?;
         }
         if let Some((values, line)) = &block.ret {
             if plan.before_ret > 0 {
                 self.emit_burn(plan.before_ret, *line);
             }
-            self.give(values, *line);
+            self.give(values, *line)?;
         }
+        Ok(())
     }
 
     fn label(&mut self, name: &[u8]) {
@@ -423,11 +432,14 @@ impl Compiler<'_> {
         }
     }
 
-    fn statement(&mut self, statement: &Statement) {
+    fn statement(&mut self, statement: &Statement) -> R<()> {
+        if self.vm.stack_below_floor() {
+            return Err(self.vm.stack_overflow());
+        }
         match statement {
             Statement::Call(call) => {
                 let height = self.height();
-                self.list(call, Want::Exactly(0));
+                self.list(call, Want::Exactly(0))?;
                 debug_assert_eq!(self.height(), height);
             }
             Statement::Local {
@@ -436,7 +448,7 @@ impl Compiler<'_> {
                 line,
             } => {
                 let first = self.height();
-                self.values(values, names.len() as u32, *line);
+                self.values(values, names.len() as u32, *line)?;
                 for (i, name) in names.iter().enumerate() {
                     self.declare(name, first + i as Place);
                 }
@@ -445,27 +457,27 @@ impl Compiler<'_> {
                 targets,
                 values,
                 line,
-            } => self.assign(targets, values, *line),
+            } => self.assign(targets, values, *line)?,
             Statement::Do(body) => {
                 let plan = self.fuel.block_plan(body);
                 self.emit_burn(plan.entry_weight, 0);
-                self.block_with_plan(body, &plan, 0);
+                self.block_with_plan(body, &plan, 0)?;
             }
             Statement::While { condition, body } => {
                 let head = self.here();
                 self.enter_loop();
                 self.emit_burn(while_header_burn(condition), condition.line);
-                self.expr(condition);
+                self.expr(condition)?;
                 let end = self.emit(Op::Unless(0), condition.line, -1);
                 let plan = self.fuel.block_plan(body);
                 self.emit_burn(plan.entry_weight, condition.line);
-                self.block_with_plan(body, &plan, condition.line);
+                self.block_with_plan(body, &plan, condition.line)?;
                 self.emit(Op::Jump(head), condition.line, 0);
                 self.land(end);
                 self.leave_loop();
             }
-            Statement::Repeat { body, condition } => self.repeat(body, condition),
-            Statement::If { arms, otherwise } => self.conditional(arms, otherwise.as_ref()),
+            Statement::Repeat { body, condition } => self.repeat(body, condition)?,
+            Statement::If { arms, otherwise } => self.conditional(arms, otherwise.as_ref())?,
             Statement::NumericFor {
                 var,
                 start,
@@ -476,10 +488,10 @@ impl Compiler<'_> {
             } => {
                 let first = self.height();
                 self.enter_loop();
-                self.expr(start);
-                self.expr(limit);
+                self.expr(start)?;
+                self.expr(limit)?;
                 match step {
-                    Some(step) => self.expr(step),
+                    Some(step) => self.expr(step)?,
                     None => _ = self.emit(Op::Constant(Value::int(1)), *line, 1),
                 }
                 let count = self.emit(Op::Count(first, 0), *line, 0);
@@ -487,7 +499,7 @@ impl Compiler<'_> {
                 let plan = self.fuel.block_plan(body);
                 self.emit_burn(numeric_for_body_burn(plan.entry_weight), *line);
                 self.emit(Op::Local(first), *line, 1);
-                self.loop_body(std::slice::from_ref(var), body, &plan, first + 3, *line);
+                self.loop_body(std::slice::from_ref(var), body, &plan, first + 3, *line)?;
                 self.emit(Op::Again(first, head), *line, 0);
                 self.land(count);
                 self.leave_loop();
@@ -502,7 +514,7 @@ impl Compiler<'_> {
             } => {
                 let first = self.height();
                 self.enter_loop();
-                self.values(values, 3, *line);
+                self.values(values, 3, *line)?;
                 let head = self.here();
                 self.emit_burn(GENERIC_FOR_STEP_COST, *call_line);
                 let count = names.len() as u32;
@@ -511,7 +523,7 @@ impl Compiler<'_> {
                 let leave = self.emit(Op::Leave(first, 0), *call_line, 0);
                 let plan = self.fuel.block_plan(body);
                 self.emit_burn(plan.entry_weight, *line);
-                self.loop_body(names, body, &plan, first + 3, *line);
+                self.loop_body(names, body, &plan, first + 3, *line)?;
                 self.emit(Op::Jump(head), *line, 0);
                 self.land(leave);
                 self.leave_loop();
@@ -521,7 +533,7 @@ impl Compiler<'_> {
                 let place = self.height();
                 self.emit(Op::Constant(NIL), body.line, 1);
                 self.declare(name, place);
-                self.closure(body);
+                self.closure(body)?;
                 self.emit(Op::SetLocal(place), body.line, -1);
             }
             Statement::Break { line } => {
@@ -540,6 +552,7 @@ impl Compiler<'_> {
             Statement::Goto { label, line } => self.goto(label, *line),
             Statement::Label { .. } => unreachable!("the block's own"),
         }
+        Ok(())
     }
 
     /// A `for` loop's body: its variables lie on the stack from a place on, and go at the end of the round.
@@ -550,25 +563,26 @@ impl Compiler<'_> {
         plan: &BlockPlan,
         first: Place,
         line: u32,
-    ) {
+    ) -> R<()> {
         self.open(body);
         for (i, name) in names.iter().enumerate() {
             self.declare(name, first + i as Place);
         }
-        self.statements_with_plan(body, plan, false);
+        self.statements_with_plan(body, plan, false)?;
         self.close(first, line);
+        Ok(())
     }
 
     /// The test still sees the body's variables, which go either way.
-    fn repeat(&mut self, body: &Block, condition: &Expr) {
+    fn repeat(&mut self, body: &Block, condition: &Expr) -> R<()> {
         let (head, height) = (self.here(), self.height());
         self.enter_loop();
         self.open(body);
         let plan = self.fuel.block_plan(body);
         self.emit_burn(repeat_body_burn(plan.entry_weight), condition.line);
-        self.statements_with_plan(body, &plan, true);
+        self.statements_with_plan(body, &plan, true)?;
         self.emit_burn(expr_cost(condition), condition.line);
-        self.expr(condition);
+        self.expr(condition)?;
         let again = self.emit(Op::Unless(0), condition.line, -1);
         let inside = self.height();
         self.cut(height, condition.line);
@@ -579,19 +593,20 @@ impl Compiler<'_> {
         self.emit(Op::Jump(head), condition.line, 0);
         self.land(end);
         self.leave_loop();
+        Ok(())
     }
 
-    fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) {
+    fn conditional(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) -> R<()> {
         let if_plan = self.fuel.if_plan(arms, otherwise);
         let mut ends = Vec::new();
         for (i, ((condition, body), &(then_diff, else_diff))) in
             arms.iter().zip(&if_plan.arms).enumerate()
         {
-            self.expr(condition);
+            self.expr(condition)?;
             let next = self.emit(Op::Unless(0), condition.line, -1);
             self.emit_burn(then_diff, condition.line);
             let body_plan = self.fuel.block_plan(body);
-            self.block_with_plan(body, &body_plan, condition.line);
+            self.block_with_plan(body, &body_plan, condition.line)?;
             if i + 1 < arms.len() || otherwise.is_some() {
                 ends.push(self.emit(Op::Jump(0), condition.line, 0));
             }
@@ -600,15 +615,16 @@ impl Compiler<'_> {
         }
         if let Some(body) = otherwise {
             let else_plan = self.fuel.block_plan(body);
-            self.block_with_plan(body, &else_plan, 0);
+            self.block_with_plan(body, &else_plan, 0)?;
         }
         for end in ends {
             self.land(end);
         }
+        Ok(())
     }
 
     /// `return ...`: a call that is all there is takes the function's place.
-    fn give(&mut self, values: &[Expr], line: u32) {
+    fn give(&mut self, values: &[Expr], line: u32) -> R<()> {
         let first = self.height();
         match values {
             [
@@ -617,7 +633,7 @@ impl Compiler<'_> {
                     ..
                 },
             ] => {
-                self.list(call, Want::All);
+                self.list(call, Want::All)?;
                 // The call is the last there was.
                 let f = self.f();
                 let ops = &mut f.ops;
@@ -627,31 +643,32 @@ impl Compiler<'_> {
                 f.height = first;
             }
             _ => {
-                self.all(values);
+                self.all(values)?;
                 self.emit(Op::Return(first), line, 0);
                 self.f().height = first;
             }
         }
+        Ok(())
     }
 
     // --- assignments ----------------------------------------------------------------------------------------
 
     /// Targets are evaluated first, then values; the stores go right to left.
-    fn assign(&mut self, targets: &[Expr], values: &[Expr], line: u32) {
+    fn assign(&mut self, targets: &[Expr], values: &[Expr], line: u32) -> R<()> {
         if let ([target], [value]) = (targets, values)
             && let ExprKind::Name(name) = &target.kind
         {
-            self.expr(value);
+            self.expr(value)?;
             self.store_name(name, line);
-            return;
+            return Ok(());
         }
         let first = self.height();
         let mut places = Vec::new();
         for target in targets {
             places.push(self.height());
             if let ExprKind::Index(object, key) = &target.kind {
-                self.expr(object);
-                self.expr(key);
+                self.expr(object)?;
+                self.expr(key)?;
             }
         }
         let literal = |e: &Expr| {
@@ -666,7 +683,7 @@ impl Compiler<'_> {
         };
         let computed = targets.len() > 1 || !values.first().is_some_and(literal);
         let given = self.height();
-        self.values(values, targets.len() as u32, line);
+        self.values(values, targets.len() as u32, line)?;
         for (i, (target, place)) in targets.iter().zip(places).enumerate().rev() {
             let value = given + i as Place;
             match &target.kind {
@@ -686,6 +703,7 @@ impl Compiler<'_> {
             }
         }
         self.cut(first, line);
+        Ok(())
     }
 
     fn store_name(&mut self, name: &[u8], line: u32) {
@@ -700,35 +718,37 @@ impl Compiler<'_> {
     // --- lists ----------------------------------------------------------------------------------------------
 
     /// Exactly so many values of a list.
-    fn values(&mut self, values: &[Expr], count: u32, line: u32) {
+    fn values(&mut self, values: &[Expr], count: u32, line: u32) -> R<()> {
         let first = self.height();
         for (i, value) in values.iter().enumerate() {
             let missing = (first + count).saturating_sub(self.height());
             if i + 1 == values.len() && value.is_multi() {
-                self.list(value, Want::Exactly(missing));
+                self.list(value, Want::Exactly(missing))?;
             } else {
-                self.expr(value);
+                self.expr(value)?;
             }
         }
         let given = self.height() - first;
         if given != count {
             self.emit(Op::Adjust(first, count), line, count as i32 - given as i32);
         }
+        Ok(())
     }
 
     /// All values of a list; how many that is may only show when it runs, so what is next must take them all.
-    fn all(&mut self, values: &[Expr]) {
+    fn all(&mut self, values: &[Expr]) -> R<()> {
         for (i, value) in values.iter().enumerate() {
             if i + 1 == values.len() && value.is_multi() {
-                self.list(value, Want::All);
+                self.list(value, Want::All)?;
             } else {
-                self.expr(value);
+                self.expr(value)?;
             }
         }
+        Ok(())
     }
 
     /// A call or `...`, for as many values as are wanted.
-    fn list(&mut self, e: &Expr, want: Want) {
+    fn list(&mut self, e: &Expr, want: Want) -> R<()> {
         let grows = match want {
             Want::Exactly(count) => count as i32,
             Want::All => 0,
@@ -736,7 +756,7 @@ impl Compiler<'_> {
         match &e.kind {
             ExprKind::Dots => _ = self.emit(Op::Rest(want), e.line, grows),
             ExprKind::Call(..) | ExprKind::Method(..) => {
-                self.chain(e);
+                self.chain(e)?;
                 let last = self.f().ops.last_mut();
                 let Some(Op::Call(_, wanted)) = last else {
                     unreachable!("a call ends with one");
@@ -749,12 +769,16 @@ impl Compiler<'_> {
             }
             _ => unreachable!("only calls and `...` give lists"),
         }
+        Ok(())
     }
 
     // --- expressions ----------------------------------------------------------------------------------------
 
     /// The value of an expression, on top of the stack.
-    fn expr(&mut self, e: &Expr) {
+    fn expr(&mut self, e: &Expr) -> R<()> {
+        if self.vm.stack_below_floor() {
+            return Err(self.vm.stack_overflow());
+        }
         let line = e.line;
         match &e.kind {
             ExprKind::Nil => _ = self.emit(Op::Constant(NIL), line, 1),
@@ -765,9 +789,9 @@ impl Compiler<'_> {
                 let number = self.text(text);
                 self.emit(Op::Text(number), line, 1);
             }
-            ExprKind::Dots => self.list(e, Want::Exactly(1)),
-            ExprKind::Function(body) => self.closure(body),
-            ExprKind::Table(fields) => self.table(fields, line),
+            ExprKind::Dots => self.list(e, Want::Exactly(1))?,
+            ExprKind::Function(body) => self.closure(body)?,
+            ExprKind::Table(fields) => self.table(fields, line)?,
             ExprKind::Name(name) => {
                 let op = match self.find(name) {
                     Some(Capture::Local(place)) => Op::Local(place),
@@ -776,22 +800,23 @@ impl Compiler<'_> {
                 };
                 self.emit(op, line, 1);
             }
-            ExprKind::Paren(inner) => self.expr(inner),
+            ExprKind::Paren(inner) => self.expr(inner)?,
             ExprKind::Unary(op, operand) => {
-                self.expr(operand);
+                self.expr(operand)?;
                 match op {
                     UnOp::Neg => self.emit_named(Op::Negate, line, 0, &[operand]),
                     UnOp::Len => self.emit_named(Op::Length, line, 0, &[operand]),
                     UnOp::Not => self.emit(Op::Not, line, 0),
                 };
             }
-            ExprKind::Binary(BinOp::Concat, ..) => self.concat(e),
-            _ => self.chain(e),
+            ExprKind::Binary(BinOp::Concat, ..) => self.concat(e)?,
+            _ => self.chain(e)?,
         }
+        Ok(())
     }
 
     /// Operations on operations: the first operands of each other may be any number, so they are gone through in turn.
-    fn chain(&mut self, e: &Expr) {
+    fn chain(&mut self, e: &Expr) -> R<()> {
         let mut outer = vec![e];
         let mut inner = e;
         while let ExprKind::Index(first, _)
@@ -806,49 +831,52 @@ impl Compiler<'_> {
             }
             outer.push(inner);
         }
-        self.expr(inner);
+        self.expr(inner)?;
         for e in outer.into_iter().rev() {
-            self.operation(e);
+            self.operation(e)?;
         }
+        Ok(())
     }
 
     /// What an operation makes of its first operand, which lies on the stack.
-    fn operation(&mut self, e: &Expr) {
+    fn operation(&mut self, e: &Expr) -> R<()> {
         let line = e.line;
         match &e.kind {
             ExprKind::Index(object, key) => {
-                self.expr(key);
+                self.expr(key)?;
                 self.emit_named(Op::Index, line, -1, &[object]);
             }
             ExprKind::Call(callee, args) => {
                 let at = self.height() - 1;
-                self.all(args);
+                self.all(args)?;
                 self.emit_named(Op::Call(at, Want::Exactly(1)), line, 0, &[callee]);
                 self.f().height = at + 1;
             }
             ExprKind::Method(object, name, args) => {
                 let (at, text) = (self.height() - 1, self.text(name));
                 self.emit_named(Op::Method(text), line, 1, &[object]);
-                self.all(args);
+                self.all(args)?;
                 let called = crate::rt::named_operand("method", name);
                 self.emit_at(Op::Call(at, Want::Exactly(1)), line, 0, &[called]);
                 self.f().height = at + 1;
             }
-            ExprKind::Binary(BinOp::And, _, b) => self.decide(false, b, line),
-            ExprKind::Binary(BinOp::Or, _, b) => self.decide(true, b, line),
+            ExprKind::Binary(BinOp::And, _, b) => self.decide(false, b, line)?,
+            ExprKind::Binary(BinOp::Or, _, b) => self.decide(true, b, line)?,
             ExprKind::Binary(op, a, b) => {
-                self.expr(b);
+                self.expr(b)?;
                 self.binary(*op, (a, b), line);
             }
             _ => unreachable!("no operation on another"),
         }
+        Ok(())
     }
 
-    fn decide(&mut self, by: bool, b: &Expr, line: u32) {
+    fn decide(&mut self, by: bool, b: &Expr, line: u32) -> R<()> {
         let end = self.emit(Op::Decide(by, 0), line, -1);
         self.emit_burn(expr_cost(b), b.line);
-        self.expr(b);
+        self.expr(b)?;
         self.land(end);
+        Ok(())
     }
 
     fn binary(&mut self, op: BinOp, (a, b): (&Expr, &Expr), line: u32) {
@@ -877,7 +905,7 @@ impl Compiler<'_> {
     }
 
     /// `a .. b .. c` groups to the right: one join of all its operands.
-    fn concat(&mut self, e: &Expr) {
+    fn concat(&mut self, e: &Expr) -> R<()> {
         let (mut parts, mut rest) = (Vec::new(), e);
         while let ExprKind::Binary(BinOp::Concat, part, next) = &rest.kind {
             parts.push(&**part);
@@ -885,21 +913,25 @@ impl Compiler<'_> {
         }
         parts.push(rest);
         let count = parts.len() as u32;
-        parts.iter().for_each(|part| self.expr(part));
+        for part in &parts {
+            self.expr(part)?;
+        }
         self.emit_named(Op::Concat(count), e.line, 1 - count as i32, &parts);
+        Ok(())
     }
 
-    fn closure(&mut self, body: &FunctionBody) {
+    fn closure(&mut self, body: &FunctionBody) -> R<()> {
         let number = self.function(
             &body.params,
             body.vararg,
             &body.body,
             (body.line, body.end_line),
-        );
+        )?;
         self.emit(Op::Closure(number), body.line, 1);
+        Ok(())
     }
 
-    fn table(&mut self, fields: &[Field], line: u32) {
+    fn table(&mut self, fields: &[Field], line: u32) -> R<()> {
         let place = self.height();
         let items = fields.iter().filter(|f| matches!(f, Field::Positional(_)));
         let items = items.count();
@@ -909,24 +941,25 @@ impl Compiler<'_> {
         for (i, field) in fields.iter().enumerate() {
             match field {
                 Field::Positional(value) if i + 1 == fields.len() && value.is_multi() => {
-                    self.list(value, Want::All);
+                    self.list(value, Want::All)?;
                     self.items(place, &mut stored, value.line, true);
                 }
                 Field::Positional(value) => {
-                    self.expr(value);
+                    self.expr(value)?;
                     if self.height() - place > ITEMS {
                         self.items(place, &mut stored, value.line, false);
                     }
                 }
                 Field::Keyed(key, value) => {
                     self.items(place, &mut stored, value.line, false);
-                    self.expr(key);
-                    self.expr(value);
+                    self.expr(key)?;
+                    self.expr(value)?;
                     self.emit(Op::Field(place), value.line, -2);
                 }
             }
         }
         self.items(place, &mut stored, line, false);
+        Ok(())
     }
 
     /// Stores the items above a table.

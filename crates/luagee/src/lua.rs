@@ -96,6 +96,7 @@ fn compile_chunk_once(
             return Ok(Err((e.line, format!("{chunk}:{}: {}", e.line, e.message))));
         }
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
+        Err(ParseError::StackOverflow) => return Err(vm.error("stack overflow")),
     };
     let (proto, charged_protos) = match crate::compiler::compile(
         parsed,
@@ -110,6 +111,7 @@ fn compile_chunk_once(
             return Ok(Err((e.line, format!("{chunk}:{}: {}", e.line, e.message))));
         }
         Err(ParseError::Limit(limit)) => return Err(LuaError::Limit(limit)),
+        Err(ParseError::StackOverflow) => return Err(vm.error("stack overflow")),
     };
     let function = Function::Lua {
         proto,

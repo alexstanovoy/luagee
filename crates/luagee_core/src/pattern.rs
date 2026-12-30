@@ -6,8 +6,12 @@ mod form;
 use form::search_once;
 pub use form::{
     AnalyzedOp, AnalyzedPattern, FirstSet, STRAIGHT_STEP_UNITS, op_units,
-    search_analyzed_or_fallback,
+    search_analyzed_or_fallback, search_analyzed_or_fallback_with_stack_guard,
 };
+
+/// Optional native stack guard `(floor, check)` where `check(floor)` returns `true` once the
+/// current native stack pointer has crossed `floor`.
+pub type StackGuard = Option<(usize, fn(usize) -> bool)>;
 
 use crate::Limit;
 use crate::work::{NoWork, Work, WorkSink};
@@ -204,6 +208,7 @@ pub(crate) struct Matcher<'a, W: WorkSink = NoWork> {
     captures: CaptureBuf,
     depth: u32,
     max_depth: u32,
+    stack_guard: StackGuard,
     pub(crate) fuel: u64,
     fuel_limit: Limit,
     set_bytes_since_pay: usize,
@@ -672,6 +677,30 @@ impl<'a> Matcher<'a, NoWork> {
 }
 
 impl<'a, W: WorkSink> Matcher<'a, W> {
+    pub(crate) fn with_work_and_stack_guard(
+        source: &'a [u8],
+        pattern: &'a [u8],
+        max_depth: u32,
+        fuel: u64,
+        fuel_limit: Limit,
+        work: W,
+        stack_guard: StackGuard,
+    ) -> Matcher<'a, W> {
+        Matcher {
+            source,
+            pattern,
+            captures: CaptureBuf::new(),
+            depth: 0,
+            max_depth,
+            stack_guard,
+            fuel,
+            fuel_limit,
+            set_bytes_since_pay: 0,
+            work,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_work(
         source: &'a [u8],
         pattern: &'a [u8],
@@ -680,17 +709,7 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
         fuel_limit: Limit,
         work: W,
     ) -> Matcher<'a, W> {
-        Matcher {
-            source,
-            pattern,
-            captures: CaptureBuf::new(),
-            depth: 0,
-            max_depth,
-            fuel,
-            fuel_limit,
-            set_bytes_since_pay: 0,
-            work,
-        }
+        Self::with_work_and_stack_guard(source, pattern, max_depth, fuel, fuel_limit, work, None)
     }
 
     #[cfg(test)]
@@ -912,6 +931,11 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
         self.depth += 1;
         if self.depth > self.max_depth {
             return Err(PatternError::Message("pattern too complex"));
+        }
+        if let Some((floor, below)) = self.stack_guard
+            && below(floor)
+        {
+            return Err(PatternError::Message("stack overflow"));
         }
         let result = self.match_loop(s, p);
         self.depth -= 1;

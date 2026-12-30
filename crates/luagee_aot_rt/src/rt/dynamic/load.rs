@@ -7,7 +7,7 @@ use luagee_core::base::{
 };
 use luagee_core::fuel;
 use luagee_core::{Limit, Limits, ModuleName, chunk_id, module_name};
-use luagee_syntax::{CheckError, ParsedChunk, parse_and_check};
+use luagee_syntax::{CheckError, ParsedChunk, parse_and_check_with_stack_guard};
 
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
@@ -100,10 +100,17 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
     vm.x.loads.scripts_loaded = scripts_loaded;
     vm.x.loads.modules_loaded += 1;
 
+    if vm.stack_below_floor() {
+        return Err(vm.stack_overflow());
+    }
     let limits = vm.x.limits.with_memory(vm.memory_left());
-    let tree = match vm.with_core_fuel(|fuel| parse_and_check(source, &limits, fuel)) {
+    let guard = vm.stack_floor_guard();
+    let tree = match vm
+        .with_core_fuel(|fuel| parse_and_check_with_stack_guard(source, &limits, fuel, guard))
+    {
         Ok(tree) => tree,
         Err(CheckError::Limit(limit)) => return Err(vm.end(limit)),
+        Err(CheckError::StackOverflow) => return Err(vm.stack_overflow()),
         Err(err) => {
             let (line, message) = err
                 .format_for_chunk(&shown)
@@ -113,7 +120,7 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
     };
     let slot = vm.x.loads.next();
     let both = tree.size.saturating_add(estimate(source, &tree));
-    let unit = vm.passing(both, |vm| Ok(compile(vm, slot, name, shown, tree)))?;
+    let unit = vm.passing(both, |vm| compile(vm, slot, name, shown, tree))?;
     let (size, unit) = (unit.size(), Shared::new(unit));
     let value = vm.new_user(0, UserData::Unit(Shared::clone(&unit)), size)?;
     vm.x.loads.add(unit);
@@ -125,14 +132,19 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
 /// Validates `source` against the runtime's current syntax/compile limits without building a
 /// dynamic `Unit` or spending script fuel.
 pub(super) fn validate(vm: &mut Vm, source: &[u8], chunk: &str) -> R<Validated> {
+    if vm.stack_below_floor() {
+        return Err(vm.stack_overflow());
+    }
     let limits = vm.x.limits.with_memory(vm.memory_left());
+    let guard = vm.stack_floor_guard();
     let mut endless = luagee_core::Fuel {
         left: u64::MAX,
         limit: Limit::FuelPerCall,
     };
-    match parse_and_check(source, &limits, &mut endless) {
+    match parse_and_check_with_stack_guard(source, &limits, &mut endless, guard) {
         Ok(_) => Ok(Ok(())),
         Err(CheckError::Limit(limit)) => Err(vm.end(limit)),
+        Err(CheckError::StackOverflow) => Err(vm.stack_overflow()),
         Err(err) => {
             let (line, message) = err
                 .format_for_chunk(chunk)
@@ -455,7 +467,8 @@ fn module(vm: &mut Vm, a: Args) -> R<usize> {
 #[cfg(test)]
 mod tests {
     use super::super::super::{HOLLOW, Vm};
-    use super::{compile, estimate, parse_and_check};
+    use super::{compile, estimate};
+    use luagee_syntax::parse_and_check;
 
     #[test]
     fn a_unit_takes_no_more_than_it_was_estimated_to_before_it_was_made() {
@@ -490,7 +503,8 @@ mod tests {
             let tree = parse_and_check(source.as_bytes(), &vm.x.limits, &mut fuel)
                 .unwrap_or_else(|err| panic!("{err:?}"));
             let (most, name) = (estimate(source.as_bytes(), &tree), vm.str(b"=name"));
-            let unit = compile(&mut vm, 0, name, "name".to_owned(), tree);
+            let unit = compile(&mut vm, 0, name, "name".to_owned(), tree)
+                .expect("compile within default stack");
             assert!(
                 unit.size() <= most,
                 "{} of {most}: {source:.40}",
