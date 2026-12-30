@@ -397,7 +397,9 @@ impl Flow<'_> {
         let known = self.familiar(callee);
         let mut given = self.call_stranger(args, site);
         if !known.is_bottom() {
+            self.tolerating += 1;
             given.join(&self.call(&known, args, site, escapes));
+            self.tolerating -= 1;
         }
         Some(given)
     }

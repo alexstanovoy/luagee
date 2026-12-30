@@ -151,6 +151,7 @@ impl Facts<'_, '_> {
         let mut callers: Vec<FuncId> = self.flow.infos[self.flow.anyone]
             .callers
             .iter()
+            .filter(|caller| !caller.tolerant)
             .map(|caller| caller.func)
             .collect();
         callers.sort_unstable();
@@ -497,7 +498,7 @@ impl Facts<'_, '_> {
             out.number(kind);
             self.needed_buf.clear();
             let call_anyone = self.list_member(told::CALL_ANYONE);
-            for caller in &info.callers {
+            for caller in info.callers.iter().filter(|caller| !caller.tolerant) {
                 if caller.func == self.flow.anyone {
                     if self.has_call_anyone {
                         self.needed_buf.push(call_anyone);
@@ -680,6 +681,7 @@ mod tests {
         let anyone_callers: BTreeSet<usize> = flow.infos[flow.anyone]
             .callers
             .iter()
+            .filter(|c| !c.tolerant)
             .map(|c| c.func)
             .collect();
         assert!(anyone_callers.len() >= N);
@@ -687,7 +689,7 @@ mod tests {
             let info = &flow.infos[f];
             let mut expected = BTreeSet::new();
             if info.reached {
-                for caller in &info.callers {
+                for caller in info.callers.iter().filter(|c| !c.tolerant) {
                     if caller.func == flow.anyone {
                         expected.extend(&anyone_callers);
                     } else {

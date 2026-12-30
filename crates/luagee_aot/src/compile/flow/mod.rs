@@ -203,6 +203,9 @@ pub struct Caller {
     pub direct: bool,
     /// The call is in tail position, replacing the caller's frame.
     pub tail: bool,
+    /// The call may be one of anybody's function: the code after it takes whatever comes of it, and the runtime asks each
+    /// time how the function is to be run. So it is nothing to the caller if what the function relies on is not so.
+    pub tolerant: bool,
 }
 
 /// The values of an expression list.
@@ -417,6 +420,8 @@ pub struct Flow<'a> {
     kinds: HashMap<VarId, VarId>,
     /// Inside library functions that call back.
     within: u32,
+    /// Inside calls of what may be anybody's function.
+    tolerating: u32,
     /// The function that calls its first argument with the others, for all calls that are not followed one by one.
     pub(crate) anyone: FuncId,
     /// Where it does.
@@ -488,6 +493,7 @@ impl<'a> Flow<'a> {
             aliases: HashMap::default(),
             kinds: HashMap::default(),
             within: 0,
+            tolerating: 0,
             anyone: 0,
             anything: 0,
             through_anyone: BTreeSet::new(),
@@ -1832,6 +1838,7 @@ impl<'a> Flow<'a> {
             in_loop: self.loops > 0,
             direct: !escapes && self.within == 0,
             tail: tail && self.within == 0,
+            tolerant: self.tolerating > 0,
         };
         self.infos[f].escapes |= escapes;
         let new_call = self.calls.insert((f, caller));

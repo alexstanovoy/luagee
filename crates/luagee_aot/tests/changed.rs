@@ -359,6 +359,141 @@ print(Config.level)
     );
 }
 
+/// Who calls what may be anybody's function takes whatever comes of it: it stays compiled when that function does not.
+#[test]
+fn a_function_that_breaks_leaves_those_compiled_that_call_anybodys_function() {
+    let text = "\
+Config = { level = 1 }
+function read_level() return Config.level end
+function call_any(f, ...) return f(...) end
+function call_twice(f) return call_any(f), call_any(call_any, f) end
+print(call_twice(read_level))
+local function run(text) return assert(loadstring(text .. ' --' .. tostring(1), '@mod.lua'))() end
+run('Config.level = \"high\"')
+print(call_twice(read_level))
+print(run('return call_twice(function() return Config.level .. 1 end)'))
+print(pcall(call_twice, run('return function() return Config.level + 1 end')))
+run('Config.level = nil')
+print(call_twice(read_level))
+";
+    let program = Program {
+        name: "tolerant".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    };
+    let programs = [program];
+    let batch = Batch::build("changed_tolerant", &programs, &Options::default());
+    batch.check(&programs, Program::interpret, &[PLAIN, SEEDS[0], STRESS]);
+    let (_, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(
+        told.lines().collect::<Vec<_>>(),
+        [
+            "luagee: field `level` was 1, set to \"high\" at mod.lua:1; 1 function now runs in the evaluator"
+        ]
+    );
+}
+
+const ADVERSARIAL_TOLERANT_LUA: &str = "\
+Cfg = { level = 1 }
+Other = { tag = 10 }
+function victim(x) return Cfg.level + (x or 0) end
+function mutate_other(x)
+  local v = Cfg.level
+  if type(v) ~= 'number' then Other.tag = 'mutated' end
+  return v, x
+end
+function tolerant_call(f, ...) return f(...) end
+function tolerant_pcall(f, ...) return pcall(f, ...) end
+function tolerant_xpcall(f, h) return xpcall(f, h) end
+function tolerant_sort(t, cmp) table.sort(t, cmp) return t[1], t[#t] end
+function tolerant_gsub(s, repl) return (s:gsub('%a', repl)) end
+function tolerant_resume(co, x) return coroutine.resume(co, x) end
+function tolerant_then_read_other(f)
+  local r = f(1)
+  return r, Other.tag + 1
+end
+function mixed_caller(f)
+  local a = f(2)
+  local b = victim(3)
+  return a, b
+end
+local callable = setmetatable({}, { __call = function(_, x) return Cfg.level + x end })
+local function coro_body(x)
+  local a = Cfg.level
+  local y = coroutine.yield(a + x)
+  return Cfg.level, y
+end
+local function cmp_fn(a, b) return (a + Cfg.level) < (b + Cfg.level) end
+local function repl_fn(c) return c .. tostring(Cfg.level) end
+local function run(code, ...) return assert(loadstring(code .. ' --' .. tostring(1), '@adv.lua'))(...) end
+
+-- Warm compiled paths with both known and strange callables.
+local strange = run('return function(x) return x or 0 end')
+local strange_cmp = run('return function(a, b) return a < b end')
+local strange_repl = run('return function(c) return c end')
+local strange_co = coroutine.create(run('return function(x) return coroutine.yield(x) end'))
+print('warm', tolerant_call(victim, 5), tolerant_call(strange, 5), tolerant_call(callable, 5))
+print('warm_p', tolerant_pcall(victim, 1), tolerant_pcall(strange, 1))
+print('warm_x', tolerant_xpcall(function() return victim(1) end, strange), tolerant_xpcall(strange, strange))
+print('warm_s', tolerant_sort({ 3, 1, 2 }, cmp_fn), tolerant_sort({ 3, 1, 2 }, strange_cmp))
+print('warm_g', tolerant_gsub('ab', repl_fn), tolerant_gsub('ab', strange_repl))
+local co1 = coroutine.create(coro_body)
+print('warm_c', tolerant_resume(co1, 4), tolerant_resume(strange_co, 4))
+print('warm_m', mixed_caller(strange), tolerant_then_read_other(mutate_other))
+
+-- Break Cfg.level: victim/cmp/repl/coro/callable/mixed_caller deopt; tolerant dispatchers stay compiled.
+run('Cfg.level = \"high\"')
+print('brk_p', tolerant_pcall(victim, 1))
+print('brk_call', pcall(tolerant_call, callable, 5))
+print('brk_x', tolerant_xpcall(victim, run('return function(e) return \"h:\" .. tostring(e) end')))
+print('brk_s', pcall(tolerant_sort, { 3, 1, 2 }, cmp_fn))
+print('brk_g', tolerant_gsub('ab', repl_fn))
+print('brk_c', tolerant_resume(co1, 9))
+print('brk_mix', pcall(mixed_caller, strange))
+-- Evaluated callee behind tolerant call mutates Other.tag -> reliant caller MUST exit immediately after call!
+print('brk_other', pcall(tolerant_then_read_other, mutate_other))
+-- setfenv on callee behind tolerant call edge.
+run('setfenv(victim, setmetatable({ Cfg = { level = 100 } }, { __index = _G }))')
+print('brk_env', tolerant_call(victim, 7))
+";
+
+/// Adversarial deopt scenarios behind tolerant call edges: direct dynamic calls, pcall/xpcall,
+/// `__call` metamethods, `table.sort`, `string.gsub`, coroutines, `setfenv`, reliant-after-call
+/// exits, and mixed direct+tolerant callers all preserve exact results, errors, and fuel parity.
+#[test]
+fn adversarial_deopt_behind_tolerant_call_edges_preserves_soundness_and_fuel() {
+    let program = Program {
+        name: "tolerant_adversarial".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: ADVERSARIAL_TOLERANT_LUA.as_bytes().to_vec(),
+    };
+    let programs = [program];
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("changed_tolerant_adversarial", &programs, &options);
+    let (expected, expected_fuel) = programs[0].interpret_counting();
+    assert_eq!(expected.error, None);
+    for settings in [PLAIN, SEEDS[0], SEEDS[1], STRESS] {
+        let (ended, spent) = batch.run_counting(&programs[0], settings);
+        assert_eq!(expected.difference(&ended), None);
+        assert_eq!(spent, expected_fuel, "fuel drift under {settings:?}");
+    }
+    let (_, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    let lines: Vec<&str> = told.lines().collect();
+    assert!(
+        lines.len() >= 2 && lines[0].contains("field `level`"),
+        "expected level break explanation, got: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("field `tag`")),
+        "expected Other.tag break when evaluated callee mutated it, got: {lines:?}"
+    );
+}
+
 /// A module that is not there when a program is built counts as absent, unless the author says that it may come.
 #[test]
 fn a_module_that_varies_may_turn_up_and_breaks_nothing() {

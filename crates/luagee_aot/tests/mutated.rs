@@ -333,3 +333,76 @@ fn programs_do_so_when_they_count_fuel_and_are_left_elsewhere_too() {
     let wrong: Vec<String> = wrong.into_iter().flatten().collect();
     assert_eq!(wrong, Vec::<String>::new());
 }
+
+const TOLERANT_PROGRAMS: u64 = 64;
+
+const TOLERANT_PREFIX: &str = "
+local function run_dyn(code) return assert(loadstring(code .. ' --' .. tostring(1), '@dyn'))() end
+local dyn_fns = {
+  run_dyn('return function(x) return x end'),
+  run_dyn('return function(x) return tostring(x) end'),
+  run_dyn('return function(x) return (tonumber(x) or 0) + 1 end'),
+}
+function dispatch(f, x) return f(x) end
+function dispatch_pcall(f, ...) return pcall(f, ...) end
+local warm_a, warm_b = dispatch(dyn_fns[1], 1), dispatch_pcall(dyn_fns[2], 2)
+local _ = warm_a, warm_b
+";
+
+/// Programs where compiled tolerant dispatchers invoke functions that randomly deopt, checking
+/// 100% result, error, and fuel parity against the interpreter across many seeds.
+fn tolerant_programs() -> Vec<Program> {
+    Dice::seeds(TOLERANT_PROGRAMS)
+        .map(|seed| {
+            let mut program = Writer::program(seed);
+            program.name = format!("mutated_tolerant {seed}");
+            let mut text = String::from_utf8(program.text).expect("utf8");
+            let hook = "\nfor round = 1, 4 do\n";
+            let extra = "\nfor round = 1, 4 do
+  local targets = { f1, f2, f3, f4, dyn_fns[(round % #dyn_fns) + 1] }
+  for ti = 1, #targets do
+    calls = 0
+    local ok, r1, r2 = dispatch_pcall(dispatch, targets[ti], round)
+    print('tol', round, ti, kind(ok), kind(r1), kind(r2))
+  end
+";
+            text = format!("{TOLERANT_PREFIX}{}", text.replacen(hook, extra, 1));
+            program.text = text.into_bytes();
+            program
+        })
+        .collect()
+}
+
+#[test]
+fn tolerant_dynamic_callers_match_interpreter_results_errors_and_fuel() {
+    let programs = tolerant_programs();
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("mutated_tolerant", &programs, &options);
+    let left = [("LUAGEE_AOT_LEAVE", "3")];
+    batch.check(
+        &programs,
+        Program::interpret,
+        &[PLAIN, SEEDS[0], STRESS, &left],
+    );
+    let wrong = each(&programs, |program| {
+        let (expected, expected_fuel) = program.interpret_counting();
+        let (ended, spent) = batch.run_counting(program, PLAIN);
+        let (_, spent_seeded) = batch.run_counting(program, SEEDS[1]);
+        expected
+            .difference(&ended)
+            .or_else(|| {
+                (spent != expected_fuel)
+                    .then(|| format!("fuel mismatch: aot={spent} interp={expected_fuel}"))
+            })
+            .or_else(|| {
+                (spent != spent_seeded)
+                    .then(|| format!("seed fuel mismatch: {spent} vs {spent_seeded}"))
+            })
+            .map(|what| format!("{}: {what}", program.name))
+    });
+    let wrong: Vec<String> = wrong.into_iter().flatten().collect();
+    assert_eq!(wrong, Vec::<String>::new());
+}
