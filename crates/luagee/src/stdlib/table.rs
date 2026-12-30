@@ -378,13 +378,6 @@ fn concat(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     })
 }
 
-pub(crate) fn swap(vm: &mut Vm, t: LocalHandle, i: i64, j: i64) -> Result<(), LuaError> {
-    let (a, b) = (get(vm, t, i), get(vm, t, j));
-    let mut vm = vm.oom_root_guard(&[SlotVal::table(t), a, b]);
-    set(&mut vm, t, i, b)?;
-    set(&mut vm, t, j, a)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{GcStress, Keys, Limits, Lua, Value};

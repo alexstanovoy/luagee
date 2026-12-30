@@ -697,7 +697,7 @@ fn comparator_sort_reserves_partition_storage_once_per_capacity_growth() {
                 else {
                     panic!("expected a sort continuation");
                 };
-                let capacity = sort.ranges.capacity();
+                let capacity = sort.machine.ranges.capacity();
                 assert!(matches!(capacity, 0 | 8 | 16));
                 assert_eq!(sort.ranges_charged, capacity * 16);
                 observed.fetch_max(capacity, Ordering::Relaxed);

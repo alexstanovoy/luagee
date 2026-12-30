@@ -924,6 +924,46 @@ impl VmBuf {
 }
 
 impl Vm {
+    /// Doubles a growing continuation output buffer's capacity up to `limits.string_length`, falling back to exact
+    /// `total` near the memory ceiling and charging continuation heap memory.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_cont_buf_cap(
+        &mut self,
+        cur_cap: usize,
+        total: usize,
+        min_cap: usize,
+    ) -> Result<usize, LuaError> {
+        let cap_limit = self.limits.string_length.min(isize::MAX as usize);
+        let mut target = cur_cap.max(min_cap);
+        while target < total && target < cap_limit {
+            target = target.saturating_mul(2);
+        }
+        let target = target.min(cap_limit).max(total);
+        self.retry_oom(|vm| {
+            let room = vm.heap.room_to_ceiling();
+            let want = target.saturating_sub(cur_cap);
+            let chosen = if want > room {
+                if total.saturating_sub(cur_cap) > room {
+                    return Err(LuaError::Limit(Limit::Memory));
+                }
+                total
+            } else {
+                target
+            };
+            let delta = chosen.saturating_sub(cur_cap);
+            if delta > 0 {
+                vm.heap.charge(delta)?;
+                if vm.is_current_thread_swept() {
+                    vm.heap.swept_delta = vm.heap.swept_delta.saturating_add(delta);
+                }
+                vm.cont_extra = vm.cont_extra.saturating_add(delta);
+                vm.stack_charged = vm.stack_charged.saturating_add(delta);
+            }
+            Ok(chosen)
+        })
+    }
+
     /// Runs `f` with a transient [`VmBuf`], releasing its memory reservation on return or error.
     pub(crate) fn with_buf<T>(
         &mut self,

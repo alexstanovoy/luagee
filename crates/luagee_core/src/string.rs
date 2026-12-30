@@ -254,3 +254,95 @@ pub fn resolve_gsub_capture(
 pub fn format_invalid_replacement(type_name: &str) -> String {
     format!("invalid replacement value (a {type_name})")
 }
+
+/// How far a `string.gsub` pass got. Its drivers differ in how they search, append and call, and in whether they can be
+/// suspended meanwhile; what comes next, all of them learn here.
+#[derive(Clone, Copy, Debug)]
+pub struct GsubCursor {
+    left: i64,
+    copied: usize,
+    count: i64,
+}
+
+impl GsubCursor {
+    /// A pass of at most `max` substitutions; an anchored pattern matches once.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(max: i64, anchored: bool) -> Self {
+        Self {
+            left: if anchored && max > 1 { 1 } else { max },
+            copied: 0,
+            count: 0,
+        }
+    }
+
+    /// Where to search next, which is also what was copied so far; `None` after the last substitution.
+    #[inline(always)]
+    #[must_use]
+    pub const fn search_from(&self) -> Option<usize> {
+        if self.left > 0 {
+            Some(self.copied)
+        } else {
+            None
+        }
+    }
+
+    /// Passes over a replaced match. An empty one passes over the byte after it, too, which is then to be copied.
+    #[inline(always)]
+    #[must_use]
+    pub const fn replaced(&mut self, start: usize, end: usize, source_len: usize) -> Option<usize> {
+        self.count += 1;
+        self.left -= 1;
+        self.copied = end;
+        if end > start {
+            return None;
+        }
+        if start == source_len {
+            self.left = 0;
+            return None;
+        }
+        self.copied += 1;
+        Some(start)
+    }
+
+    /// Where the rest to copy begins, and the number of substitutions.
+    #[inline(always)]
+    #[must_use]
+    pub const fn finish(&self) -> (usize, i64) {
+        (self.copied, self.count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GsubCursor;
+
+    /// `string.gsub(subject, "", "X", max)`, whose matches are all empty.
+    fn between_bytes(subject: &str, max: i64, anchored: bool) -> (String, i64) {
+        let (mut cursor, mut out) = (GsubCursor::new(max, anchored), String::new());
+        while let Some(at) = cursor.search_from() {
+            out.push('X');
+            if let Some(byte) = cursor.replaced(at, at, subject.len()) {
+                out.push_str(&subject[byte..=byte]);
+            }
+        }
+        let (rest, count) = cursor.finish();
+        (out + &subject[rest..], count)
+    }
+
+    #[test]
+    fn gsub_cursor_passes_over_the_byte_after_an_empty_match() {
+        assert_eq!(
+            between_bytes("ab", i64::MAX, false),
+            ("XaXbX".to_owned(), 3)
+        );
+        assert_eq!(between_bytes("", i64::MAX, false), ("X".to_owned(), 1));
+    }
+
+    #[test]
+    fn gsub_cursor_ends_at_the_limit_or_after_an_anchored_match() {
+        assert_eq!(between_bytes("ab", 1, false), ("Xab".to_owned(), 1));
+        assert_eq!(between_bytes("ab", i64::MAX, true), ("Xab".to_owned(), 1));
+        assert_eq!(between_bytes("ab", 0, false), ("ab".to_owned(), 0));
+    }
+}

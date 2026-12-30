@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 
 use luagee_core::fuel;
 use luagee_core::table::{
-    self as core_table, clamp_new_hint, format_concat_invalid_value, move_key,
-    move_needs_overlap_check, plan_move, plan_remove,
+    self as core_table, SortHost, SortMachine, SortSlot, clamp_new_hint,
+    format_concat_invalid_value, move_key, move_needs_overlap_check, plan_move, plan_remove,
 };
 
 use super::super::call::{Args, Entry};
@@ -36,12 +36,6 @@ pub const EXTENSIONS: &[(&str, Entry)] = &[
     ("isarray", isarray),
     ("clone", clone),
 ];
-
-/// An item a sort compares, and which of its places on the stack keeps it: it may leave the table meanwhile.
-type Item = (Value, usize);
-const LEFT: usize = 0;
-const RIGHT: usize = 1;
-const PIVOT: usize = 2;
 
 fn new(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let array = clamp_new_hint(vm.check_int(a, 0)?);
@@ -440,121 +434,91 @@ impl Vm {
         mut less: impl FnMut(&mut Vm, Value, Value) -> R<bool>,
     ) -> R<()> {
         self.holding(&[NIL, NIL, NIL, t, order], |vm, held| {
-            vm.quicksort(t, |vm, (x, x_place), (y, y_place)| {
-                (vm.stack[held + x_place], vm.stack[held + y_place]) = (x, y);
-                less(vm, x, y)
-            })
+            let mut machine = SortMachine::new(vm.t(t).border());
+            let mut host = HeldSort::<true> { vm, t, held };
+            let stopped = machine.run(&mut host, |host, x, y| {
+                less(host.vm, x, y).map(Ok::<_, std::convert::Infallible>)
+            })?;
+            debug_assert!(stopped.is_none());
+            Ok(())
         })
     }
 
-    /// Lua 5.1's quicksort, step for step: the order of equal elements is part of its result.
-    #[inline(never)]
-    fn quicksort(
-        &mut self,
-        t: Value,
-        mut less: impl FnMut(&mut Vm, Item, Item) -> R<bool>,
-    ) -> R<()> {
-        let mut ranges = Vec::new();
-        let (mut low, mut high) = (1, self.t(t).border());
-        loop {
-            while low >= high {
-                let Some(range) = ranges.pop() else {
-                    return Ok(());
-                };
-                (low, high) = range;
-            }
-            let (a, b) = (self.at_int(t, low), self.at_int(t, high));
-            if less(self, (b, RIGHT), (a, LEFT))? {
-                self.put_int(t, low, b)?;
-                self.put_int(t, high, a)?;
-            }
-            if high - low == 1 {
-                low = high;
-                continue;
-            }
-            let middle = i64::midpoint(low, high);
-            let (m, l) = (self.at_int(t, middle), self.at_int(t, low));
-            if less(self, (m, PIVOT), (l, LEFT))? {
-                self.put_int(t, middle, l)?;
-                self.put_int(t, low, m)?;
-            } else {
-                let h = self.at_int(t, high);
-                if less(self, (h, RIGHT), (m, PIVOT))? {
-                    self.put_int(t, middle, h)?;
-                    self.put_int(t, high, m)?;
+    /// `table.sort(t)` by `<`: stays register-only on primitive numbers and strings, handing off to rooted
+    /// [`SortMachine::next`] on the first metamethod `__lt` or type error.
+    pub fn sort_default(&mut self, t: Value) -> R<()> {
+        self.holding(&[NIL, NIL, NIL, t], |vm, held| {
+            let mut machine = SortMachine::new(vm.t(t).border());
+            let mut host = HeldSort::<false> { vm, t, held };
+            let stopped = machine.run(&mut host, |host, a, b| {
+                host.vm.pay(1_u64)?;
+                if a.is_num() && b.is_num() {
+                    return Ok(Ok(a.f() < b.f()));
+                }
+                if a.is_str() && b.is_str() {
+                    return Ok(Ok(host.vm.cmp_str(a, b)? == Ordering::Less));
+                }
+                Ok(Err(()))
+            })?;
+            if let Some(((), (x, y))) = stopped {
+                let mut less = vm.lt(x, y, Site::NONE)?;
+                let mut host = HeldSort::<true> { vm, t, held };
+                while let Some((x, y)) = machine.next(&mut host, less)? {
+                    host.vm.pay(1_u64)?;
+                    less = host.vm.lt(x, y, Site::NONE)?;
                 }
             }
-            if high - low == 2 {
-                low = high;
-                continue;
-            }
-            let pivot = self.at_int(t, middle);
-            let other = self.at_int(t, high - 1);
-            self.put_int(t, middle, other)?;
-            self.put_int(t, high - 1, pivot)?;
-            let i = self.partition(t, low, high, pivot, &mut less)?;
-            if i - low < high - i {
-                ranges.push((i + 1, high));
-                high = i - 1;
-            } else {
-                ranges.push((low, i - 1));
-                low = i + 1;
-            }
+            Ok(())
+        })
+    }
+}
+
+/// A table being sorted, with the values the sort holds at `held` on the stack (`ROOT = false` skips stack writes on
+/// GC-free primitive comparisons and saves into `held..held+3` only on spill).
+pub(super) struct HeldSort<'a, const ROOT: bool = true> {
+    pub vm: &'a mut Vm,
+    pub t: Value,
+    pub held: usize,
+}
+
+impl<const ROOT: bool> SortHost for HeldSort<'_, ROOT> {
+    type Value = Value;
+    type Error = Thrown;
+
+    #[inline(always)]
+    fn get(&mut self, index: i64) -> Value {
+        self.vm.at_int(self.t, index)
+    }
+
+    #[inline(always)]
+    fn set_pair(&mut self, a: (i64, Value), b: (i64, Value), _: Value) -> R<()> {
+        self.vm.put_int(self.t, a.0, a.1)?;
+        self.vm.put_int(self.t, b.0, b.1)
+    }
+
+    #[inline(always)]
+    fn hold(&mut self, slot: SortSlot, value: Value) {
+        if ROOT {
+            self.vm.stack[self.held + slot as usize] = value;
         }
     }
 
     #[inline(always)]
-    fn partition(
-        &mut self,
-        t: Value,
-        low: i64,
-        high: i64,
-        pivot: Value,
-        less: &mut impl FnMut(&mut Vm, Item, Item) -> R<bool>,
-    ) -> R<i64> {
-        let (mut i, mut j) = (low, high - 1);
-        loop {
-            i += 1;
-            let mut left = self.at_int(t, i);
-            while less(self, (left, LEFT), (pivot, PIVOT))? {
-                if i >= high {
-                    return Err(self.error(core_table::ERR_INVALID_ORDER));
-                }
-                i += 1;
-                left = self.at_int(t, i);
-            }
-            j -= 1;
-            let mut right = self.at_int(t, j);
-            while less(self, (pivot, PIVOT), (right, RIGHT))? {
-                if j <= low {
-                    return Err(self.error(core_table::ERR_INVALID_ORDER));
-                }
-                j -= 1;
-                right = self.at_int(t, j);
-            }
-            if j < i {
-                let (last, middle) = (self.at_int(t, high - 1), self.at_int(t, i));
-                self.put_int(t, high - 1, middle)?;
-                self.put_int(t, i, last)?;
-                return Ok(i);
-            }
-            self.put_int(t, i, right)?;
-            self.put_int(t, j, left)?;
+    fn held(&self, slot: SortSlot) -> Value {
+        if ROOT {
+            self.vm.stack[self.held + slot as usize]
+        } else {
+            NIL
         }
     }
 
-    /// `table.sort(t)` by `<`.
-    pub fn sort_default(&mut self, t: Value) -> R<()> {
-        self.sort_with(t, NIL, |vm, a, b| {
-            vm.pay(1_u64)?;
-            if a.is_num() && b.is_num() {
-                return Ok(a.f() < b.f());
-            }
-            if a.is_str() && b.is_str() {
-                return Ok(vm.cmp_str(a, b)? == Ordering::Less);
-            }
-            vm.lt(a, b, Site::NONE)
-        })
+    #[inline(always)]
+    fn save_held(&mut self, left: Value, right: Value, pivot: Value) {
+        self.vm.stack[self.held..self.held + 3].copy_from_slice(&[left, right, pivot]);
+    }
+
+    fn invalid_order(&mut self) -> Thrown {
+        self.vm.error(core_table::ERR_INVALID_ORDER)
     }
 }
 

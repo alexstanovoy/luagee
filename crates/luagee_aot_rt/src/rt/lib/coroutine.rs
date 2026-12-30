@@ -1,23 +1,25 @@
 //! The coroutine library. `yield` exists only for code compiled to be suspended; elsewhere it is an error.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use luagee_core::base::{
     ERR_COROUTINE_EXPECTED, ERR_YIELD_BOUNDARY, ERR_YIELD_OUTSIDE, STATUS_DEAD, STATUS_NORMAL,
     STATUS_RUNNING, STATUS_SUSPENDED,
 };
 use luagee_core::fuel::ByteFuel;
-use luagee_core::pattern::search_analyzed_or_fallback_with_stack_guard;
-use luagee_core::string as core_str;
-use luagee_core::table as core_table;
-use luagee_core::work::NoWork;
+use luagee_core::pattern::AnalyzedPattern;
+use luagee_core::string::GsubCursor;
+use luagee_core::table::{self as core_table, SortMachine};
 
 use super::super::async_rt::{self, Body, Cx, Status};
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
 use super::super::facts::PASSED_IN;
+use super::super::string::StrBytes;
 use super::super::value::{FALSE, NIL, TRUE, Value};
 use super::super::{CALL_DEPTH, STACK_LIMIT, Tm, Vm};
+use super::table::HeldSort;
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
     ("create", create),
@@ -191,24 +193,10 @@ async fn move_(cx: Cx, a: Args) -> R<usize> {
     cx.with(|vm| super::table::finish_move(vm, a, args, backward))
 }
 
-const SORT_LEFT: usize = 0;
-const SORT_RIGHT: usize = 1;
-const SORT_PIVOT: usize = 2;
-
-/// One comparison step of suspendable `table.sort`: roots the items being compared, charges comparison fuel,
-/// and invokes either the comparator closure or `<` (`__lt`) suspendably.
-async fn sort_less(
-    cx: &Cx,
-    order: Value,
-    held: usize,
-    (x, xp): (Value, usize),
-    (y, yp): (Value, usize),
-) -> R<bool> {
-    cx.with(|vm| {
-        vm.stack[held + xp] = x;
-        vm.stack[held + yp] = y;
-        vm.pay(1_u64)
-    })?;
+/// One comparison step of suspendable `table.sort`: charges comparison fuel and invokes either the comparator
+/// closure or `<` (`__lt`) suspendably.
+async fn sort_less(cx: &Cx, order: Value, x: Value, y: Value) -> R<bool> {
+    cx.with(|vm| vm.pay(1_u64))?;
     if order != NIL {
         let res = async_rt::invoke(cx, order, &[x, y])
             .await
@@ -227,9 +215,9 @@ async fn sort_less(
         .truthy())
 }
 
-/// Resumable `table.sort`: runs Lua 5.1's exact quicksort while keeping compared items rooted across yields.
+/// Resumable `table.sort`: drives Lua 5.1's shared `SortMachine` while keeping compared items rooted across yields.
 async fn sort(cx: Cx, a: Args) -> R<usize> {
-    let (t, order, held, mut high) = cx.with(|vm| -> R<(Value, Value, usize, i64)> {
+    let (t, order, held, border) = cx.with(|vm| -> R<(Value, Value, usize, i64)> {
         let t = vm.check_table(a, 0)?;
         let order = match vm.arg(a, 1) {
             NIL => NIL,
@@ -242,186 +230,140 @@ async fn sort(cx: Cx, a: Args) -> R<usize> {
         vm.top = held + 5;
         Ok((t, order, held, vm.t(t).border()))
     })?;
-    let mut ranges: Vec<(i64, i64)> = Vec::new();
-    let mut low = 1_i64;
+    let mut machine = SortMachine::new(border);
+    let mut less = false;
     loop {
-        while low >= high {
-            let Some(range) = ranges.pop() else {
-                return Ok(0);
-            };
-            (low, high) = range;
-        }
-        let (a_val, b_val) = cx.with(|vm| (vm.at_int(t, low), vm.at_int(t, high)));
-        if sort_less(&cx, order, held, (b_val, SORT_RIGHT), (a_val, SORT_LEFT)).await? {
-            cx.with(|vm| -> R<()> {
-                vm.put_int(t, low, b_val)?;
-                vm.put_int(t, high, a_val)
-            })?;
-        }
-        if high - low == 1 {
-            low = high;
-            continue;
-        }
-        let middle = i64::midpoint(low, high);
-        let (m_val, l_val) = cx.with(|vm| (vm.at_int(t, middle), vm.at_int(t, low)));
-        if sort_less(&cx, order, held, (m_val, SORT_PIVOT), (l_val, SORT_LEFT)).await? {
-            cx.with(|vm| -> R<()> {
-                vm.put_int(t, middle, l_val)?;
-                vm.put_int(t, low, m_val)
-            })?;
-        } else {
-            let h_val = cx.with(|vm| vm.at_int(t, high));
-            if sort_less(&cx, order, held, (h_val, SORT_RIGHT), (m_val, SORT_PIVOT)).await? {
-                cx.with(|vm| -> R<()> {
-                    vm.put_int(t, middle, h_val)?;
-                    vm.put_int(t, high, m_val)
-                })?;
-            }
-        }
-        if high - low == 2 {
-            low = high;
-            continue;
-        }
-        let pivot = cx.with(|vm| -> R<Value> {
-            let pivot = vm.at_int(t, middle);
-            let other = vm.at_int(t, high - 1);
-            vm.stack[held + SORT_PIVOT] = pivot;
-            vm.put_int(t, middle, other)?;
-            vm.put_int(t, high - 1, pivot)?;
-            Ok(pivot)
-        })?;
-        let (mut i, mut j) = (low, high - 1);
-        let split = loop {
-            i += 1;
-            let mut left = cx.with(|vm| {
-                let v = vm.at_int(t, i);
-                vm.stack[held + SORT_LEFT] = v;
-                v
-            });
-            while sort_less(&cx, order, held, (left, SORT_LEFT), (pivot, SORT_PIVOT)).await? {
-                if i >= high {
-                    return Err(cx.with(|vm| vm.error(core_table::ERR_INVALID_ORDER)));
-                }
-                i += 1;
-                left = cx.with(|vm| {
-                    let v = vm.at_int(t, i);
-                    vm.stack[held + SORT_LEFT] = v;
-                    v
-                });
-            }
-            j -= 1;
-            let mut right = cx.with(|vm| {
-                let v = vm.at_int(t, j);
-                vm.stack[held + SORT_RIGHT] = v;
-                v
-            });
-            while sort_less(&cx, order, held, (pivot, SORT_PIVOT), (right, SORT_RIGHT)).await? {
-                if j <= low {
-                    return Err(cx.with(|vm| vm.error(core_table::ERR_INVALID_ORDER)));
-                }
-                j -= 1;
-                right = cx.with(|vm| {
-                    let v = vm.at_int(t, j);
-                    vm.stack[held + SORT_RIGHT] = v;
-                    v
-                });
-            }
-            if j < i {
-                cx.with(|vm| -> R<()> {
-                    let (last, mid) = (vm.at_int(t, high - 1), vm.at_int(t, i));
-                    vm.put_int(t, high - 1, mid)?;
-                    vm.put_int(t, i, last)
-                })?;
-                break i;
-            }
-            cx.with(|vm| -> R<()> {
-                vm.put_int(t, i, right)?;
-                vm.put_int(t, j, left)
-            })?;
+        let next = cx.with(|vm| machine.next(&mut HeldSort::<true> { vm, t, held }, less))?;
+        let Some((x, y)) = next else {
+            return Ok(0);
         };
-        if split - low < high - split {
-            ranges.push((split + 1, high));
-            high = split - 1;
-        } else {
-            ranges.push((low, split - 1));
-            low = split + 1;
+        less = sort_less(&cx, order, x, y).await?;
+    }
+}
+
+struct ThreadText {
+    bytes: Vec<u8>,
+    fuel: ByteFuel,
+    tracked: u32,
+}
+
+impl ThreadText {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            fuel: ByteFuel::new(),
+            tracked: 0,
         }
     }
+
+    fn with(
+        &mut self,
+        vm: &mut Vm,
+        f: impl FnOnce(&mut Vm, &mut super::super::Text) -> R<()>,
+    ) -> R<()> {
+        let mut text =
+            vm.take_thread_text(std::mem::take(&mut self.bytes), self.fuel, self.tracked);
+        let res = f(vm, &mut text);
+        (self.bytes, self.fuel, self.tracked) = vm.put_thread_text(text, self.tracked);
+        res
+    }
+
+    fn finish(&mut self, vm: &mut Vm, s: Value, count: i64) -> R<(Value, i64)> {
+        let mut text =
+            vm.take_thread_text(std::mem::take(&mut self.bytes), self.fuel, self.tracked);
+        self.tracked = 0;
+        let result = if count == 0 {
+            Ok((s, 0))
+        } else {
+            vm.finished(&mut text).map(|res| (res, count))
+        };
+        vm.keep_text(text);
+        result
+    }
+}
+
+async fn gsub_resolve(cx: &Cx, by: Value, base: usize, n: usize) -> R<Value> {
+    if by.is_func() {
+        let given = async_rt::nested(cx, by, Args { base, n })
+            .await
+            .map_err(|e| cx.with(|vm| vm.nowhere(e)))?;
+        return Ok(cx.with(|vm| vm.result(Args { base, n }, given)));
+    }
+    let step = cx.with(|vm| {
+        let key = vm.stack[base];
+        vm.top = base + n;
+        vm.index_step(by, key, super::super::Site::NONE)
+    })?;
+    let res = async_rt::finish(cx, step, super::super::Site::NONE).await;
+    cx.with(|vm| vm.top = base);
+    res
+}
+
+struct GsubRun {
+    s: Value,
+    by: Value,
+    compiled: Option<Arc<AnalyzedPattern>>,
+    source: StrBytes,
+    pattern: StrBytes,
+    cursor: GsubCursor,
+}
+
+enum GsubStart {
+    Done(usize),
+    Run(GsubRun),
+}
+
+fn gsub_setup(vm: &mut Vm, a: Args) -> R<GsubStart> {
+    let by = vm.arg(a, 2);
+    if by.is_str() || by.is_num() {
+        return super::string::gsub(vm, NIL, a).map(GsubStart::Done);
+    }
+    let (s, p, by, max) = super::string::parse_gsub_args(vm, a)?;
+    vm.check_length(vm.str_len(s))?;
+    if max <= 0 {
+        return vm.ret(a, &[s, Value::int(0)]).map(GsubStart::Done);
+    }
+    let compiled = vm.compile_cached(p, true)?;
+    let (source, pattern) = (vm.str_bytes(s), vm.str_bytes(p));
+    let cursor = GsubCursor::new(max, pattern.first() == Some(&b'^'));
+    Ok(GsubStart::Run(GsubRun {
+        s,
+        by,
+        compiled,
+        source,
+        pattern,
+        cursor,
+    }))
 }
 
 /// Resumable `string.gsub`: allows yielding inside replacement functions and table `__index` metamethods.
 async fn gsub(cx: Cx, a: Args) -> R<usize> {
-    let setup = cx.with(|vm| -> R<Option<(Value, Value, Value, i64)>> {
-        let (s, p) = (vm.check_str(a, 0)?, vm.check_str(a, 1)?);
-        let by = vm.arg(a, 2);
-        if by.is_str() || by.is_num() {
-            return Ok(None);
-        }
-        if !(by.is_table() || by.is_func()) {
-            return Err(vm.arg_error(2, core_str::ERR_GSUB_REPLACEMENT_TYPE));
-        }
-        let max = match vm.arg(a, 3) {
-            NIL => i64::MAX,
-            _ => vm.check_int(a, 3)?,
-        };
-        Ok(Some((s, p, by, max)))
-    })?;
-    let Some((s, p, by, max)) = setup else {
-        return cx.with(|vm| super::string::gsub(vm, NIL, a));
-    };
-    let (compiled, source, pattern, max_depth) = cx.with(|vm| -> R<_> {
-        vm.check_length(vm.str_len(s))?;
-        if max <= 0 {
-            return Ok((None, None, None, 0));
-        }
-        let compiled = vm.compile_cached(p, true)?;
-        let source = vm.str_bytes(s);
-        let pattern = vm.str_bytes(p);
-        let max_depth = vm.x.limits.pattern_depth;
-        Ok((compiled, Some(source), Some(pattern), max_depth))
-    })?;
-    let (Some(source), Some(pattern)) = (source, pattern) else {
-        return cx.with(|vm| vm.ret(a, &[s, Value::int(0)]));
+    let GsubRun {
+        s,
+        by,
+        compiled,
+        source,
+        pattern,
+        mut cursor,
+    } = match cx.with(|vm| gsub_setup(vm, a))? {
+        GsubStart::Done(n) => return Ok(n),
+        GsubStart::Run(run) => run,
     };
 
-    let anchored = pattern.first() == Some(&b'^');
-    let source_len = source.len();
     let base = a.base + a.n;
-    let mut out_bytes = Vec::new();
-    let mut out_fuel = ByteFuel::new();
-    let mut tracked = 0_u32;
+    let source_len = source.len();
+    let mut out = ThreadText::new();
 
     let work: R<(Value, i64)> = async {
-        let (mut at, mut copied, mut count) = (0_usize, 0_usize, 0_i64);
-        while count < max {
+        while let Some(at) = cursor.search_from() {
             let found = cx.with(|vm| {
-                let guard = vm.stack_floor_guard();
-                vm.with_core_fuel(|fuel| {
-                    search_analyzed_or_fallback_with_stack_guard(
-                        compiled.as_deref(),
-                        &source,
-                        &pattern,
-                        at,
-                        true,
-                        false,
-                        max_depth,
-                        &mut fuel.left,
-                        fuel.limit,
-                        &mut NoWork,
-                        guard,
-                    )
-                })
-                .map_err(|e| vm.pattern_error(e))
+                vm.search_pattern_bytes(compiled.as_deref(), &source, &pattern, at, true, false)
             })?;
             let Some((start, end, captures)) = found else {
                 break;
             };
             let n = cx.with(|vm| -> R<usize> {
-                let mut text =
-                    vm.take_thread_text(std::mem::take(&mut out_bytes), out_fuel, tracked);
-                let added = vm.add(&mut text, &source[copied..start]);
-                (out_bytes, out_fuel, tracked) = vm.put_thread_text(text, tracked);
-                added?;
+                out.with(vm, |vm, text| vm.add(text, &source[at..start]))?;
                 vm.pay(1_u64)?;
                 if by.is_func() {
                     vm.reserve(captures.len().max(1))?;
@@ -432,68 +374,24 @@ async fn gsub(cx: Cx, a: Args) -> R<usize> {
                     Ok(1)
                 }
             })?;
-            count += 1;
-
-            let value = if by.is_func() {
-                let given = async_rt::nested(&cx, by, Args { base, n })
-                    .await
-                    .map_err(|e| cx.with(|vm| vm.nowhere(e)))?;
-                cx.with(|vm| vm.result(Args { base, n }, given))
-            } else {
-                let step = cx.with(|vm| {
-                    let key = vm.stack[base];
-                    vm.top = base + n;
-                    vm.index_step(by, key, super::super::Site::NONE)
-                })?;
-                let res = async_rt::finish(&cx, step, super::super::Site::NONE).await;
-                cx.with(|vm| vm.top = base);
-                res?
-            };
-
-            cx.with(|vm| -> R<()> {
-                let mut text =
-                    vm.take_thread_text(std::mem::take(&mut out_bytes), out_fuel, tracked);
-                let step_res = (|| -> R<()> {
-                    vm.replaced(&mut text, value, &source[start..end])?;
+            let value = gsub_resolve(&cx, by, base, n).await?;
+            cx.with(|vm| {
+                out.with(vm, |vm, text| {
+                    vm.replaced(text, value, &source[start..end])?;
                     vm.burn(0)?;
-                    if end == start && start < source_len {
-                        vm.add(&mut text, &source[start..start + 1])?;
+                    match cursor.replaced(start, end, source_len) {
+                        Some(byte) => vm.add(text, &source[byte..=byte]),
+                        None => Ok(()),
                     }
-                    Ok(())
-                })();
-                (out_bytes, out_fuel, tracked) = vm.put_thread_text(text, tracked);
-                step_res
+                })
             })?;
-
-            copied = end;
-            if end > start {
-                at = end;
-            } else if start < source_len {
-                at = start + 1;
-                copied = at;
-            } else {
-                break;
-            }
-            if anchored {
-                break;
-            }
         }
-        cx.with(|vm| -> R<(Value, i64)> {
-            let mut text = vm.take_thread_text(std::mem::take(&mut out_bytes), out_fuel, tracked);
-            tracked = 0;
-            let res = (|| -> R<(Value, i64)> {
-                if count > 0 {
-                    vm.add(&mut text, &source[copied..source_len])?;
-                }
-                let result = if count == 0 {
-                    s
-                } else {
-                    vm.finished(&mut text)?
-                };
-                Ok((result, count))
-            })();
-            vm.keep_text(text);
-            res
+        let (rest, count) = cursor.finish();
+        cx.with(|vm| {
+            if count > 0 {
+                out.with(vm, |vm, text| vm.add(text, &source[rest..]))?;
+            }
+            out.finish(vm, s, count)
         })
     }
     .await;
@@ -501,7 +399,7 @@ async fn gsub(cx: Cx, a: Args) -> R<usize> {
     match work {
         Ok((result, count)) => cx.with(|vm| vm.ret(a, &[result, Value::int(count)])),
         Err(e) => {
-            cx.with(|vm| vm.drop_thread_text(tracked));
+            cx.with(|vm| vm.drop_thread_text(out.tracked));
             Err(e)
         }
     }

@@ -12,9 +12,9 @@ use luagee_core::pattern::{
     search_analyzed_or_fallback_with_stack_guard,
 };
 use luagee_core::string::{
-    self as core_str, PLAIN_STACK_LEN, RepError, ResolvedCapture, build_rep, byte_at, byte_range,
-    find_start, format_invalid_replacement, rep_total_len, resolve_capture, resolve_gsub_capture,
-    sub_range,
+    self as core_str, GsubCursor, PLAIN_STACK_LEN, RepError, ResolvedCapture, build_rep, byte_at,
+    byte_range, find_start, format_invalid_replacement, rep_total_len, resolve_capture,
+    resolve_gsub_capture, sub_range,
 };
 use luagee_core::work::NoWork;
 
@@ -177,6 +177,74 @@ impl Vm {
         Ok(Some(arc))
     }
 
+    /// Searches `source` for `pattern` (using `compiled` when available) with fuel metering and stack-floor checks.
+    #[inline(always)]
+    fn search_pattern_raw(
+        &self,
+        compiled: Option<&AnalyzedPattern>,
+        source: &[u8],
+        pattern: &[u8],
+        from: usize,
+        anchors: bool,
+        check: bool,
+    ) -> Result<Option<(usize, usize, CaptureBuf)>, PatternError> {
+        let max_depth = self.x.limits.pattern_depth;
+        let guard = self.stack_floor_guard();
+        self.with_core_fuel(|fuel| {
+            search_analyzed_or_fallback_with_stack_guard(
+                compiled,
+                source,
+                pattern,
+                from,
+                anchors,
+                check,
+                max_depth,
+                &mut fuel.left,
+                fuel.limit,
+                &mut NoWork,
+                guard,
+            )
+        })
+    }
+
+    /// Searches `source` for `pattern`, converting pattern errors into runtime errors.
+    #[inline(always)]
+    pub(super) fn search_pattern_bytes(
+        &mut self,
+        compiled: Option<&AnalyzedPattern>,
+        source: &[u8],
+        pattern: &[u8],
+        from: usize,
+        anchors: bool,
+        check: bool,
+    ) -> R<Option<(usize, usize, CaptureBuf)>> {
+        self.search_pattern_raw(compiled, source, pattern, from, anchors, check)
+            .map_err(|e| self.pattern_error(e))
+    }
+
+    /// Searches two `Value` strings for a pattern with fuel metering and stack-floor checks.
+    #[inline(always)]
+    fn search_values(
+        &mut self,
+        compiled: Option<&AnalyzedPattern>,
+        s: Value,
+        p: Value,
+        from: usize,
+        anchors: bool,
+        check: bool,
+    ) -> R<Option<(usize, usize, CaptureBuf)>> {
+        let (mut a, mut b) = ([0; 8], [0; 8]);
+        self.search_pattern_raw(
+            compiled,
+            self.bytes(s, &mut a),
+            self.bytes(p, &mut b),
+            from,
+            anchors,
+            check,
+        )
+        .map_err(|e| self.pattern_error(e))
+    }
+
     /// The first match of a pattern from a byte offset: where, and its captures.
     fn find_from(
         &mut self,
@@ -187,25 +255,7 @@ impl Vm {
         check: bool,
     ) -> R<Option<(usize, usize, CaptureBuf)>> {
         let compiled = self.compile_cached(p, anchors)?;
-        let (mut a, mut b) = ([0; 8], [0; 8]);
-        let max_depth = self.x.limits.pattern_depth;
-        let guard = self.stack_floor_guard();
-        let found = self.with_core_fuel(|fuel| {
-            search_analyzed_or_fallback_with_stack_guard(
-                compiled.as_deref(),
-                self.bytes(s, &mut a),
-                self.bytes(p, &mut b),
-                from,
-                anchors,
-                check,
-                max_depth,
-                &mut fuel.left,
-                fuel.limit,
-                &mut NoWork,
-                guard,
-            )
-        });
-        found.map_err(|e| self.pattern_error(e))
+        self.search_values(compiled.as_deref(), s, p, from, anchors, check)
     }
 
     /// Capture `i`, or the whole match when the pattern has none.
@@ -253,113 +303,54 @@ impl Vm {
         self.put_captures(s, &captures, (start, end), true, self.top)
     }
 
-    /// `string.gsub` with each match's replacement appended by `replace`, which gets copies of the string and of `by`,
-    /// and where the match is. What it calls may let go of the strings themselves.
+    /// `string.gsub` with each match's replacement computed by `replace` over owned copies of `s` and `p`
+    /// (so Lua callbacks / `__index` metamethods may allocate or trigger GC freely).
     fn substitute(
         &mut self,
-        [s, pattern, by]: [Value; 3],
+        s: Value,
+        p: Value,
         max: i64,
-        mut replace: impl FnMut(&mut Vm, &mut Text, [&[u8]; 2], &CaptureBuf, [usize; 2]) -> R<()>,
+        mut replace: impl FnMut(&mut Vm, &mut Text, &[u8], &CaptureBuf, [usize; 2]) -> R<()>,
     ) -> R<(Value, i64)> {
         self.check_length(self.str_len(s))?;
         if max <= 0 {
             return Ok((s, 0));
         }
-        let compiled = self.compile_cached(pattern, true)?;
+        let compiled = self.compile_cached(p, true)?;
         let source = self.str_bytes(s);
-        let pattern = self.str_bytes(pattern);
-        let by = self.str_bytes(by);
+        let pattern = self.str_bytes(p);
+        let anchored = pattern.first() == Some(&b'^');
         self.with_text(|vm, out| {
-            let replace = |vm: &mut Vm, out: &mut Text, captures: &CaptureBuf, span| {
-                replace(vm, out, [&source, &by], captures, span)
-            };
-            let count =
-                vm.substitute_into(out, &source, &pattern, compiled.as_deref(), max, replace)?;
+            let mut cursor = GsubCursor::new(max, anchored);
+            while let Some(at) = cursor.search_from() {
+                let Some((start, end, captures)) = vm.search_pattern_bytes(
+                    compiled.as_deref(),
+                    &source,
+                    &pattern,
+                    at,
+                    true,
+                    false,
+                )?
+                else {
+                    break;
+                };
+                if start > at {
+                    vm.add(out, &source[at..start])?;
+                }
+                vm.pay(1_u64)?;
+                replace(vm, out, &source, &captures, [start, end])?;
+                vm.burn(0)?;
+                if let Some(byte) = cursor.replaced(start, end, source.len()) {
+                    vm.add(out, &source[byte..=byte])?;
+                }
+            }
+            let (rest, count) = cursor.finish();
+            if count > 0 {
+                vm.add(out, &source[rest..])?;
+            }
             let result = if count == 0 { s } else { vm.finished(out)? };
             Ok((result, count))
         })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn gsub_loop(
-        &mut self,
-        out: &mut Text,
-        anchored: bool,
-        source_len: usize,
-        max: i64,
-        mut find_at: impl FnMut(&mut Vm, usize, u32) -> R<Option<(usize, usize, CaptureBuf)>>,
-        mut copy_span: impl FnMut(&mut Vm, &mut Text, usize, usize) -> R<()>,
-        mut replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
-    ) -> R<i64> {
-        let max_depth = self.x.limits.pattern_depth;
-        let (mut at, mut copied, mut count) = (0, 0, 0);
-        while count < max {
-            let Some((start, end, captures)) = find_at(self, at, max_depth)? else {
-                break;
-            };
-            copy_span(self, out, copied, start)?;
-            count += 1;
-            self.pay(1_u64)?;
-            replace(self, out, &captures, [start, end])?;
-            self.burn(0)?;
-            copied = end;
-            if end > start {
-                at = end;
-            } else if start < source_len {
-                copy_span(self, out, start, start + 1)?;
-                at = start + 1;
-                copied = at;
-            } else {
-                break;
-            }
-            if anchored {
-                break;
-            }
-        }
-        if count > 0 {
-            copy_span(self, out, copied, source_len)?;
-        }
-        Ok(count)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn substitute_into(
-        &mut self,
-        out: &mut Text,
-        source: &[u8],
-        pattern: &[u8],
-        compiled: Option<&AnalyzedPattern>,
-        max: i64,
-        replace: impl FnMut(&mut Vm, &mut Text, &CaptureBuf, [usize; 2]) -> R<()>,
-    ) -> R<i64> {
-        let anchored = pattern.first() == Some(&b'^');
-        self.gsub_loop(
-            out,
-            anchored,
-            source.len(),
-            max,
-            |vm, at, max_depth| {
-                let guard = vm.stack_floor_guard();
-                vm.with_core_fuel(|fuel| {
-                    search_analyzed_or_fallback_with_stack_guard(
-                        compiled,
-                        source,
-                        pattern,
-                        at,
-                        true,
-                        false,
-                        max_depth,
-                        &mut fuel.left,
-                        fuel.limit,
-                        &mut NoWork,
-                        guard,
-                    )
-                })
-                .map_err(|e| vm.pattern_error(e))
-            },
-            |vm, out, from, to| vm.add(out, &source[from..to]),
-            replace,
-        )
     }
 
     /// `string.gsub`: the new string and the number of matches. `call` computes the replacement for a match from its
@@ -371,40 +362,31 @@ impl Vm {
         max: i64,
         mut call: impl FnMut(&mut Vm, Args) -> R<Value>,
     ) -> R<(Value, i64)> {
-        let texts = [s, p, super::EMPTY];
-        self.substitute(
-            texts,
-            max,
-            |vm, out, [source, _], captures, [start, end]| {
-                let base = vm.top;
-                vm.reserve(captures.len().max(1))?;
-                let n = vm.put_captures(s, captures, (start, end), true, base)?;
-                let value = call(vm, Args { base, n })?;
-                vm.replaced(out, value, &source[start..end])
-            },
-        )
+        self.substitute(s, p, max, |vm, out, source, captures, [start, end]| {
+            let base = vm.top;
+            vm.reserve(captures.len().max(1))?;
+            let n = vm.put_captures(s, captures, (start, end), true, base)?;
+            let value = call(vm, Args { base, n })?;
+            vm.replaced(out, value, &source[start..end])
+        })
     }
 
     /// `string.gsub` with a table replacement: looks up only the first capture (or whole match).
     fn gsub_table(&mut self, s: Value, p: Value, by: Value, max: i64) -> R<(Value, i64)> {
-        let texts = [s, p, super::EMPTY];
-        self.substitute(
-            texts,
-            max,
-            |vm, out, [source, _], captures, [start, end]| {
-                let base = vm.top;
-                vm.reserve(1)?;
-                let key = vm.capture(s, captures, 0, start, end)?;
-                vm.stack[base] = key;
-                vm.top = base + 1;
-                let value = vm.index(by, key, super::super::Site::NONE);
-                vm.top = base;
-                vm.replaced(out, value?, &source[start..end])
-            },
-        )
+        self.substitute(s, p, max, |vm, out, source, captures, [start, end]| {
+            let base = vm.top;
+            vm.reserve(1)?;
+            let key = vm.capture(s, captures, 0, start, end)?;
+            vm.stack[base] = key;
+            vm.top = base + 1;
+            let value = vm.index(by, key, super::super::Site::NONE);
+            vm.top = base;
+            vm.replaced(out, value?, &source[start..end])
+        })
     }
 
     /// Appends what a table or function gave for a match: false and nil keep it.
+    #[inline(always)]
     pub(super) fn replaced(&mut self, out: &mut Text, value: Value, matched: &[u8]) -> R<()> {
         if !value.truthy() {
             self.add(out, matched)?;
@@ -424,41 +406,33 @@ impl Vm {
         let compiled = self.compile_cached(p, true)?;
         let len = self.str_len(s);
         self.with_text(|vm, out| {
-            let count = vm.gsub_loop(
-                out,
-                anchored,
-                len,
-                max,
-                |vm, at, max_depth| {
-                    let guard = vm.stack_floor_guard();
-                    vm.with_core_fuel(|fuel| {
-                        let (mut a, mut b) = ([0; 8], [0; 8]);
-                        search_analyzed_or_fallback_with_stack_guard(
-                            compiled.as_deref(),
-                            vm.bytes(s, &mut a),
-                            vm.bytes(p, &mut b),
-                            at,
-                            true,
-                            false,
-                            max_depth,
-                            &mut fuel.left,
-                            fuel.limit,
-                            &mut NoWork,
-                            guard,
-                        )
-                    })
-                    .map_err(|e| vm.pattern_error(e))
-                },
-                |vm, out, from, to| vm.add_part(out, s, from, to),
-                |vm, out, captures, [start, end]| {
-                    vm.expand_capture_buf(out, s, by, captures, start, end)
-                },
-            )?;
+            let mut cursor = GsubCursor::new(max, anchored);
+            while let Some(at) = cursor.search_from() {
+                let Some((start, end, captures)) =
+                    vm.search_values(compiled.as_deref(), s, p, at, true, false)?
+                else {
+                    break;
+                };
+                if start > at {
+                    vm.add_part(out, s, at, start)?;
+                }
+                vm.pay(1_u64)?;
+                vm.expand_capture_buf(out, s, by, &captures, start, end)?;
+                vm.burn(0)?;
+                if let Some(byte) = cursor.replaced(start, end, len) {
+                    vm.add_part(out, s, byte, byte + 1)?;
+                }
+            }
+            let (rest, count) = cursor.finish();
+            if count > 0 {
+                vm.add_part(out, s, rest, len)?;
+            }
             let result = if count == 0 { s } else { vm.finished(out)? };
             Ok((result, count))
         })
     }
 
+    #[inline(always)]
     fn expand_capture_buf(
         &mut self,
         out: &mut Text,
@@ -726,7 +700,7 @@ pub fn gmatch_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
     Ok(n)
 }
 
-pub(super) fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+pub(super) fn parse_gsub_args(vm: &mut Vm, a: Args) -> R<(Value, Value, Value, i64)> {
     let (s, p) = (vm.check_str(a, 0)?, vm.check_str(a, 1)?);
     let by = vm.arg(a, 2);
     if !(by.is_str() || by.is_num() || by.is_table() || by.is_func()) {
@@ -736,6 +710,11 @@ pub(super) fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         NIL => i64::MAX,
         _ => vm.check_int(a, 3)?,
     };
+    Ok((s, p, by, max))
+}
+
+pub(super) fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let (s, p, by, max) = parse_gsub_args(vm, a)?;
     let (text, count) = if by.is_table() {
         vm.gsub_table(s, p, by, max)?
     } else if by.is_func() {

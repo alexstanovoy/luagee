@@ -13,11 +13,14 @@ use crate::number;
 use crate::stdlib::string::{capture_value, compile_pattern_cached, gsub_sync, search_compiled};
 use crate::stdlib::table::{
     check_table_nil, get as tbl_get, length as tbl_len, move_control, move_copy_range,
-    set as tbl_set, swap as tbl_swap,
+    set as tbl_set,
 };
 use crate::value::{LocalHandle, SlotKind, SlotVal};
 use crate::{Limit, TableId};
+use luagee_core::fuel::ByteFuel;
 use luagee_core::pattern::AnalyzedPattern;
+use luagee_core::string::GsubCursor;
+use luagee_core::table::{ERR_INVALID_ORDER, SortHost, SortMachine, SortSlot};
 
 use super::{Args, CallSite, FRAME_BOUNDARY, FRAME_CONT, FRAME_NATIVE, LuaError, Pending, Vm};
 
@@ -168,16 +171,6 @@ pub(crate) struct ForeachiCont {
     pub(crate) call_slot: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum SortPhase {
-    Start,
-    AfterLowHigh,
-    AfterMidLow,
-    AfterHighMid,
-    AfterScanLeft,
-    AfterScanRight,
-}
-
 #[derive(Debug)]
 pub(crate) struct SortCont {
     pub(crate) slot: usize,
@@ -186,13 +179,7 @@ pub(crate) struct SortCont {
     pub(crate) site: CallSite,
     pub(crate) table: LocalHandle,
     pub(crate) comparator: SlotVal,
-    pub(crate) pivot: SlotVal,
-    pub(crate) low: i64,
-    pub(crate) high: i64,
-    pub(crate) i: i64,
-    pub(crate) j: i64,
-    pub(crate) phase: SortPhase,
-    pub(crate) ranges: Vec<(i64, i64)>,
+    pub(crate) machine: SortMachine,
     pub(crate) ranges_charged: usize,
     pub(crate) call_slot: usize,
 }
@@ -209,13 +196,11 @@ pub(crate) struct GsubCont {
     pub(crate) replacement: SlotVal,
     /// A string key used by a pending replacement lookup, and its watched namespace, if any.
     pub(crate) index_key: Option<(LocalHandle, Option<TableId>)>,
-    pub(crate) max: i64,
-    pub(crate) anchored: bool,
-    pub(crate) pos: usize,
-    pub(crate) match_end: usize,
-    pub(crate) count: i64,
+    pub(crate) cursor: GsubCursor,
+    /// The match being replaced.
+    pub(crate) span: (usize, usize),
     pub(crate) out: Vec<u8>,
-    pub(crate) out_uncharged: usize,
+    pub(crate) out_fuel: ByteFuel,
     pub(crate) out_charged: usize,
     pub(crate) call_slot: usize,
 }
@@ -330,7 +315,7 @@ impl ContKind {
             ContKind::TableSort(s) => [
                 Some(SlotVal::table(s.table)),
                 Some(s.comparator),
-                Some(s.pivot),
+                None,
                 None,
             ],
             ContKind::StringGsub(g) => [
@@ -1255,37 +1240,36 @@ impl Vm {
             self.finish_builtin_results(slot, &[], want)?;
             return Ok(Trampoline::Drive);
         }
-        // Fast path: default `<` comparator with no metamethods stays completely allocation-free,
-        // spilling seamlessly to `SortCont` only if an element triggers `__lt`.
-        if comparator.is_nil() {
-            if let Some(mut spilled) = self.sort_default_fast(slot, want, site, table, n)? {
-                spilled.cont.from_tail = from_tail;
-                let scan_left = match spilled.cont.phase {
-                    SortPhase::AfterScanRight => tbl_get(self, table, spilled.cont.i),
-                    _ => SlotVal::NIL,
-                };
-                let call_slot = spilled.call_slot;
-                let handler = spilled.handler;
-                let lhs = spilled.lhs;
-                let rhs = spilled.rhs;
-                let mut vm = self.oom_root_guard(&[handler, lhs, rhs, scan_left]);
-                let depth = vm.frames.len();
-                vm.push_cont(Continuation::new(depth, ContKind::TableSort(spilled.cont)))?;
-                vm.save_sort_operands(call_slot, lhs, rhs)?;
-                vm.stack[call_slot - 1] = scan_left;
-                vm.stage_call(call_slot, handler, &[lhs, rhs])?;
-                return Ok(Trampoline::Dispatch {
-                    slot: call_slot,
-                    count: 2,
-                    want: 1,
-                    site: CallSite::Native,
-                    has_cont: true,
-                });
-            }
-            self.finish_builtin_results(slot, &[], want)?;
-            return Ok(Trampoline::Drive);
-        }
         let call_slot = self.scratch_call_slot(slot) + SORT_SAVED_SLOTS;
+        let mut machine = SortMachine::new(n);
+        let mut held = [SlotVal::NIL; 3];
+        let mut callee = comparator;
+        // Nothing is allocated for a sort that never calls Lua.
+        let first = if comparator.is_nil() {
+            let mut host = SortTable {
+                vm: self,
+                table,
+                site,
+                held: &mut held,
+            };
+            let stopped = machine.run(&mut host, |host, lhs, rhs| {
+                host.vm
+                    .sort_primitive_lt(lhs, rhs)
+                    .map_err(|e| host.vm.locate_for_site(e, site))
+            })?;
+            let Some((handler, pair)) = stopped else {
+                self.finish_builtin_results(slot, &[], want)?;
+                return Ok(Trampoline::Drive);
+            };
+            callee = handler;
+            Some(pair)
+        } else {
+            None
+        };
+        let ranges_charged = match machine.ranges.len() {
+            0 => 0,
+            len => len.next_power_of_two().max(8) * SORT_RANGE_BYTES,
+        };
         let cont = Box::new(SortCont {
             slot,
             want,
@@ -1293,25 +1277,37 @@ impl Vm {
             site,
             table,
             comparator,
-            pivot: SlotVal::NIL,
-            low: 1,
-            high: n,
-            i: 0,
-            j: 0,
-            phase: SortPhase::Start,
-            ranges: Vec::new(),
-            ranges_charged: 0,
+            machine,
+            ranges_charged,
             call_slot,
         });
-        self.push_cont(Continuation::new(
-            self.frames.len(),
-            ContKind::TableSort(cont),
-        ))?;
-        self.step_sort(false)
+        self.enter_sort_cont(cont, call_slot, callee, held, first)
     }
 
-    /// Evaluates pure primitive `a < b` (numbers/strings) without Lua calls, returning `Ok(Some(bool))` on fast path,
-    /// `Ok(None)` when a `__lt` metamethod handler exists, or `Err(compare_error)` when incomparable.
+    fn enter_sort_cont(
+        &mut self,
+        cont: Box<SortCont>,
+        call_slot: usize,
+        callee: SlotVal,
+        held: [SlotVal; 3],
+        first: Option<(SlotVal, SlotVal)>,
+    ) -> Result<Trampoline, LuaError> {
+        let [left, right, pivot] = held;
+        let mut vm = self.oom_root_guard(&[callee, left, right, pivot]);
+        let depth = vm.frames.len();
+        vm.push_cont(Continuation::new(depth, ContKind::TableSort(cont)))?;
+        vm.reserve_stack(call_slot)?;
+        vm.stack.resize(call_slot, SlotVal::NIL);
+        vm.stack[call_slot - SORT_SAVED_SLOTS..].copy_from_slice(&held);
+        match first {
+            Some((lhs, rhs)) => vm.call_comparator(call_slot, callee, lhs, rhs),
+            None => vm.step_sort(false),
+        }
+    }
+
+    /// Evaluates pure primitive `a < b` (numbers/strings) without Lua calls, returning `Ok(Ok(bool))` on fast path,
+    /// `Ok(Err(handler))` when a `__lt` metamethod handler exists, or `Err(compare_error)` when incomparable.
+    #[inline]
     fn sort_primitive_lt(
         &mut self,
         a: SlotVal,
@@ -1334,525 +1330,90 @@ impl Vm {
         }
     }
 
-    /// Allocation-free fast path for `table.sort(t)` without a custom comparator.
-    /// Returns `Ok(None)` when sorting finishes synchronously, or `Ok(Some(SpilledSort))` on the first `__lt` call.
-    #[inline(never)]
-    fn sort_default_fast(
-        &mut self,
-        slot: usize,
-        want: i32,
-        site: CallSite,
-        table: LocalHandle,
-        n: i64,
-    ) -> Result<Option<SpilledSort>, LuaError> {
-        let mut ranges: Vec<(i64, i64)> = Vec::new();
-        let (mut low, mut high) = (1i64, n);
-        let call_slot = self.scratch_call_slot(slot) + SORT_SAVED_SLOTS;
-        let make_spill = |low: i64,
-                          high: i64,
-                          i: i64,
-                          j: i64,
-                          pivot: SlotVal,
-                          phase: SortPhase,
-                          ranges: Vec<(i64, i64)>,
-                          handler: SlotVal,
-                          lhs: SlotVal,
-                          rhs: SlotVal| {
-            let det_cap = if ranges.is_empty() {
-                0
-            } else {
-                ranges.len().next_power_of_two().max(8)
-            };
-            let ranges_charged = det_cap.saturating_mul(SORT_RANGE_BYTES);
-            SpilledSort {
-                cont: Box::new(SortCont {
-                    slot,
-                    want,
-                    from_tail: false,
-                    site,
-                    table,
-                    comparator: SlotVal::NIL,
-                    pivot,
-                    low,
-                    high,
-                    i,
-                    j,
-                    phase,
-                    ranges,
-                    ranges_charged,
-                    call_slot,
-                }),
-                handler,
-                lhs,
-                rhs,
-                call_slot,
-            }
-        };
-        loop {
-            while low >= high {
-                let Some((l, h)) = ranges.pop() else {
-                    return Ok(None);
-                };
-                low = l;
-                high = h;
-            }
-            let (a, b) = (tbl_get(self, table, low), tbl_get(self, table, high));
-            match self
-                .sort_primitive_lt(b, a)
-                .map_err(|e| self.locate_for_site(e, site))?
-            {
-                Ok(true) => tbl_swap(self, table, low, high)?,
-                Ok(false) => {}
-                Err(handler) => {
-                    return Ok(Some(make_spill(
-                        low,
-                        high,
-                        0,
-                        0,
-                        SlotVal::NIL,
-                        SortPhase::AfterLowHigh,
-                        ranges,
-                        handler,
-                        b,
-                        a,
-                    )));
-                }
-            }
-            if high - low == 1 {
-                low = high;
-                continue;
-            }
-            let middle = (low + high) / 2;
-            let (mval, lval) = (tbl_get(self, table, middle), tbl_get(self, table, low));
-            match self
-                .sort_primitive_lt(mval, lval)
-                .map_err(|e| self.locate_for_site(e, site))?
-            {
-                Ok(true) => tbl_swap(self, table, middle, low)?,
-                Ok(false) => {
-                    let (hval, mval) = (tbl_get(self, table, high), tbl_get(self, table, middle));
-                    match self
-                        .sort_primitive_lt(hval, mval)
-                        .map_err(|e| self.locate_for_site(e, site))?
-                    {
-                        Ok(true) => tbl_swap(self, table, middle, high)?,
-                        Ok(false) => {}
-                        Err(handler) => {
-                            return Ok(Some(make_spill(
-                                low,
-                                high,
-                                0,
-                                0,
-                                SlotVal::NIL,
-                                SortPhase::AfterHighMid,
-                                ranges,
-                                handler,
-                                hval,
-                                mval,
-                            )));
-                        }
-                    }
-                }
-                Err(handler) => {
-                    return Ok(Some(make_spill(
-                        low,
-                        high,
-                        0,
-                        0,
-                        SlotVal::NIL,
-                        SortPhase::AfterMidLow,
-                        ranges,
-                        handler,
-                        mval,
-                        lval,
-                    )));
-                }
-            }
-            if high - low == 2 {
-                low = high;
-                continue;
-            }
-            let pivot = tbl_get(self, table, middle);
-            let mut vm = self.oom_root_guard(&[pivot]);
-            tbl_swap(&mut vm, table, middle, high - 1)?;
-            let (mut i, mut j) = (low, high - 1);
-            loop {
-                i += 1;
-                loop {
-                    let v = tbl_get(&vm, table, i);
-                    match vm
-                        .sort_primitive_lt(v, pivot)
-                        .map_err(|e| vm.locate_for_site(e, site))?
-                    {
-                        Ok(true) => {
-                            if i >= high {
-                                let err = vm.error("invalid order function for sorting");
-                                return Err(vm.locate_for_site(err, site));
-                            }
-                            i += 1;
-                        }
-                        Ok(false) => break,
-                        Err(handler) => {
-                            return Ok(Some(make_spill(
-                                low,
-                                high,
-                                i,
-                                j,
-                                pivot,
-                                SortPhase::AfterScanLeft,
-                                ranges,
-                                handler,
-                                v,
-                                pivot,
-                            )));
-                        }
-                    }
-                }
-                j -= 1;
-                loop {
-                    let v = tbl_get(&vm, table, j);
-                    match vm
-                        .sort_primitive_lt(pivot, v)
-                        .map_err(|e| vm.locate_for_site(e, site))?
-                    {
-                        Ok(true) => {
-                            if j <= low {
-                                let err = vm.error("invalid order function for sorting");
-                                return Err(vm.locate_for_site(err, site));
-                            }
-                            j -= 1;
-                        }
-                        Ok(false) => break,
-                        Err(handler) => {
-                            return Ok(Some(make_spill(
-                                low,
-                                high,
-                                i,
-                                j,
-                                pivot,
-                                SortPhase::AfterScanRight,
-                                ranges,
-                                handler,
-                                pivot,
-                                v,
-                            )));
-                        }
-                    }
-                }
-                if j < i {
-                    break;
-                }
-                tbl_swap(&mut vm, table, i, j)?;
-            }
-            tbl_swap(&mut vm, table, high - 1, i)?;
-            if i - low < high - i {
-                ranges.push((i + 1, high));
-                high = i - 1;
-            } else {
-                ranges.push((low, i - 1));
-                low = i + 1;
-            }
-        }
-    }
-
-    fn sort_push_range(&mut self, low: i64, high: i64) -> Result<(), LuaError> {
-        let need_grow = match self.conts.last() {
+    #[inline(always)]
+    fn sort_cont_mut(&mut self) -> &mut SortCont {
+        match self.conts.last_mut() {
             Some(Continuation {
                 kind: ContKind::TableSort(s),
                 ..
-            }) => {
-                let charged_slots = s.ranges_charged / SORT_RANGE_BYTES;
-                if s.ranges.len() >= charged_slots || s.ranges.len() == s.ranges.capacity() {
-                    let new_cap = charged_slots.max(s.ranges.len()).saturating_mul(2).max(8);
-                    let new_bytes = new_cap
-                        .checked_mul(SORT_RANGE_BYTES)
-                        .ok_or(LuaError::Limit(Limit::Memory))?;
-                    let delta = new_bytes.saturating_sub(s.ranges_charged);
-                    Some((new_cap, new_bytes, delta))
-                } else {
-                    None
-                }
-            }
+            }) => s,
             _ => unreachable!("expected TableSort continuation"),
-        };
-        if let Some((new_cap, new_bytes, delta)) = need_grow {
-            self.charge_cont_extra(delta)?;
-            if let Some(Continuation {
-                kind: ContKind::TableSort(s),
-                ..
-            }) = self.conts.last_mut()
-            {
-                if new_cap > s.ranges.capacity() {
-                    s.ranges.reserve_exact(new_cap - s.ranges.len());
-                }
-                s.ranges_charged = new_bytes;
-            }
         }
-        if let Some(Continuation {
-            kind: ContKind::TableSort(s),
-            ..
-        }) = self.conts.last_mut()
-        {
-            s.ranges.push((low, high));
+    }
+
+    fn charge_sort_range(&mut self, ranges: &mut Vec<(i64, i64)>) -> Result<(), LuaError> {
+        let charged = self.sort_cont_mut().ranges_charged;
+        let charged_slots = charged / SORT_RANGE_BYTES;
+        if ranges.len() >= charged_slots || ranges.len() == ranges.capacity() {
+            let new_cap = charged_slots.max(ranges.len()).saturating_mul(2).max(8);
+            let new_bytes = new_cap
+                .checked_mul(SORT_RANGE_BYTES)
+                .ok_or(LuaError::Limit(Limit::Memory))?;
+            self.charge_cont_extra(new_bytes.saturating_sub(charged))?;
+            ranges.reserve_exact(new_cap - ranges.len());
+            self.sort_cont_mut().ranges_charged = new_bytes;
         }
         Ok(())
     }
 
-    fn save_sort_operands(
+    fn call_comparator(
         &mut self,
         call_slot: usize,
-        left: SlotVal,
-        right: SlotVal,
-    ) -> Result<(), LuaError> {
-        // The callback may mutate the table and reuse its own argument registers.
-        self.reserve_stack_rooted(call_slot, &[left, right])?;
-        if self.stack.len() < call_slot {
-            self.stack.resize(call_slot, SlotVal::NIL);
-        } else {
-            self.stack.truncate(call_slot);
-        }
-        self.stack[call_slot - 3] = left;
-        self.stack[call_slot - 2] = right;
-        Ok(())
+        callee: SlotVal,
+        lhs: SlotVal,
+        rhs: SlotVal,
+    ) -> Result<Trampoline, LuaError> {
+        self.stage_call(call_slot, callee, &[lhs, rhs])?;
+        Ok(Trampoline::Dispatch {
+            slot: call_slot,
+            count: 2,
+            want: 1,
+            site: CallSite::Native,
+            has_cont: true,
+        })
     }
 
     #[inline(never)]
-    fn step_sort(&mut self, mut has_result: bool) -> Result<Trampoline, LuaError> {
-        loop {
-            let (
-                slot,
-                want,
-                site,
-                table,
-                comparator,
-                mut pivot,
-                mut low,
-                mut high,
-                mut i,
-                mut j,
-                phase,
-                call_slot,
-            ) = match self.conts.last() {
-                Some(Continuation {
-                    kind: ContKind::TableSort(s),
-                    ..
-                }) => (
-                    s.slot,
-                    s.want,
-                    s.site,
-                    s.table,
-                    s.comparator,
-                    s.pivot,
-                    s.low,
-                    s.high,
-                    s.i,
-                    s.j,
-                    s.phase,
-                    s.call_slot,
-                ),
-                _ => unreachable!("expected TableSort continuation"),
-            };
-            let (cmp_res, left, right) = if has_result {
-                has_result = false;
-                (
-                    self.stack[call_slot].is_truthy(),
-                    self.stack[call_slot - 3],
-                    self.stack[call_slot - 2],
-                )
-            } else {
-                (false, SlotVal::NIL, SlotVal::NIL)
-            };
-
-            let mut enter_partition = false;
-            let next_cmp: Option<(SortPhase, SlotVal, SlotVal)> = match phase {
-                SortPhase::Start => {
-                    while low >= high {
-                        let popped = match self.conts.last_mut() {
-                            Some(Continuation {
-                                kind: ContKind::TableSort(s),
-                                ..
-                            }) => s.ranges.pop(),
-                            _ => unreachable!(),
-                        };
-                        let Some((l, h)) = popped else {
-                            let _ = self.pop_cont();
-                            self.finish_builtin_results(slot, &[], want)?;
-                            return Ok(Trampoline::Drive);
-                        };
-                        low = l;
-                        high = h;
-                    }
-                    let (a, b) = (tbl_get(self, table, low), tbl_get(self, table, high));
-                    Some((SortPhase::AfterLowHigh, b, a))
-                }
-                SortPhase::AfterLowHigh => {
-                    if cmp_res {
-                        let mut vm = self.oom_root_guard(&[SlotVal::table(table), left, right]);
-                        tbl_set(&mut vm, table, low, left)?;
-                        tbl_set(&mut vm, table, high, right)?;
-                    }
-                    if high - low == 1 {
-                        low = high;
-                        None
-                    } else {
-                        let middle = (low + high) / 2;
-                        let (a, b) = (tbl_get(self, table, middle), tbl_get(self, table, low));
-                        Some((SortPhase::AfterMidLow, a, b))
-                    }
-                }
-                SortPhase::AfterMidLow => {
-                    let middle = (low + high) / 2;
-                    if cmp_res {
-                        let mut vm = self.oom_root_guard(&[SlotVal::table(table), left, right]);
-                        tbl_set(&mut vm, table, middle, right)?;
-                        tbl_set(&mut vm, table, low, left)?;
-                        enter_partition = true;
-                        None
-                    } else {
-                        Some((SortPhase::AfterHighMid, tbl_get(self, table, high), left))
-                    }
-                }
-                SortPhase::AfterHighMid => {
-                    let middle = (low + high) / 2;
-                    if cmp_res {
-                        let mut vm = self.oom_root_guard(&[SlotVal::table(table), left, right]);
-                        tbl_set(&mut vm, table, middle, left)?;
-                        tbl_set(&mut vm, table, high, right)?;
-                    }
-                    enter_partition = true;
-                    None
-                }
-                SortPhase::AfterScanLeft => {
-                    if cmp_res {
-                        if i >= high {
-                            let err = self.error("invalid order function for sorting");
-                            return Err(self.locate_for_site(err, site));
-                        }
-                        i += 1;
-                        let v = tbl_get(self, table, i);
-                        Some((SortPhase::AfterScanLeft, v, pivot))
-                    } else {
-                        self.stack[call_slot - 1] = left;
-                        j -= 1;
-                        let v = tbl_get(self, table, j);
-                        Some((SortPhase::AfterScanRight, pivot, v))
-                    }
-                }
-                SortPhase::AfterScanRight => {
-                    if cmp_res {
-                        if j <= low {
-                            let err = self.error("invalid order function for sorting");
-                            return Err(self.locate_for_site(err, site));
-                        }
-                        j -= 1;
-                        let v = tbl_get(self, table, j);
-                        Some((SortPhase::AfterScanRight, pivot, v))
-                    } else if j < i {
-                        self.stack[call_slot - 1] = SlotVal::NIL;
-                        tbl_swap(self, table, high - 1, i)?;
-                        if i - low < high - i {
-                            self.sort_push_range(i + 1, high)?;
-                            high = i - 1;
-                        } else {
-                            self.sort_push_range(low, i - 1)?;
-                            low = i + 1;
-                        }
-                        None
-                    } else {
-                        let scanned_left = self.stack[call_slot - 1];
-                        self.stack[call_slot - 1] = SlotVal::NIL;
-                        {
-                            let mut vm =
-                                self.oom_root_guard(&[SlotVal::table(table), right, scanned_left]);
-                            tbl_set(&mut vm, table, i, right)?;
-                            tbl_set(&mut vm, table, j, scanned_left)?;
-                        }
-                        i += 1;
-                        let v = tbl_get(self, table, i);
-                        Some((SortPhase::AfterScanLeft, v, pivot))
-                    }
-                }
-            };
-
-            let next_cmp = if enter_partition {
-                if high - low == 2 {
-                    low = high;
-                    None
-                } else {
-                    let middle = (low + high) / 2;
-                    pivot = tbl_get(self, table, middle);
-                    self.heap.barrier(pivot);
-                    {
-                        let mut vm = self.oom_root_guard(&[pivot]);
-                        tbl_swap(&mut vm, table, middle, high - 1)?;
-                    }
-                    i = low + 1;
-                    j = high - 1;
-                    let v = tbl_get(self, table, i);
-                    Some((SortPhase::AfterScanLeft, v, pivot))
-                }
-            } else {
-                next_cmp
-            };
-
-            let Some((next_phase, lhs, rhs)) = next_cmp else {
-                if let Some(Continuation {
-                    kind: ContKind::TableSort(s),
-                    ..
-                }) = self.conts.last_mut()
-                {
-                    s.low = low;
-                    s.high = high;
-                    s.i = i;
-                    s.j = j;
-                    s.pivot = pivot;
-                    s.phase = SortPhase::Start;
-                }
-                continue;
-            };
-
-            if let Some(Continuation {
-                kind: ContKind::TableSort(s),
-                ..
-            }) = self.conts.last_mut()
-            {
-                s.low = low;
-                s.high = high;
-                s.i = i;
-                s.j = j;
-                s.pivot = pivot;
-                s.phase = next_phase;
-            }
-
-            self.save_sort_operands(call_slot, lhs, rhs)?;
+    fn step_sort(&mut self, has_result: bool) -> Result<Trampoline, LuaError> {
+        let sort = self.sort_cont_mut();
+        let mut machine = std::mem::replace(&mut sort.machine, SortMachine::new(0));
+        let (slot, want, site, table, comparator, call_slot) = (
+            sort.slot,
+            sort.want,
+            sort.site,
+            sort.table,
+            sort.comparator,
+            sort.call_slot,
+        );
+        let mut less = has_result && self.stack[call_slot].is_truthy();
+        let mut host = SuspendedSort {
+            vm: self,
+            table,
+            site,
+            base: call_slot - SORT_SAVED_SLOTS,
+        };
+        while let Some((lhs, rhs)) = machine.next(&mut host, less)? {
+            let vm = &mut *host.vm;
             let callee = if comparator.is_nil() {
-                match self
-                    .sort_primitive_lt(lhs, rhs)
-                    .map_err(|e| self.locate_for_site(e, site))?
-                {
-                    Ok(result) => {
-                        self.set_stack(call_slot + 1)?;
-                        self.stack[call_slot] = SlotVal::boolean(result);
-                        has_result = true;
+                match vm.sort_primitive_lt(lhs, rhs) {
+                    Ok(Ok(answer)) => {
+                        less = answer;
                         continue;
                     }
-                    Err(handler) => handler,
+                    Ok(Err(handler)) => handler,
+                    Err(e) => return Err(vm.locate_for_site(e, site)),
                 }
             } else {
-                self.charge_fuel(1)?;
+                vm.charge_fuel(1)?;
                 crate::work::visit(crate::work::Work::Steps, 1);
                 comparator
             };
-
-            self.stage_call(call_slot, callee, &[lhs, rhs])?;
-            return Ok(Trampoline::Dispatch {
-                slot: call_slot,
-                count: 2,
-                want: 1,
-                site: CallSite::Native,
-                has_cont: true,
-            });
+            vm.sort_cont_mut().machine = machine;
+            return vm.call_comparator(call_slot, callee, lhs, rhs);
         }
+        let _ = self.pop_cont();
+        self.finish_builtin_results(slot, &[], want)?;
+        Ok(Trampoline::Drive)
     }
 
     // --- Resumable `string.gsub` -----------------------------------------------------------------------------
@@ -1941,13 +1502,10 @@ impl Vm {
             compiled,
             replacement,
             index_key: None,
-            max,
-            anchored,
-            pos: 0,
-            match_end: 0,
-            count: 0,
+            cursor: GsubCursor::new(max, anchored),
+            span: (0, 0),
             out: Vec::new(),
-            out_uncharged: 0,
+            out_fuel: ByteFuel::new(),
             out_charged: 0,
             call_slot,
         });
@@ -1958,23 +1516,36 @@ impl Vm {
         self.step_gsub(false)
     }
 
+    #[inline(always)]
+    fn gsub_cont(&self) -> &GsubCont {
+        match self.conts.last() {
+            Some(Continuation {
+                kind: ContKind::StringGsub(g),
+                ..
+            }) => g,
+            _ => unreachable!("expected StringGsub continuation"),
+        }
+    }
+
+    #[inline(always)]
+    fn gsub_cont_mut(&mut self) -> &mut GsubCont {
+        match self.conts.last_mut() {
+            Some(Continuation {
+                kind: ContKind::StringGsub(g),
+                ..
+            }) => g,
+            _ => unreachable!("expected StringGsub continuation"),
+        }
+    }
+
     fn gsub_append_bytes(&mut self, bytes: &[u8]) -> Result<(), LuaError> {
         let added = bytes.len();
         if added == 0 {
             return Ok(());
         }
-        let (cur_len, cur_cap, cur_charged, uncharged) = match self.conts.last() {
-            Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) => (
-                g.out.len(),
-                g.out.capacity(),
-                g.out_charged,
-                g.out_uncharged,
-            ),
-            _ => unreachable!("expected StringGsub continuation"),
-        };
+        let g = self.gsub_cont();
+        let (cur_len, cur_cap, cur_charged, mut next_fuel) =
+            (g.out.len(), g.out.capacity(), g.out_charged, g.out_fuel);
         let total = cur_len
             .checked_add(added)
             .ok_or_else(|| self.string_overflow())?;
@@ -1985,358 +1556,194 @@ impl Vm {
             return Err(LuaError::Limit(Limit::Memory));
         }
         if total > cur_charged || total > cur_cap {
-            let mut new_cap = cur_charged.max(MIN_GSUB_CAP);
-            while new_cap < total {
-                new_cap = new_cap.saturating_mul(2);
-                if new_cap >= self.limits.string_length {
-                    new_cap = self.limits.string_length;
-                    break;
-                }
+            let new_cap = self.grow_cont_buf_cap(cur_charged, total, MIN_GSUB_CAP)?;
+            let g = self.gsub_cont_mut();
+            if new_cap > g.out.capacity() {
+                g.out.reserve_exact(new_cap - g.out.len());
             }
-            new_cap = new_cap.min(self.limits.string_length).max(total);
-            let target_cap = new_cap;
-            let new_cap = self.retry_oom(|vm| {
-                let room = vm.heap.room_to_ceiling();
-                let want_delta = target_cap.saturating_sub(cur_charged);
-                let chosen = if want_delta > room {
-                    let min_delta = total.saturating_sub(cur_charged);
-                    if min_delta > room {
-                        return Err(LuaError::Limit(Limit::Memory));
-                    }
-                    total
-                } else {
-                    target_cap
-                };
-                let delta = chosen.saturating_sub(cur_charged);
-                if delta > 0 {
-                    vm.heap.charge(delta)?;
-                    if vm.is_current_thread_swept() {
-                        vm.heap.swept_delta = vm.heap.swept_delta.saturating_add(delta);
-                    }
-                    vm.cont_extra = vm.cont_extra.saturating_add(delta);
-                    vm.stack_charged = vm.stack_charged.saturating_add(delta);
-                }
-                Ok(chosen)
-            })?;
-            if let Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) = self.conts.last_mut()
-            {
-                if new_cap > g.out.capacity() {
-                    g.out.reserve_exact(new_cap - g.out.len());
-                }
-                g.out_charged = new_cap;
-            }
+            g.out_charged = new_cap;
         }
-        let acc = uncharged.saturating_add(added);
-        let fuel = (acc / 16) as u64;
+        let fuel = next_fuel.add(added);
         if fuel > 0 {
             self.charge_fuel(fuel)?;
         }
-        if let Some(Continuation {
-            kind: ContKind::StringGsub(g),
-            ..
-        }) = self.conts.last_mut()
-        {
-            g.out.extend_from_slice(bytes);
-            g.out_uncharged = acc % 16;
-        }
+        let g = self.gsub_cont_mut();
+        g.out.extend_from_slice(bytes);
+        g.out_fuel = next_fuel;
         Ok(())
     }
 
-    fn gsub_append_replacement(
+    /// Appends what a match is replaced with, and passes over the match.
+    fn gsub_replace(
         &mut self,
         value: SlotVal,
         source: &[u8],
-        start: usize,
-        end: usize,
-        site: CallSite,
+        (start, end): (usize, usize),
+        cursor: &mut GsubCursor,
     ) -> Result<(), LuaError> {
         match value.decode() {
             SlotKind::Nil | SlotKind::Boolean(false) => {
-                self.gsub_append_bytes(&source[start..end])
-                    .map_err(|e| self.locate_for_site(e, site))?;
+                self.gsub_append_bytes(&source[start..end])?;
             }
             SlotKind::String(s) => {
                 let text = self.heap.string_arc(s);
-                self.gsub_append_bytes(&text)
-                    .map_err(|e| self.locate_for_site(e, site))?;
+                self.gsub_append_bytes(&text)?;
             }
             SlotKind::Number(n) => {
                 let mut buf = [0u8; 24];
                 if let Some(bytes) = number::format_int_bytes(n, &mut buf) {
-                    self.gsub_append_bytes(bytes)
-                        .map_err(|e| self.locate_for_site(e, site))?;
+                    self.gsub_append_bytes(bytes)?;
                 } else {
                     let text = self.format_number(n)?;
-                    self.gsub_append_bytes(text.as_bytes())
-                        .map_err(|e| self.locate_for_site(e, site))?;
+                    self.gsub_append_bytes(text.as_bytes())?;
                 }
             }
             _ => {
-                let err = self.error(luagee_core::string::format_invalid_replacement(
+                return Err(self.error(luagee_core::string::format_invalid_replacement(
                     value.type_name(),
-                ));
-                return Err(self.locate_for_site(err, site));
+                )));
             }
         }
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn finish_gsub_cont(&mut self) -> Result<Trampoline, LuaError> {
-        let (site, source_id, source, pos, count) = match self.conts.last() {
-            Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) => (
-                g.site,
-                g.source_id,
-                self.heap.string_arc(g.source_id),
-                g.pos,
-                g.count,
-            ),
-            _ => unreachable!("expected StringGsub continuation"),
-        };
-        if count == 0 {
-            if source.len() > self.limits.string_length {
-                let err = self.string_overflow();
-                return Err(self.locate_for_site(err, site));
-            }
-            let Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) = self.pop_cont()
-            else {
-                unreachable!("expected StringGsub continuation")
-            };
-            self.finish_builtin_results(
-                g.slot,
-                &[SlotVal::string(source_id), SlotVal::number(0.0)],
-                g.want,
-            )?;
-            return Ok(Trampoline::Drive);
+        match cursor.replaced(start, end, source.len()) {
+            Some(byte) => self.gsub_append_bytes(&source[byte..=byte]),
+            None => Ok(()),
         }
-        let tail_start = pos.min(source.len());
-        self.gsub_append_bytes(&source[tail_start..])
-            .map_err(|e| self.locate_for_site(e, site))?;
-        let bytes = match self.conts.last_mut() {
-            Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) => std::mem::take(&mut g.out),
-            _ => unreachable!("expected StringGsub continuation"),
-        };
-        let result = self.intern_string_value(&bytes);
-        drop(bytes);
-        let result = result.map_err(|e| self.locate_for_site(e, site))?;
-        let Some(Continuation {
-            kind: ContKind::StringGsub(g),
-            ..
-        }) = self.pop_cont()
-        else {
-            unreachable!("expected StringGsub continuation")
-        };
-        self.finish_builtin_results(g.slot, &[result, SlotVal::number(g.count as f64)], g.want)?;
-        Ok(Trampoline::Drive)
     }
 
     #[inline(never)]
     fn step_gsub(&mut self, has_result: bool) -> Result<Trampoline, LuaError> {
-        let (
-            site,
-            source,
-            pattern,
-            compiled,
-            replacement,
-            max,
-            anchored,
-            mut pos,
-            match_end,
-            count,
-            call_slot,
-        ) = match self.conts.last() {
-            Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) => (
-                g.site,
-                self.heap.string_arc(g.source_id),
-                self.heap.string_arc(g.pattern_id),
-                g.compiled.as_ref().map(Arc::clone),
-                g.replacement,
-                g.max,
-                g.anchored,
-                g.pos,
-                g.match_end,
-                g.count,
-                g.call_slot,
-            ),
-            _ => unreachable!("expected StringGsub continuation"),
-        };
+        let site = self.gsub_cont().site;
+        self.run_gsub(has_result)
+            .map_err(|e| self.locate_for_site(e, site))
+    }
 
+    #[inline(always)]
+    fn gsub_stage_match(
+        &mut self,
+        replacement: SlotVal,
+        call_slot: usize,
+        source: &[u8],
+        captures: &luagee_core::pattern::CaptureBuf,
+        (start, end): (usize, usize),
+        cursor: &mut GsubCursor,
+    ) -> Result<Option<usize>, LuaError> {
+        if let Some(t) = replacement.as_table() {
+            let key = capture_value(self, source, captures, 0, start, end)?;
+            let (handler, object, missing) =
+                match self.resolve_index_step(SlotVal::table(t), key)? {
+                    IndexStep::Value(val, watched) => {
+                        self.report_missing(watched, key);
+                        self.gsub_replace(val, source, (start, end), cursor)?;
+                        return Ok(None);
+                    }
+                    IndexStep::Call {
+                        handler,
+                        object,
+                        missing,
+                    } => (handler, object, missing),
+                };
+            if let Some(key) = key.as_string() {
+                self.heap.barrier(SlotVal::string(key));
+                self.gsub_cont_mut().index_key = Some((key, missing.map(|(table, _)| table)));
+            }
+            self.stage_call(call_slot, handler, &[object, key])?;
+            return Ok(Some(2));
+        }
+        let cap_count = captures.len().max(1);
+        self.set_stack(call_slot)?;
+        self.reserve_stack(call_slot + 1 + cap_count)?;
+        self.stack.push(replacement);
+        for ci in 0..cap_count {
+            let v = capture_value(self, source, captures, ci, start, end)?;
+            self.stack.push(v);
+        }
+        Ok(Some(cap_count))
+    }
+
+    #[inline(always)]
+    fn run_gsub(&mut self, has_result: bool) -> Result<Trampoline, LuaError> {
+        let g = self.gsub_cont();
+        let (source_id, compiled, replacement, mut cursor, span, call_slot) = (
+            g.source_id,
+            g.compiled.as_ref().map(Arc::clone),
+            g.replacement,
+            g.cursor,
+            g.span,
+            g.call_slot,
+        );
+        let pattern = self.heap.string_arc(g.pattern_id);
+        let source = self.heap.string_arc(source_id);
         if has_result {
             let value = self.stack[call_slot];
-            let Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) = self.conts.last_mut()
-            else {
-                unreachable!("expected StringGsub continuation");
-            };
-            let index_key = g.index_key.take();
-            if let Some((key, watched)) = index_key {
-                if value.is_nil() {
-                    self.report_missing(watched, SlotVal::string(key));
-                }
-            }
-            self.gsub_append_replacement(value, &source, pos, match_end, site)?;
-            let mut done = false;
-            if match_end > pos {
-                pos = match_end;
-            } else if pos < source.len() {
-                let byte = source[pos];
-                self.gsub_append_bytes(&[byte])
-                    .map_err(|e| self.locate_for_site(e, site))?;
-                pos += 1;
-            } else {
-                done = true;
-            }
-            if let Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) = self.conts.last_mut()
+            if let Some((key, watched)) = self.gsub_cont_mut().index_key.take()
+                && value.is_nil()
             {
-                g.pos = pos;
+                self.report_missing(watched, SlotVal::string(key));
             }
-            if done {
-                return self.finish_gsub_cont();
-            }
-            if anchored {
-                return self.finish_gsub_cont();
-            }
+            self.gsub_replace(value, &source, span, &mut cursor)?;
         }
-
-        let mut cur_count = count;
-        while cur_count < max {
+        while let Some(at) = cursor.search_from() {
             let Some((start, end, captures)) = search_compiled(
                 self,
                 compiled.as_deref(),
                 &source,
                 &pattern,
-                pos,
+                at,
                 true,
                 false,
-            )
-            .map_err(|e| self.locate_for_site(e, site))?
+            )?
             else {
                 break;
             };
-            if start > pos {
-                self.gsub_append_bytes(&source[pos..start])
-                    .map_err(|e| self.locate_for_site(e, site))?;
-            }
-            cur_count += 1;
-            self.charge_fuel(1)
-                .map_err(|e| self.locate_for_site(e, site))?;
-            if let Some(Continuation {
-                kind: ContKind::StringGsub(g),
-                ..
-            }) = self.conts.last_mut()
-            {
-                g.pos = start;
-                g.match_end = end;
-                g.count = cur_count;
-            }
-            match replacement.decode() {
-                SlotKind::Table(t) => {
-                    let key = capture_value(self, &source, &captures, 0, start, end)
-                        .map_err(|e| self.locate_for_site(e, site))?;
-                    match self
-                        .resolve_index_step(SlotVal::table(t), key)
-                        .map_err(|e| self.locate_for_site(e, site))?
-                    {
-                        IndexStep::Value(val, watched) => {
-                            self.report_missing(watched, key);
-                            self.gsub_append_replacement(val, &source, start, end, site)?;
-                        }
-                        IndexStep::Call {
-                            handler,
-                            object,
-                            missing,
-                        } => {
-                            if let Some(key) = key.as_string() {
-                                self.heap.barrier(SlotVal::string(key));
-                                let Some(Continuation {
-                                    kind: ContKind::StringGsub(g),
-                                    ..
-                                }) = self.conts.last_mut()
-                                else {
-                                    unreachable!("expected StringGsub continuation");
-                                };
-                                g.index_key = Some((key, missing.map(|(table, _)| table)));
-                            }
-                            self.stage_call(call_slot, handler, &[object, key])?;
-                            return Ok(Trampoline::Dispatch {
-                                slot: call_slot,
-                                count: 2,
-                                want: 1,
-                                site: CallSite::Native,
-                                has_cont: true,
-                            });
-                        }
-                    }
-                }
-                SlotKind::Function(_) => {
-                    let cap_count = if captures.is_empty() {
-                        1
-                    } else {
-                        captures.len()
-                    };
-                    self.set_stack(call_slot)?;
-                    self.reserve_stack(call_slot + 1 + cap_count)?;
-                    self.stack.push(replacement);
-                    for ci in 0..cap_count {
-                        let v = capture_value(self, &source, &captures, ci, start, end)
-                            .map_err(|e| self.locate_for_site(e, site))?;
-                        self.stack.push(v);
-                    }
-                    return Ok(Trampoline::Dispatch {
-                        slot: call_slot,
-                        count: cap_count,
-                        want: 1,
-                        site: CallSite::Native,
-                        has_cont: true,
-                    });
-                }
-                _ => unreachable!("gsub continuation only handles function or metatable table"),
-            }
-            if end > start {
-                pos = end;
-            } else if start < source.len() {
-                let byte = source[start];
-                self.gsub_append_bytes(&[byte])
-                    .map_err(|e| self.locate_for_site(e, site))?;
-                pos = start + 1;
-            } else {
-                pos = source.len();
-                break;
-            }
-            if anchored {
-                break;
-            }
+            self.gsub_append_bytes(&source[at..start])?;
+            self.charge_fuel(1)?;
+            let Some(count) = self.gsub_stage_match(
+                replacement,
+                call_slot,
+                &source,
+                &captures,
+                (start, end),
+                &mut cursor,
+            )?
+            else {
+                continue;
+            };
+            let g = self.gsub_cont_mut();
+            (g.cursor, g.span) = (cursor, (start, end));
+            return Ok(Trampoline::Dispatch {
+                slot: call_slot,
+                count,
+                want: 1,
+                site: CallSite::Native,
+                has_cont: true,
+            });
         }
+        let (rest, count) = cursor.finish();
+        self.finish_gsub(&source, source_id, rest, count)
+    }
 
-        if let Some(Continuation {
-            kind: ContKind::StringGsub(g),
-            ..
-        }) = self.conts.last_mut()
-        {
-            g.pos = pos;
-            g.count = cur_count;
-        }
-        self.finish_gsub_cont()
+    fn finish_gsub(
+        &mut self,
+        source: &[u8],
+        source_id: LocalHandle,
+        rest: usize,
+        count: i64,
+    ) -> Result<Trampoline, LuaError> {
+        let result = if count == 0 {
+            if source.len() > self.limits.string_length {
+                return Err(self.string_overflow());
+            }
+            SlotVal::string(source_id)
+        } else {
+            self.gsub_append_bytes(&source[rest..])?;
+            let bytes = std::mem::take(&mut self.gsub_cont_mut().out);
+            self.intern_string_value(&bytes)?
+        };
+        let g = self.gsub_cont();
+        let (slot, want) = (g.slot, g.want);
+        let _ = self.pop_cont();
+        self.finish_builtin_results(slot, &[result, SlotVal::number(count as f64)], want)?;
+        Ok(Trampoline::Drive)
     }
 
     /// Places `results` at `slot` for a completed resumable builtin.
@@ -2602,10 +2009,100 @@ pub(super) enum SetIndexStep {
     Call { handler: SlotVal, object: SlotVal },
 }
 
-struct SpilledSort {
-    cont: Box<SortCont>,
-    handler: SlotVal,
-    lhs: SlotVal,
-    rhs: SlotVal,
-    call_slot: usize,
+/// A sort that has not called Lua yet: held values stay in registers until a metamethod spills.
+struct SortTable<'a> {
+    vm: &'a mut Vm,
+    table: LocalHandle,
+    site: CallSite,
+    held: &'a mut [SlotVal; 3],
+}
+
+impl SortHost for SortTable<'_> {
+    type Value = SlotVal;
+    type Error = LuaError;
+
+    #[inline(always)]
+    fn get(&mut self, index: i64) -> SlotVal {
+        tbl_get(self.vm, self.table, index)
+    }
+
+    #[inline(always)]
+    fn set_pair(
+        &mut self,
+        a: (i64, SlotVal),
+        b: (i64, SlotVal),
+        pivot: SlotVal,
+    ) -> Result<(), LuaError> {
+        let roots = [SlotVal::table(self.table), a.1, b.1, pivot];
+        let mut vm = self.vm.oom_root_guard(&roots);
+        tbl_set(&mut vm, self.table, a.0, a.1)?;
+        tbl_set(&mut vm, self.table, b.0, b.1)
+    }
+
+    #[inline(always)]
+    fn hold(&mut self, _slot: SortSlot, _value: SlotVal) {}
+
+    #[inline(always)]
+    fn held(&self, slot: SortSlot) -> SlotVal {
+        self.held[slot as usize]
+    }
+
+    #[inline(always)]
+    fn save_held(&mut self, left: SlotVal, right: SlotVal, pivot: SlotVal) {
+        *self.held = [left, right, pivot];
+    }
+
+    fn invalid_order(&mut self) -> LuaError {
+        let err = self.vm.error(ERR_INVALID_ORDER);
+        self.vm.locate_for_site(err, self.site)
+    }
+}
+
+/// A sort that calls Lua: what it holds is on the stack, below the call.
+struct SuspendedSort<'a> {
+    vm: &'a mut Vm,
+    table: LocalHandle,
+    site: CallSite,
+    base: usize,
+}
+
+impl SortHost for SuspendedSort<'_> {
+    type Value = SlotVal;
+    type Error = LuaError;
+
+    #[inline(always)]
+    fn get(&mut self, index: i64) -> SlotVal {
+        tbl_get(self.vm, self.table, index)
+    }
+
+    #[inline(always)]
+    fn set_pair(
+        &mut self,
+        a: (i64, SlotVal),
+        b: (i64, SlotVal),
+        _: SlotVal,
+    ) -> Result<(), LuaError> {
+        tbl_set(self.vm, self.table, a.0, a.1)?;
+        tbl_set(self.vm, self.table, b.0, b.1)
+    }
+
+    #[inline(always)]
+    fn hold(&mut self, slot: SortSlot, value: SlotVal) {
+        self.vm.stack[self.base + slot as usize] = value;
+    }
+
+    #[inline(always)]
+    fn held(&self, slot: SortSlot) -> SlotVal {
+        self.vm.stack[self.base + slot as usize]
+    }
+
+    fn invalid_order(&mut self) -> LuaError {
+        let err = self.vm.error(ERR_INVALID_ORDER);
+        self.vm.locate_for_site(err, self.site)
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, ranges: &mut Vec<(i64, i64)>) -> Result<(), LuaError> {
+        self.vm.charge_sort_range(ranges)
+    }
 }

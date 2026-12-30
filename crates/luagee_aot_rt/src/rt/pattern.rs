@@ -7,6 +7,7 @@ use luagee_core::Limit;
 pub use luagee_core::pattern::{
     ByteSet, ERR_PATTERN_TOO_COMPLEX, POSITION, PatternError, balance, balance_bounded, find_byte,
 };
+use luagee_core::string::GsubCursor;
 
 use super::call::Args;
 use super::error::R;
@@ -287,37 +288,29 @@ impl Vm {
         }
         let len = self.str_len(s);
         let max_depth = self.x.limits.pattern_depth;
-        let (mut at, mut copied, mut count) = (0, 0, 0);
-        while count < most {
+        let mut cursor = GsubCursor::new(most, P::ANCHORED);
+        while let Some(at) = cursor.search_from() {
             let found = self.search_in_with_depth::<P, N>(s, at, max_depth)?;
             self.make_room(out, 0)?;
             let Some(found) = found else {
                 break;
             };
-            self.add_part(out, s, copied, found.start)?;
-            count += 1;
+            self.add_part(out, s, at, found.start)?;
             self.pay(1_u64)?;
             by(self, out, &found)?;
-            (at, copied) = (found.end, found.end);
-            if found.end == found.start {
-                // The byte an empty match is before is passed over.
-                if at == len {
-                    break;
-                }
-                self.add_part(out, s, at, at + 1)?;
-                (at, copied) = (at + 1, at + 1);
-            }
-            if P::ANCHORED {
-                break;
+            if let Some(byte) = cursor.replaced(found.start, found.end, len) {
+                self.add_part(out, s, byte, byte + 1)?;
             }
         }
+        let (rest, count) = cursor.finish();
         if count > 0 {
-            self.add_part(out, s, copied, len)?;
+            self.add_part(out, s, rest, len)?;
         }
         Ok(count)
     }
 
     /// Shared replacement template expander over [`luagee_core::string::next_replacement_step`].
+    #[inline(always)]
     pub(super) fn expand_replacement(
         &mut self,
         out: &mut Text,
@@ -406,6 +399,7 @@ impl Vm {
     }
 
     /// Appends what a table or function gives for a match.
+    #[inline(always)]
     pub fn ask<const N: usize>(
         &mut self,
         out: &mut Text,
@@ -432,6 +426,7 @@ impl Vm {
     }
 
     /// Appends a replacement: false and nil keep the match.
+    #[inline(always)]
     pub fn replacement(
         &mut self,
         out: &mut Text,

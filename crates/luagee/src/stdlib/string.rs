@@ -18,7 +18,7 @@ use luagee_core::pattern::{
     AnalyzedPattern, CaptureBuf, PatternError, is_plain_with_work, search_analyzed_or_fallback,
 };
 use luagee_core::string::{
-    self as core_str, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
+    self as core_str, GsubCursor, PLAIN_STACK_LEN, RepError, ReplacementIter, ReplacementPiece,
     ResolvedCapture, build_rep, byte_range, find_start, format_invalid_replacement, rep_total_len,
     resolve_capture, resolve_gsub_capture, sub_range,
 };
@@ -550,6 +550,7 @@ fn gmatch(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 /// Synchronous fast path for `string.gsub` when `replacement` is a string or a plain table (no metatable),
 /// so no Lua callback or metamethod can ever execute.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gsub_sync(
     vm: &mut Vm,
@@ -570,19 +571,16 @@ pub(crate) fn gsub_sync(
     let mut vm = vm.root_guard();
     vm.push_root(replacement)?;
     vm.with_buf(|vm, out| {
-        let mut s = 0usize;
-        let mut last_copied = 0usize;
-        let mut count = 0i64;
-        while count < max {
+        let mut cursor = GsubCursor::new(max, anchored);
+        while let Some(at) = cursor.search_from() {
             let Some((start, end, captures)) =
-                search_compiled(vm, compiled.as_deref(), source, pattern, s, true, false)?
+                search_compiled(vm, compiled.as_deref(), source, pattern, at, true, false)?
             else {
                 break;
             };
-            if start > last_copied {
-                out.extend(vm, &source[last_copied..start])?;
+            if start > at {
+                out.extend(vm, &source[at..start])?;
             }
-            count += 1;
             vm.charge_fuel(1)?;
             add_value_sync(
                 vm,
@@ -594,32 +592,21 @@ pub(crate) fn gsub_sync(
                 replacement,
                 repl_str.as_deref().map(|bytes| (bytes, &mut has_pct)),
             )?;
-            if end > start {
-                s = end;
-                last_copied = end;
-            } else if start < source.len() {
-                out.push(vm, source[start])?;
-                s = start + 1;
-                last_copied = s;
-            } else {
-                last_copied = source.len();
-                break;
-            }
-            if anchored {
-                break;
+            if let Some(byte) = cursor.replaced(start, end, source.len()) {
+                out.push(vm, source[byte])?;
             }
         }
+        let (rest, count) = cursor.finish();
         if count == 0 {
             return Ok((checked_string_identity(vm, source_id)?, 0));
         }
-        if last_copied < source.len() {
-            out.extend(vm, &source[last_copied..])?;
-        }
+        out.extend(vm, &source[rest..])?;
         let result = vm.intern_string_value(out.as_slice())?;
         Ok((result, count))
     })
 }
 
+#[inline(always)]
 fn push_capture_to_buf(
     vm: &mut Vm,
     out: &mut VmBuf,
@@ -635,6 +622,7 @@ fn push_capture_to_buf(
     }
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn add_value_sync(
     vm: &mut Vm,

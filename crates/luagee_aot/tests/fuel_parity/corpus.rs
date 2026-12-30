@@ -724,6 +724,57 @@ print(acc, v1, v2, coroutine.status(co_a), coroutine.status(co_b), fok, ferr)
             ClosedCapable,
         ),
         inline_probe(
+            "probe/coroutine_gsub_yield_fuel",
+            "coroutine_gsub_yield_fuel.lua",
+            r#"
+local max_str = ("0"):rep(400) .. "2"
+local meta_tbl = setmetatable({}, {
+    __index = function(_, k)
+        coroutine.yield(k)
+        return "M"
+    end,
+})
+local reps = {
+    "x",
+    99,
+    function(cap)
+        coroutine.yield(cap)
+        return "y"
+    end,
+    meta_tbl,
+}
+local co = coroutine.create(function()
+    local total = 0
+    local out_len = 0
+    for i = 1, 80 do
+        local rep = reps[(i - 1) % #reps + 1]
+        local ok, res, count = pcall(string.gsub, "abcabcabc", "b", rep, max_str)
+        assert(ok)
+        total = total + count
+        out_len = out_len + #res
+        local direct, dcount = string.gsub("ababa", "a", rep, max_str)
+        total = total + dcount
+        out_len = out_len + #direct
+    end
+    return total, out_len
+end)
+local yields = 0
+local last_a, last_b
+while coroutine.status(co) ~= "dead" do
+    local ok, a, b = coroutine.resume(co)
+    assert(ok)
+    if coroutine.status(co) == "suspended" then
+        yields = yields + 1
+    else
+        last_a, last_b = a, b
+    end
+end
+print(yields, last_a, last_b)
+"#,
+            InContract,
+            ClosedCapable,
+        ),
+        inline_probe(
             "probe/stdlib_and_recursion_parity",
             "stdlib_and_recursion_parity.lua",
             r#"
