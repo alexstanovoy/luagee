@@ -34,9 +34,12 @@ impl Emit<'_, '_> {
             Kind::Nil | Kind::Bool(_) | Kind::Num(_) | Kind::Str(_) | Kind::Var(_) | Kind::Dots => {
                 true
             }
-            // One that is not there is looked for where the metatable of the globals leads.
+            // One that is not there is looked for where the metatable of the globals leads, and
+            // potentially-nil global reads can notify an installed missing-read observer.
             Kind::Global(_) => {
                 !calls
+                    && !ty(e).has(NIL)
+                    && !ty(e).is_bottom()
                     && !self.index_calls(self.environment())
                     && (!self.options.fuel || !self.has_metas(self.environment()))
             }
@@ -50,6 +53,7 @@ impl Emit<'_, '_> {
             }
             Kind::Index(o, k) => {
                 !calls
+                    && (!ty(k).has(STR) || (!ty(e).has(NIL) && !ty(e).is_bottom()))
                     && is_only(
                         ty(o),
                         if self.options.fuel {
@@ -94,20 +98,23 @@ impl Emit<'_, '_> {
             }
             Kind::Call(callee, args) => {
                 let types: Vec<&Ty> = args.iter().map(ty).collect();
+                let may_miss = ty(e).has(NIL) || ty(e).is_bottom();
                 // A list may be empty, an error to functions that take nil.
                 let given = args.last().is_none_or(|e| !e.is_multi() || !ty(e).has(NIL));
                 given
                     && self.only_makes(callee, texts)
                     && args.iter().all(|a| self.only_makes(a, texts))
-                    && self.is_pure_call(ty(callee), &types, texts, fits)
+                    && self.is_pure_call(ty(callee), &types, texts, fits, may_miss)
             }
             Kind::Method(o, _, args) => {
                 let callee = self.flow.callees.get(&e.id);
                 let types: Vec<&Ty> = std::iter::once(ty(o)).chain(args.iter().map(ty)).collect();
+                let may_miss = ty(e).has(NIL) || ty(e).is_bottom();
                 // A lookup through `__index` functions would be another call.
                 let direct = !self.index_calls(ty(o))
                     && callee.is_some_and(|f| {
-                        self.plan.constant(f).is_some() && self.is_pure_call(f, &types, texts, fits)
+                        self.plan.constant(f).is_some()
+                            && self.is_pure_call(f, &types, texts, fits, may_miss)
                     });
                 direct
                     && is_only(
@@ -163,7 +170,14 @@ impl Emit<'_, '_> {
     }
 
     /// `fits` says that a text it gives has a length nobody has to ask for.
-    fn is_pure_call(&self, callee: &Ty, args: &[&Ty], texts: Texts, fits: bool) -> bool {
+    fn is_pure_call(
+        &self,
+        callee: &Ty,
+        args: &[&Ty],
+        texts: Texts,
+        fits: bool,
+        may_miss: bool,
+    ) -> bool {
         let Some(function) = callee.single().filter(|_| callee.only(FUNC)) else {
             return false;
         };
@@ -224,7 +238,9 @@ impl Emit<'_, '_> {
                 args.len() == 2 && (!self.options.fuel || !may_be_long_str_eq(args[0], args[1]))
             }
             Some(("_G", "pairs" | "ipairs")) => first(TABLE),
-            Some(("_G", "rawget")) => first(TABLE) && args.len() == 2,
+            Some(("_G", "rawget")) => {
+                first(TABLE) && args.len() == 2 && (!args[1].has(STR) || !may_miss)
+            }
             _ => false,
         }
     }

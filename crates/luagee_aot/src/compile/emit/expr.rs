@@ -342,7 +342,17 @@ impl Emit<'_, '_> {
         let plain = !self.has_own_globals(self.cur) && !self.has_metas(&Ty::obj(GLOBALS as u32));
         self.text.vm = true;
         match slot {
-            Some(slot) if plain => self.bind_value(&format!("vm.s[{slot}]"), ty),
+            Some(slot) if plain => {
+                let val = self.bind_value(&format!("vm.s[{slot}]"), ty.clone());
+                if ty.has(NIL) || ty.is_bottom() {
+                    let k = self.key(name);
+                    let v = self.value(&val);
+                    self.line(&format!(
+                        "if {v} == NIL {{ vm.observe_miss_raw(GLOBALS, {k}); }}"
+                    ));
+                }
+                val
+            }
             _ => {
                 let env = self.globals();
                 let key = self.string(name);

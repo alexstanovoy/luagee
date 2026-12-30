@@ -188,7 +188,7 @@ const TYPED: &[(&str, &str, &[Arg], &str, Gives)] = &[
         "_G",
         "rawget",
         &[Table, Any],
-        "vm.get({0}, {1})",
+        "vm.rawget({0}, {1})",
         Gives::Value,
     ),
     ("_G", "rawequal", &[Any, Any], "vm.raw_eq({0}, {1})", Bool),
@@ -643,7 +643,22 @@ impl Emit<'_, '_> {
             ("tonumber", 1) if first.ty.only(NUM) => first.clone(),
             ("rawget", 2) if first.ty.only(TABLE) && !args[1].ty.is_bottom() => {
                 let code = self.get_own(first, &args[1]);
-                self.vm_bind_value(&code, results.get(0))
+                let out_ty = results.get(0);
+                let may_miss = args[1].ty.has(STR) && (out_ty.has(NIL) || out_ty.is_bottom());
+                if may_miss && code == "NIL" {
+                    let (t, k) = (self.value(first), self.value(&args[1]));
+                    self.line(&format!("vm.observe_miss_raw({t}, {k});"));
+                    self.vm_bind_value("NIL", out_ty)
+                } else {
+                    let val = self.vm_bind_value(&code, out_ty);
+                    if may_miss {
+                        let (t, k, v) = (self.value(first), self.value(&args[1]), self.value(&val));
+                        self.line(&format!(
+                            "if {v} == NIL {{ vm.observe_miss_raw({t}, {k}); }}"
+                        ));
+                    }
+                    val
+                }
             }
             ("rawset", 3) => {
                 self.text.vm = true;

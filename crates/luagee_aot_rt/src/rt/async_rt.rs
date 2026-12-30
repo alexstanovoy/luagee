@@ -411,13 +411,33 @@ pub async fn invoke(cx: &Cx, f: Value, values: &[Value]) -> R<Value> {
 pub async fn finish(cx: &Cx, step: Step, site: &Site) -> R<Value> {
     match step {
         Step::Value(value) => Ok(value),
-        Step::Call(handler, args, n, event) => {
+        Step::Call(handler, args, n, event, watched) => {
+            let miss = cx.with(|vm| vm.capture_observed_miss(watched, args[1]));
             let prev_here = cx.with(|vm| vm.handles(event, site));
-            let a = cx.with(|vm| vm.args(&args[..n]))?;
+            let a = match cx.with(|vm| vm.args(&args[..n])) {
+                Ok(a) => a,
+                Err(e) => {
+                    cx.with(|vm| {
+                        vm.unhandle(prev_here);
+                        if let Some(miss) = &miss {
+                            vm.report_observed_miss(miss);
+                        }
+                    });
+                    return Err(e);
+                }
+            };
             let n = nested(cx, handler, a).await;
             cx.with(|vm| vm.unhandle(prev_here));
-            let n = n.map_err(|e| cx.with(|vm| vm.at(e, &site.of_event(event))))?;
-            Ok(cx.with(|vm| vm.result(a, n)))
+            let result = match n {
+                Ok(n) => Ok(cx.with(|vm| vm.result(a, n))),
+                Err(e) => Err(cx.with(|vm| vm.at(e, &site.of_event(event)))),
+            };
+            if let Some(miss) = &miss
+                && !matches!(result, Ok(value) if value != NIL)
+            {
+                cx.with(|vm| vm.report_observed_miss(miss));
+            }
+            result
         }
     }
 }

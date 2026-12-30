@@ -55,7 +55,7 @@ macro_rules! handles {
     ($($(#[$doc:meta])* $name:ident),*) => {$(
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(rt::Value);
+        pub struct $name(pub(crate) rt::Value);
     )*};
 }
 
@@ -151,6 +151,14 @@ pub enum GcStress {
     Incremental,
     Full,
 }
+
+/// Receives the first watched namespace crossed by a lookup and its missing string key.
+/// This trusted callback must do bounded work. It cannot access the VM, return a script value,
+/// or affect fuel. Wall/CPU profiling overhead is outside the script's resource accounting.
+pub type MissingReadObserver = Arc<dyn Fn(TableId, &[u8]) + Send + Sync>;
+
+/// Maximum number of tables that [`Vm::observe_missing_reads`] can watch at once.
+pub const MAX_OBSERVED_TABLES: usize = 16;
 
 /// A function of the host: it reads its arguments, gives its results to [`Vm::results`] and returns that count.
 pub type HostFunction = Arc<dyn Fn(&mut Vm<'_>, Args) -> Result<usize, LuaError> + Send + Sync>;
@@ -710,6 +718,36 @@ impl Vm<'_> {
     #[inline]
     pub fn globals(&self) -> TableId {
         TableId(GLOBALS)
+    }
+
+    /// Observe nil reads through ordinary indexing and the standard `rawget` function.
+    /// A metatable that synthesizes a value does not produce a miss. A metatable error does.
+    /// Host raw accesses are excluded. Watched tables are validated but are not kept alive.
+    /// Installation changes neither script tables nor fuel; `None` removes the observer.
+    ///
+    /// # Errors
+    ///
+    /// More than [`MAX_OBSERVED_TABLES`] tables, or an invalid/collected table handle.
+    pub fn observe_missing_reads(
+        &mut self,
+        tables: &[TableId],
+        observer: Option<MissingReadObserver>,
+    ) -> Result<(), LuaError> {
+        if tables.len() > MAX_OBSERVED_TABLES {
+            return Err(self.error("too many observed tables"));
+        }
+        for &table in tables {
+            let idx = table.0.at();
+            let valid = table.0.is_table()
+                && idx > 0
+                && idx < self.vm.tables.len()
+                && !self.vm.is_table_free(idx);
+            if !valid {
+                return Err(self.error("invalid table handle"));
+            }
+        }
+        self.vm.set_table_reads(tables, observer);
+        Ok(())
     }
 
     /// What is left to spend: no end of it if the program does not count.
@@ -1869,5 +1907,89 @@ mod tests {
         });
         assert_eq!(res, Ok(65));
         assert_eq!(spent, 35);
+    }
+
+    #[test]
+    fn observe_missing_reads_validates_limits_handles_and_zero_fuel_cost() {
+        static COUNTED: Program = rt::empty_program(true);
+        let keys = Keys {
+            hash: [17, 19],
+            random: 23,
+        };
+        let mut lua = Lua::open(
+            &COUNTED,
+            Limits::DEFAULT
+                .with_fuel_per_call(0)
+                .with_fuel_per_tick(500),
+            keys,
+        );
+        let globals = lua.globals();
+
+        // Rejects > MAX_OBSERVED_TABLES (16).
+        let too_many = vec![globals; MAX_OBSERVED_TABLES + 1];
+        assert!(
+            lua.vm()
+                .observe_missing_reads(&too_many, Some(Arc::new(|_, _| {})))
+                .is_err()
+        );
+
+        // Rejects invalid table handles (table 0 and out-of-range index).
+        let zero = TableId(rt::Value::table(0));
+        let oob = TableId(rt::Value::table(999_999));
+        assert!(
+            lua.vm()
+                .observe_missing_reads(&[zero], Some(Arc::new(|_, _| {})))
+                .is_err()
+        );
+        assert!(
+            lua.vm()
+                .observe_missing_reads(&[oob], Some(Arc::new(|_, _| {})))
+                .is_err()
+        );
+
+        // Installing and removing an observer spends zero fuel (succeeds even at fuel_per_call == 0).
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        lua.vm()
+            .observe_missing_reads(
+                &[globals],
+                Some(Arc::new(move |table, key| {
+                    capture.lock().expect("seen").push((table, key.to_vec()));
+                })),
+            )
+            .expect("install observer with 0 fuel");
+        assert_eq!(lua.tick_fuel_left(), 500);
+
+        // Host raw reads do not trigger the observer.
+        assert_eq!(lua.global("NoSuchGlobal"), Ok(Value::Nil));
+        assert!(seen.lock().expect("seen").is_empty());
+
+        // Lua-side rawget / index on the watched table notifies on missing string keys only.
+        let key = lua.string(b"MissingKey").expect("key");
+        let _ = lua.vm.rawget(globals.0, key.into());
+        let _ = lua.vm.rawget(globals.0, rt::Value::int(7));
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![(globals, b"MissingKey".to_vec())]
+        );
+
+        // Clearing with None stops notifications.
+        lua.vm()
+            .observe_missing_reads(&[], None)
+            .expect("clear observer");
+        let _ = lua.vm.rawget(globals.0, key.into());
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+
+        // Swept dead table handle is rejected by observe_missing_reads and scrubbed from active watchers.
+        lua.set_limits(Limits::DEFAULT).expect("restore limits");
+        let dead = lua.vm().new_table().expect("temp table");
+        lua.vm()
+            .observe_missing_reads(&[dead], Some(Arc::new(|_, _| {})))
+            .expect("watch live temp table");
+        lua.collect().expect("collect dead table");
+        assert!(
+            lua.vm().observe_missing_reads(&[dead], None).is_err(),
+            "collected table handle must be rejected"
+        );
     }
 }

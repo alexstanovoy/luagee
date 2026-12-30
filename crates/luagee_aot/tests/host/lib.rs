@@ -15,7 +15,10 @@ mod program;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use engine::{Args, Error, GcStress, HostFunction, Keys, Limit, Limits, Lua, LuaError, MathMode, TableId, Value, Vm};
+use engine::{
+    Args, Error, GcStress, HostFunction, Keys, Limit, Limits, Lua, LuaError, MAX_OBSERVED_TABLES,
+    MathMode, TableId, Value, Vm,
+};
 
 /// The name and the text of a script.
 type Script = (&'static str, &'static str);
@@ -1792,5 +1795,84 @@ fn crafted_nan_payloads_cannot_forge_tagged_values_at_host_boundary() {
             world.lua.collect().expect("collect with pinned NaN");
             assert_eq!(world.lua.unpin(value), Ok(true), "unpin NaN {bits:#018x}");
         }
+    });
+}
+
+#[test]
+fn observe_missing_reads_reports_missing_keys_with_exact_parity() {
+    with(|world| {
+        let globals = world.lua.globals();
+        assert!(
+            world
+                .lua
+                .vm()
+                .observe_missing_reads(&[globals; MAX_OBSERVED_TABLES + 1], Some(Arc::new(|_, _| {})))
+                .is_err()
+        );
+        let window = world.lua.vm().new_table().expect("window");
+        let options = world.lua.vm().new_table().expect("options");
+        world
+            .lua
+            .vm()
+            .raw_set_field(options, b"window", Value::Table(window))
+            .expect("set window");
+        world.lua.pin(Value::Table(options)).expect("pin options");
+
+        let seen = Arc::new(Mutex::new(Vec::<(TableId, Vec<u8>)>::new()));
+        let capture = Arc::clone(&seen);
+        world
+            .lua
+            .vm()
+            .observe_missing_reads(
+                &[globals, window],
+                Some(Arc::new(move |table, key| {
+                    capture.lock().expect("seen").push((table, key.to_vec()));
+                })),
+            )
+            .expect("install observer");
+
+        // Host raw reads never report.
+        assert_eq!(world.lua.global("UnobservedHostRead"), Ok(Value::Nil));
+        assert!(seen.lock().expect("seen").is_empty());
+
+        // Compiled global read of unset `Mode` in SETTINGS reports `(globals, b"Mode")`.
+        world.exec(SETTINGS, &[]).expect("run settings");
+        let reload = world.lua.global("Reload").expect("Reload");
+        let out = world.lua.call(reload, &[Value::Number(1.0)]).expect("Reload");
+        assert_eq!(out, vec![Value::Number(2.0)]);
+
+        // Compiled field read of unset `options.window.width` in HOOKS reports `(window, b"width")`.
+        let hook_env = world.instance(HOOKS);
+        let out = world
+            .hook(hook_env, "OnMissing", &[Value::Table(options)])
+            .expect("OnMissing");
+        assert_eq!(out, vec![Value::Nil]);
+
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![(globals, b"Mode".to_vec()), (window, b"width".to_vec())]
+        );
+
+        // Once present, neither field reports.
+        seen.lock().expect("seen").clear();
+        world
+            .lua
+            .vm()
+            .raw_set_field(window, b"width", Value::Number(640.0))
+            .expect("set width");
+        let out = world
+            .hook(hook_env, "OnMissing", &[Value::Table(options)])
+            .expect("OnMissing present");
+        assert_eq!(out, vec![Value::Number(640.0)]);
+        assert!(seen.lock().expect("seen").is_empty());
+
+        // Removing the observer stops further notifications.
+        world
+            .lua
+            .vm()
+            .observe_missing_reads(&[], None)
+            .expect("clear observer");
+        let _ = world.lua.call(reload, &[Value::Number(2.0)]).expect("Reload after clear");
+        assert!(seen.lock().expect("seen").is_empty());
     });
 }

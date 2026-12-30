@@ -173,6 +173,7 @@ impl Emit<'_, '_> {
                     ..self.ty(k).clone()
                 } == *key;
                 same && !self.ty(e).is_bottom()
+                    && (!key.has(STR) || !self.ty(e).has(NIL))
                     && is_only(object, TABLE)
                     && (!self.options.fuel || !self.has_metas(object))
                     && self.is_only_stored_to(object)

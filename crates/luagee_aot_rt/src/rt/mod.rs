@@ -408,6 +408,20 @@ pub struct Vm {
 /// What a host does with the program's output.
 pub type PrintSink = Box<dyn FnMut(&[u8]) + Send>;
 
+/// Optional host missing-read diagnostics installed via `host::Vm::observe_missing_reads`.
+pub(crate) struct TableReads {
+    pub(crate) tables: Vec<Value>,
+    generation: u64,
+    observer: crate::host::MissingReadObserver,
+}
+
+/// Pending missing-read report captured before calling a function `__index` metamethod.
+pub(crate) struct ObservedMiss {
+    table: crate::host::TableId,
+    generation: u64,
+    key: Vec<u8>,
+}
+
 pub struct Cold {
     pub program: &'static Program,
     free: Free,
@@ -464,6 +478,9 @@ pub struct Cold {
     pub out: Vec<u8>,
     /// Who gets the output, if a host asked for it.
     pub(crate) sink: Option<PrintSink>,
+    /// Optional missing-read observer and its watched tables (outside script resource accounting).
+    pub(crate) table_reads: Option<Box<TableReads>>,
+    table_reads_gen: u64,
     /// Room for a string being built.
     scratch: Vec<u8>,
     pub args: Vec<Vec<u8>>,
@@ -679,6 +696,8 @@ impl Vm {
             is_process: false,
             out: Vec::new(),
             sink: None,
+            table_reads: None,
+            table_reads_gen: 0,
             scratch: Vec::new(),
             args: Vec::new(),
             constants: 0,
@@ -1226,6 +1245,153 @@ impl Vm {
         } else {
             self.debt += bytes;
         }
+    }
+
+    /// Whether table arena slot `idx` is currently on the collector's free list.
+    #[inline]
+    pub(crate) fn is_table_free(&self, idx: usize) -> bool {
+        self.tables[idx].mark == gc::FREE
+    }
+
+    /// Installs or clears the missing-read observer without touching script tables or fuel.
+    pub(crate) fn set_table_reads(
+        &mut self,
+        tables: &[crate::host::TableId],
+        observer: Option<crate::host::MissingReadObserver>,
+    ) {
+        let next = self.x.table_reads_gen.wrapping_add(1);
+        self.x.table_reads_gen = if next == 0 { 1 } else { next };
+        self.x.table_reads = observer.map(|observer| {
+            Box::new(TableReads {
+                tables: tables.iter().map(|t| t.0).collect(),
+                generation: self.x.table_reads_gen,
+                observer,
+            })
+        });
+    }
+
+    /// Returns `(table_index, observer_generation)` if `table` is currently watched for missing reads.
+    #[inline]
+    pub(crate) fn missing_namespace(&self, table: Value) -> (u32, u64) {
+        let Some(reads) = &self.x.table_reads else {
+            return (0, 0);
+        };
+        if reads.tables.contains(&table) {
+            (table.at() as u32, reads.generation)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Captures a pending missing-read report before invoking a function `__index` metamethod.
+    #[inline]
+    pub(crate) fn capture_observed_miss(
+        &self,
+        watched: (u32, u64),
+        key: Value,
+    ) -> Option<ObservedMiss> {
+        if watched.1 == 0 || !key.is_str() {
+            return None;
+        }
+        Some(ObservedMiss {
+            table: crate::host::TableId(Value::table(watched.0)),
+            generation: watched.1,
+            key: self.str_bytes(key).to_vec(),
+        })
+    }
+
+    /// Fires a previously captured missing-read report if the same observer is still installed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn report_observed_miss(&self, miss: &ObservedMiss) {
+        if let Some(reads) = &self.x.table_reads
+            && reads.generation == miss.generation
+        {
+            (reads.observer)(miss.table, &miss.key);
+        }
+    }
+
+    /// Fires a missing-read notification for an already-matched `(table_index, generation)` and `key`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn observe_miss_direct(&self, watched: (u32, u64), key: Value) {
+        if watched.1 == 0 || !key.is_str() {
+            return;
+        }
+        if let Some(reads) = &self.x.table_reads
+            && reads.generation == watched.1
+        {
+            let mut scratch = [0; 8];
+            let bytes = self.bytes(key, &mut scratch);
+            (reads.observer)(crate::host::TableId(Value::table(watched.0)), bytes);
+        }
+    }
+
+    /// Reports a missing string-key lookup on a single table (`rawget` or metatable-free table read).
+    /// Fast path is a single predicted-not-taken null check when no observer is installed.
+    #[inline(always)]
+    pub fn observe_miss_raw(&self, table: Value, key: Value) {
+        if self.x.table_reads.is_some() {
+            self.observe_miss_raw_cold(table, key);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn observe_miss_raw_cold(&self, table: Value, key: Value) {
+        if !key.is_str() || !table.is_table() {
+            return;
+        }
+        if let Some(reads) = &self.x.table_reads
+            && reads.tables.contains(&table)
+        {
+            let mut scratch = [0; 8];
+            let bytes = self.bytes(key, &mut scratch);
+            (reads.observer)(crate::host::TableId(table), bytes);
+        }
+    }
+
+    /// Reports a missing string-key lookup on a table whose `__index` chain may cross watched tables.
+    /// Fast path is a single predicted-not-taken null check when no observer is installed.
+    #[inline(always)]
+    pub fn observe_miss_walk(&self, table: Value, key: Value) {
+        if self.x.table_reads.is_some() {
+            self.observe_miss_walk_cold(table, key);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn observe_miss_walk_cold(&self, mut o: Value, key: Value) {
+        if !key.is_str() {
+            return;
+        }
+        let Some(reads) = &self.x.table_reads else {
+            return;
+        };
+        for _ in 0..ops::CHAIN {
+            if o.is_table() && reads.tables.contains(&o) {
+                let mut scratch = [0; 8];
+                let bytes = self.bytes(key, &mut scratch);
+                (reads.observer)(crate::host::TableId(o), bytes);
+                return;
+            }
+            let next = self.metamethod(o, Tm::Index);
+            if !next.is_table() {
+                return;
+            }
+            o = next;
+        }
+    }
+
+    /// Lua `rawget(t, key)`, notifying any missing-read observer on a missing string key.
+    #[inline]
+    pub fn rawget(&self, t: Value, key: Value) -> Value {
+        let value = self.get(t, key);
+        if value == NIL {
+            self.observe_miss_raw(t, key);
+        }
+        value
     }
 
     /// The metatable of a value; 0 is none.

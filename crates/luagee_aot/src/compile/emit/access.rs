@@ -505,12 +505,25 @@ impl Emit<'_, '_> {
             ),
             _ => self.get_own(o, key),
         };
+        let may_miss = key.ty.has(STR) && (ty.has(NIL) || ty.is_bottom());
         let classes = self.flow.classes_of(&o.ty);
         let found = key
             .ty
             .one_string()
             .is_some_and(|name| classes.iter().all(|c| self.always_has(*c, name, id)));
         if sure && (found || !self.has_metas(&o.ty)) {
+            if !found && may_miss {
+                if own == "NIL" {
+                    self.line(&format!("vm.observe_miss_raw({object}, {k});"));
+                    return self.bind_value("NIL", ty);
+                }
+                let val = self.bind_value(&own, ty);
+                let v = self.value(&val);
+                self.line(&format!(
+                    "if {v} == NIL {{ vm.observe_miss_raw({object}, {k}); }}"
+                ));
+                return val;
+            }
             return self.bind_value(&own, ty);
         }
         let (beyond, printed) =
@@ -518,10 +531,34 @@ impl Emit<'_, '_> {
         let beyond = if sure { beyond } else { None };
         match beyond {
             Some(beyond) if beyond == "NIL" && printed.is_empty() => {
+                if may_miss {
+                    if own == "NIL" {
+                        self.line(&format!("vm.observe_miss_walk({object}, {k});"));
+                        return self.bind_value("NIL", ty);
+                    }
+                    let val = self.bind_value(&own, ty);
+                    let v = self.value(&val);
+                    self.line(&format!(
+                        "if {v} == NIL {{ vm.observe_miss_walk({object}, {k}); }}"
+                    ));
+                    return val;
+                }
                 return self.bind_value(&own, ty);
             }
             Some(beyond) if own == "NIL" => {
                 self.push_body(&printed);
+                if may_miss {
+                    if beyond == "NIL" {
+                        self.line(&format!("vm.observe_miss_walk({object}, {k});"));
+                        return self.bind_value("NIL", ty);
+                    }
+                    let val = self.bind_value(&beyond, ty);
+                    let v = self.value(&val);
+                    self.line(&format!(
+                        "if {v} == NIL {{ vm.observe_miss_walk({object}, {k}); }}"
+                    ));
+                    return val;
+                }
                 return self.bind_value(&beyond, ty);
             }
             Some(beyond) => {
@@ -534,6 +571,11 @@ impl Emit<'_, '_> {
                 self.line(&format!(
                     "let mut {name}: Value = {own};\nif {name} == NIL {{\n{printed}{last}}}"
                 ));
+                if may_miss {
+                    self.line(&format!(
+                        "if {name} == NIL {{ vm.observe_miss_walk({object}, {k}); }}"
+                    ));
+                }
                 return self.taken(&name, ty);
             }
             None => {}
@@ -548,6 +590,10 @@ impl Emit<'_, '_> {
             };
             self.line(&format!(
                 "let mut {name}: Value = {read};\nif {name} == NIL {{ {name} = {slow}; }}"
+            ));
+        } else if may_miss {
+            self.line(&format!(
+                "let {name}: Value = if {object}.is_table() {{ let v = {own}; if v == NIL {{ vm.observe_miss_raw({object}, {k}); }} v }} else {{ {slow} }};"
             ));
         } else {
             self.line(&format!(

@@ -3100,3 +3100,609 @@ fn hosted_fixed_stack_budget_catches_deep_60_local_recursion_without_abort() {
         "host stack budget test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+const MISSING_READS_COMPILED_SCRIPT: &str = r#"
+function ProbeCompiled(tbl, unit)
+  local a = MissingGlobal
+  local b = rawget(_G, "RawMissingGlobal")
+  local c = tbl.MissingField
+  local d = rawget(tbl, "RawMissingField")
+  local e = tbl.PresentField
+  local f = tbl[1]
+  local g = unit.GetMissingApi
+  local ok_m = pcall(function() return unit:GetMissingMethod() end)
+  local h = unit:GetPresentApi()
+  local hits = 0
+  for i = 1, 5 do
+    if LoopMiss == nil then
+      hits = hits + 1
+    end
+  end
+  local sub = string.gsub("SubMiss", "%w+", tbl)
+  return (a == nil), (b == nil), (c == nil), (d == nil), e, f, (g == nil), ok_m, h, hits, sub
+end
+"#;
+
+const MISSING_READS_OWN_ENV_SCRIPT: &str = r#"
+function ProbeOwnEnv()
+  local x = MissingThroughOwnEnv
+  local y = KnownGlobalVal
+  return (x == nil), y
+end
+"#;
+
+const MISSING_READS_PARITY_RUNNER: &str = r##"
+#![forbid(unsafe_code)]
+
+mod closed_prog;
+mod open_prog;
+
+use std::sync::{Arc, Mutex};
+
+const HASH: [u64; 2] = [0x1719_2329_3137_4143, 0x4753_5961_6771_7379];
+
+const COMPILED_SRC: &str = r#"
+function ProbeCompiled(tbl, unit)
+  local a = MissingGlobal
+  local b = rawget(_G, "RawMissingGlobal")
+  local c = tbl.MissingField
+  local d = rawget(tbl, "RawMissingField")
+  local e = tbl.PresentField
+  local f = tbl[1]
+  local g = unit.GetMissingApi
+  local ok_m = pcall(function() return unit:GetMissingMethod() end)
+  local h = unit:GetPresentApi()
+  local hits = 0
+  for i = 1, 5 do
+    if LoopMiss == nil then
+      hits = hits + 1
+    end
+  end
+  local sub = string.gsub("SubMiss", "%w+", tbl)
+  return (a == nil), (b == nil), (c == nil), (d == nil), e, f, (g == nil), ok_m, h, hits, sub
+end
+"#;
+
+const OWN_ENV_SRC: &str = r#"
+function ProbeOwnEnv()
+  local x = MissingThroughOwnEnv
+  local y = KnownGlobalVal
+  return (x == nil), y
+end
+"#;
+
+const DYNAMIC_SRC: &str = r#"
+return function(tbl, unit)
+  local a = DynMissingGlobal
+  local b = rawget(_G, "DynRawMissing")
+  local c = tbl.DynMissingField
+  local d = unit.GetDynMissingApi
+  local ok_dm = pcall(function() return unit:GetDynMissingMethod() end)
+  local e = unit:GetPresentApi()
+  -- Function __index: synthesized non-nil does not report; nil and error do.
+  local mt_tbl = setmetatable({}, {
+    __index = setmetatable({}, {
+      __index = function(_, k)
+        if k == "Lazy" then return 77 end
+        if k == "Boom" then error("boom") end
+        return nil
+      end
+    })
+  })
+  local g_mt = getmetatable(_G)
+  setmetatable(_G, {
+    __index = function(_, k)
+      if k == "LazyGlobal" then return 88 end
+      if k == "BoomGlobal" then error("boom_global") end
+      return nil
+    end
+  })
+  local lg = LazyGlobal
+  local ng = NilMetaGlobal
+  local ok_err = pcall(function() return BoomGlobal end)
+  -- Coroutine yielding __index in string.gsub
+  setmetatable(_G, {
+    __index = function(_, k)
+      if k == "FoundGsub" then return "OK" end
+      return coroutine.yield(k)
+    end
+  })
+  local gs_found = string.gsub("FoundGsub", "%w+", _G)
+  local co = coroutine.create(function()
+    return string.gsub("YieldGsub", "%w+", _G)
+  end)
+  local ok1, y1 = coroutine.resume(co)
+  local ok2, y2 = coroutine.resume(co)
+  setmetatable(_G, {
+    __index = function() error("gsub_err") end
+  })
+  local ok_gs_err = pcall(string.gsub, "ErrGsub", "%w+", _G)
+  setmetatable(_G, g_mt)
+  return (a == nil), (b == nil), (c == nil), (d == nil), ok_dm, e, lg, (ng == nil), ok_err, gs_found, (ok1 and y1 == "YieldGsub"), (ok2 and y2 == "YieldGsub"), ok_gs_err
+end
+"#;
+
+const DYNAMIC_CORO_FUEL_SRC: &str = r#"
+local function stall()
+  local s = 0
+  for i = 1, 20000 do s = s + i end
+  return s
+end
+setmetatable(_G, { __index = stall })
+local function main_miss() return MainFuelMiss end
+local function coro_miss()
+  local co = coroutine.create(function() return CoroFuelMiss end)
+  return coroutine.resume(co)
+end
+return main_miss, coro_miss
+"#;
+
+const DYNAMIC_WEAK_GC_SRC: &str = r#"
+holder = {}
+local mt = {}
+holder.obj = setmetatable({}, mt)
+mt.__index = setmetatable({}, {
+  __index = function(t, k)
+    mt.__index = nil
+    t = nil
+    for i = 1, 3 do collectgarbage() end
+    return nil
+  end
+})
+return mt.__index, function() return holder.obj.WeakCollectedMiss end
+"#;
+
+#[derive(Debug, PartialEq)]
+struct MissingRecord {
+    compiled_out: String,
+    compiled_fuel: u64,
+    own_env_out: String,
+    own_env_fuel: u64,
+    compiled_misses: Vec<(String, String)>,
+    dynamic_out: Option<String>,
+    dynamic_fuel: Option<u64>,
+    dynamic_misses: Vec<(String, String)>,
+    fuel_fail_misses: Vec<(String, String)>,
+    weak_gc_misses: Vec<(String, String)>,
+}
+
+macro_rules! run_missing_reads_suite {
+    ($engine:path, $make_lua:expr, $run_dynamic:expr, $observe:expr, $check_zero_deopt:expr) => {{
+        use $engine as engine;
+        let mut lua = $make_lua;
+        lua.set_global("KnownGlobalVal", engine::Value::Number(123.0))
+            .expect("KnownGlobalVal");
+
+        let present_fn = lua
+            .function(
+                "GetPresentApi",
+                Arc::new(|vm, _| vm.results(&[engine::Value::Number(55.0)])),
+            )
+            .expect("GetPresentApi");
+        let unit_methods = lua.vm().new_table().expect("unit_methods");
+        lua.pin(engine::Value::Table(unit_methods)).expect("pin");
+        lua.vm()
+            .raw_set_field(unit_methods, b"GetPresentApi", present_fn)
+            .expect("set GetPresentApi");
+        let unit_mt = lua.vm().new_table().expect("unit_mt");
+        lua.vm()
+            .raw_set_field(unit_mt, b"__index", engine::Value::Table(unit_methods))
+            .expect("set __index");
+        let unit = lua
+            .vm()
+            .userdata(42u32, Some(unit_mt), 0)
+            .expect("unit userdata");
+        lua.pin(unit).expect("pin unit");
+
+        let tbl = lua.vm().new_table().expect("tbl");
+        lua.pin(engine::Value::Table(tbl)).expect("pin tbl");
+        lua.vm()
+            .raw_set_field(tbl, b"PresentField", engine::Value::Number(9.0))
+            .expect("PresentField");
+
+        let globals = lua.globals();
+        let tag_of = move |id: engine::TableId| -> String {
+            if id == globals {
+                "G".to_owned()
+            } else if id == tbl {
+                "TBL".to_owned()
+            } else if id == unit_methods {
+                "UNIT".to_owned()
+            } else {
+                "OTHER".to_owned()
+            }
+        };
+
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        if $observe {
+            let capture = Arc::clone(&seen);
+            lua.vm()
+                .observe_missing_reads(
+                    &[globals, tbl, unit_methods],
+                    Some(Arc::new(move |table, key| {
+                        capture
+                            .lock()
+                            .expect("seen")
+                            .push((tag_of(table), String::from_utf8_lossy(key).into_owned()));
+                    })),
+                )
+                .expect("observe_missing_reads");
+        }
+
+        // Host raw reads must never report.
+        assert_eq!(lua.global("HostRawMiss"), Ok(engine::Value::Nil));
+        assert!(seen.lock().expect("seen").is_empty());
+
+        let compiled_chunk = lua
+            .load("compiled", COMPILED_SRC.as_bytes())
+            .expect("load compiled");
+        lua.call(compiled_chunk, &[]).expect("run compiled");
+        let probe_fn = lua.global("ProbeCompiled").expect("ProbeCompiled");
+
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let out = lua
+            .call(probe_fn, &[engine::Value::Table(tbl), unit])
+            .expect("call ProbeCompiled");
+        let compiled_fuel = before - lua.tick_fuel_left();
+        let fmt_vals = |lua: &engine::Lua, vals: &[engine::Value]| -> String {
+            vals.iter()
+                .map(|v| match *v {
+                    engine::Value::Nil => "nil".to_owned(),
+                    engine::Value::Boolean(b) => b.to_string(),
+                    engine::Value::Number(n) => format!("{n}"),
+                    engine::Value::String(_) => {
+                        String::from_utf8_lossy(lua.bytes(*v).unwrap_or_default()).into_owned()
+                    }
+                    _ => "obj".to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let compiled_out = fmt_vals(&lua, &out);
+
+        // own_globals chunk with `{ __index = _G }` must report misses on `_G` with zero deopts!
+        let own_chunk = lua
+            .load("own_env", OWN_ENV_SRC.as_bytes())
+            .expect("load own_env");
+        let own_env = lua.vm().new_table().expect("own_env");
+        let own_mt = lua.vm().new_table().expect("own_mt");
+        lua.vm()
+            .raw_set_field(own_mt, b"__index", engine::Value::Table(globals))
+            .expect("__index = _G");
+        lua.vm()
+            .set_metatable(own_env, Some(own_mt))
+            .expect("set_metatable");
+        lua.pin(engine::Value::Table(own_env)).expect("pin own_env");
+        lua.set_env(own_chunk, own_env).expect("set_env");
+        lua.call(own_chunk, &[]).expect("run own_env");
+        let probe_own = lua
+            .vm()
+            .raw_get_field(own_env, b"ProbeOwnEnv")
+            .expect("ProbeOwnEnv");
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let own_out = lua.call(probe_own, &[]).expect("call ProbeOwnEnv");
+        let own_env_fuel = before - lua.tick_fuel_left();
+        let own_env_out = fmt_vals(&lua, &own_out);
+        $check_zero_deopt(&mut lua);
+
+        let compiled_misses = std::mem::take(&mut *seen.lock().expect("seen"));
+
+        let mut dynamic_out = None;
+        let mut dynamic_fuel = None;
+        let mut dynamic_misses = Vec::new();
+        let mut fuel_fail_misses = Vec::new();
+        let mut weak_gc_misses = Vec::new();
+        if $run_dynamic {
+            let dyn_chunk = lua
+                .load("dyn", DYNAMIC_SRC.as_bytes())
+                .expect("load dynamic");
+            let dyn_fn = lua.call(dyn_chunk, &[]).expect("make dyn fn")[0];
+            lua.begin_tick();
+            let before = lua.tick_fuel_left();
+            let dout = lua
+                .call(dyn_fn, &[engine::Value::Table(tbl), unit])
+                .expect("call dyn fn");
+            dynamic_fuel = Some(before - lua.tick_fuel_left());
+            dynamic_out = Some(fmt_vals(&lua, &dout));
+            dynamic_misses = std::mem::take(&mut *seen.lock().expect("seen"));
+
+            // Fuel exhaustion inside __index (main + coroutine) reports the pending miss.
+            let fuel_chunk = lua
+                .load("dyn_fuel", DYNAMIC_CORO_FUEL_SRC.as_bytes())
+                .expect("load dyn_fuel");
+            let entries = lua.call(fuel_chunk, &[]).expect("make fuel fns");
+            for &entry in &entries {
+                lua.pin(entry).expect("pin");
+            }
+            seen.lock().expect("seen").clear();
+            for entry in entries {
+                let (res, _) = lua.call_with_budget(
+                    entry,
+                    &[],
+                    20_000,
+                    engine::Limit::FuelPerCall,
+                    false,
+                );
+                assert!(matches!(res, Err(engine::Error::Limit(engine::Limit::FuelPerCall))));
+            }
+            fuel_fail_misses = std::mem::take(&mut *seen.lock().expect("seen"));
+
+            // Weak/collected watched namespace collected during __index still reports cleanly and never panics.
+            let weak_chunk = lua
+                .load("dyn_weak", DYNAMIC_WEAK_GC_SRC.as_bytes())
+                .expect("load dyn_weak");
+            let weak_res = lua.call(weak_chunk, &[]).expect("make weak");
+            let engine::Value::Table(weak_tbl) = weak_res[0] else {
+                panic!("expected weak table");
+            };
+            let weak_fn = weak_res[1];
+            lua.pin(weak_fn).expect("pin weak_fn");
+            if $observe {
+                let capture = Arc::clone(&seen);
+                lua.vm()
+                    .observe_missing_reads(
+                        &[weak_tbl],
+                        Some(Arc::new(move |table, key| {
+                            let tag = if table == weak_tbl { "WEAK" } else { "OTHER" };
+                            capture
+                                .lock()
+                                .expect("seen")
+                                .push((tag.to_owned(), String::from_utf8_lossy(key).into_owned()));
+                        })),
+                    )
+                    .expect("watch weak_tbl");
+            }
+            let out = lua.call(weak_fn, &[]).expect("call weak_fn");
+            assert_eq!(out, vec![engine::Value::Nil]);
+            weak_gc_misses = std::mem::take(&mut *seen.lock().expect("seen"));
+
+            // Clearing observer stops further notifications.
+            lua.vm()
+                .observe_missing_reads(&[], None)
+                .expect("clear observer");
+            let _ = lua.call(probe_fn, &[engine::Value::Table(tbl), unit]).expect("probe after clear");
+            assert!(seen.lock().expect("seen").is_empty());
+        }
+
+        MissingRecord {
+            compiled_out,
+            compiled_fuel,
+            own_env_out,
+            own_env_fuel,
+            compiled_misses,
+            dynamic_out,
+            dynamic_fuel,
+            dynamic_misses,
+            fuel_fail_misses,
+            weak_gc_misses,
+        }
+    }};
+}
+
+fn main() {
+    let i_limits = luagee::Limits::DEFAULT
+        .with_fuel_per_call(500_000)
+        .with_fuel_per_tick(500_000);
+    let interp_plain = run_missing_reads_suite!(
+        luagee,
+        luagee::Lua::new(i_limits, luagee::Keys { hash: HASH, random: 0 }).expect("interp"),
+        true,
+        false,
+        |_lua: &mut luagee::Lua| {}
+    );
+    let interp_obs = run_missing_reads_suite!(
+        luagee,
+        luagee::Lua::new(i_limits, luagee::Keys { hash: HASH, random: 0 }).expect("interp"),
+        true,
+        true,
+        |_lua: &mut luagee::Lua| {}
+    );
+    assert_eq!(interp_plain.compiled_out, interp_obs.compiled_out);
+    assert_eq!(interp_plain.compiled_fuel, interp_obs.compiled_fuel);
+    assert_eq!(interp_plain.own_env_out, interp_obs.own_env_out);
+    assert_eq!(interp_plain.own_env_fuel, interp_obs.own_env_fuel);
+    assert_eq!(interp_plain.dynamic_out, interp_obs.dynamic_out);
+    assert_eq!(interp_plain.dynamic_fuel, interp_obs.dynamic_fuel);
+    assert!(interp_plain.compiled_misses.is_empty());
+    assert!(!interp_obs.compiled_misses.is_empty());
+
+    let a_limits = luagee_aot_rt::host::Limits::DEFAULT
+        .with_fuel_per_call(500_000)
+        .with_fuel_per_tick(500_000);
+    let stack = 16 << 20;
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let open_plain = run_missing_reads_suite!(
+                luagee_aot_rt::host,
+                {
+                    let mut l = luagee_aot_rt::host::Lua::open(
+                        &open_prog::PROGRAM,
+                        a_limits,
+                        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+                    );
+                    l.set_stack_bytes(stack);
+                    l.explain(true);
+                    l
+                },
+                true,
+                false,
+                |lua: &mut luagee_aot_rt::host::Lua| {
+                    let notes = lua.explained();
+                    assert!(notes.is_empty(), "open plain unexpected deopt: {notes:?}");
+                }
+            );
+            let open_obs = run_missing_reads_suite!(
+                luagee_aot_rt::host,
+                {
+                    let mut l = luagee_aot_rt::host::Lua::open(
+                        &open_prog::PROGRAM,
+                        a_limits,
+                        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+                    );
+                    l.set_stack_bytes(stack);
+                    l.explain(true);
+                    l
+                },
+                true,
+                true,
+                |lua: &mut luagee_aot_rt::host::Lua| {
+                    let notes = lua.explained();
+                    assert!(notes.is_empty(), "open observed unexpected deopt: {notes:?}");
+                }
+            );
+            assert_eq!(open_plain, interp_plain, "open plain vs interp");
+            assert_eq!(open_obs, interp_obs, "open observed vs interp");
+
+            let closed_plain = run_missing_reads_suite!(
+                luagee_aot_rt::host,
+                {
+                    let mut l = luagee_aot_rt::host::Lua::open(
+                        &closed_prog::PROGRAM,
+                        a_limits,
+                        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+                    );
+                    l.set_stack_bytes(stack);
+                    l
+                },
+                false,
+                false,
+                |_lua: &mut luagee_aot_rt::host::Lua| {}
+            );
+            let closed_obs = run_missing_reads_suite!(
+                luagee_aot_rt::host,
+                {
+                    let mut l = luagee_aot_rt::host::Lua::open(
+                        &closed_prog::PROGRAM,
+                        a_limits,
+                        luagee_aot_rt::host::Keys { hash: HASH, random: 0 },
+                    );
+                    l.set_stack_bytes(stack);
+                    l
+                },
+                false,
+                true,
+                |_lua: &mut luagee_aot_rt::host::Lua| {}
+            );
+            assert_eq!(closed_plain.compiled_out, interp_plain.compiled_out);
+            assert_eq!(closed_plain.compiled_fuel, interp_plain.compiled_fuel);
+            assert_eq!(closed_plain.own_env_out, interp_plain.own_env_out);
+            assert_eq!(closed_plain.own_env_fuel, interp_plain.own_env_fuel);
+            assert_eq!(closed_obs.compiled_out, interp_obs.compiled_out);
+            assert_eq!(closed_obs.compiled_fuel, interp_obs.compiled_fuel);
+            assert_eq!(closed_obs.own_env_out, interp_obs.own_env_out);
+            assert_eq!(closed_obs.own_env_fuel, interp_obs.own_env_fuel);
+            assert_eq!(closed_obs.compiled_misses, interp_obs.compiled_misses);
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    println!("MISSING_READS_PARITY_OK");
+}
+"##;
+
+#[test]
+fn hosted_observe_missing_reads_dual_engine_parity() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_missing_reads_parity");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(folder.join("src")).expect("create missing reads parity dir");
+    let main_path = folder.join("src/main.rs");
+    if std::fs::read_to_string(&main_path).ok().as_deref() != Some(MISSING_READS_PARITY_RUNNER) {
+        std::fs::write(&main_path, MISSING_READS_PARITY_RUNNER).expect("write runner");
+    }
+
+    let entries = [
+        Entry {
+            source: Source {
+                name: b"@compiled".to_vec(),
+                text: MISSING_READS_COMPILED_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: false,
+        },
+        Entry {
+            source: Source {
+                name: b"@own_env".to_vec(),
+                text: MISSING_READS_OWN_ENV_SCRIPT.as_bytes().to_vec(),
+            },
+            own_globals: true,
+        },
+    ];
+    let host_closed = Host {
+        gives: vec![("KnownGlobalVal".to_owned(), Given::Number(123.0))],
+        takes: vec!["ProbeCompiled".to_owned(), "ProbeOwnEnv".to_owned()],
+        ..Host::default()
+    };
+    let host_open = Host {
+        loads_more: true,
+        gives: vec![("KnownGlobalVal".to_owned(), Given::Number(123.0))],
+        takes: vec!["ProbeCompiled".to_owned(), "ProbeOwnEnv".to_owned()],
+        ..Host::default()
+    };
+    let closed = compile_hosted(
+        &host_closed,
+        None,
+        &entries,
+        &mut Folders::default(),
+        &Options {
+            fuel: true,
+            closed: true,
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("closed missing_reads program failed to compile: {e:#?}"));
+    let open = compile_hosted(
+        &host_open,
+        None,
+        &entries,
+        &mut Folders::default(),
+        &Options {
+            fuel: true,
+            open: true,
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open missing_reads program failed to compile: {e:#?}"));
+
+    for (file, content) in [
+        ("src/closed_prog.rs", closed.text.as_str()),
+        ("src/open_prog.rs", open.text.as_str()),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write generated program");
+        }
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-missing-reads-parity\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee = {{ path = {:?}, default-features = false }}\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"open\", \"fuel\", \"send\"] }}\n\n\
+         [profile.dev]\nopt-level = 1\ndebug = false\n",
+        own.join("../luagee"),
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_missing_reads_parity"))
+        .output()
+        .expect("run missing_reads parity binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("MISSING_READS_PARITY_OK"),
+        "host missing reads parity test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

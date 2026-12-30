@@ -43,15 +43,16 @@ impl Op {
     }
 }
 
-/// What an operation comes to: a value, or a metamethod still to be called with its first arguments.
+/// What an operation comes to: a value, or a metamethod still to be called with its first arguments
+/// and an optional `(watched_table_index, observer_generation)` pair for `Tm::Index` misses.
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
     Value(Value),
-    Call(Value, [Value; 3], usize, Tm),
+    Call(Value, [Value; 3], usize, Tm, (u32, u64)),
 }
 
 /// How deep a chain of `__index` or `__newindex` tables may go.
-const CHAIN: usize = 100;
+pub(super) const CHAIN: usize = 100;
 
 impl Vm {
     // --- tables ---------------------------------------------------------------------------------------------
@@ -214,8 +215,12 @@ impl Vm {
     pub fn index(&mut self, o: Value, key: Value, site: &Site) -> R<Value> {
         if o.is_table() {
             let value = self.get(o, key);
-            if value != NIL || self.t(o).meta == 0 {
+            if value != NIL {
                 return Ok(value);
+            }
+            if self.t(o).meta == 0 {
+                self.observe_miss_raw(o, key);
+                return Ok(NIL);
             }
         }
         self.index_slow(o, key, site)
@@ -230,19 +235,26 @@ impl Vm {
 
     pub fn index_step(&mut self, object: Value, key: Value, site: &Site) -> R<Step> {
         let mut o = object;
+        let mut watched = (0u32, 0u64);
         for step in 0..CHAIN {
             if o.is_table() {
                 let value = self.get(o, key);
                 if value != NIL {
                     return Ok(Step::Value(value));
                 }
+                if watched.1 == 0 {
+                    watched = self.missing_namespace(o);
+                }
             }
             let handler = self.metamethod(o, Tm::Index);
             if handler.is_func() {
-                return Ok(Step::Call(handler, [o, key, NIL], 2, Tm::Index));
+                return Ok(Step::Call(handler, [o, key, NIL], 2, Tm::Index, watched));
             }
             if handler == NIL {
                 if o.is_table() {
+                    if watched.1 != 0 {
+                        self.observe_miss_direct(watched, key);
+                    }
                     return Ok(Step::Value(NIL));
                 }
                 // The interpreter does not name a table that led here.
@@ -343,7 +355,13 @@ impl Vm {
                 false => self.metamethod(o, Tm::NewIndex),
             };
             if handler.is_func() {
-                return Ok(Step::Call(handler, [o, key, value], 3, Tm::NewIndex));
+                return Ok(Step::Call(
+                    handler,
+                    [o, key, value],
+                    3,
+                    Tm::NewIndex,
+                    (0, 0),
+                ));
             }
             if handler == NIL {
                 if o.is_table() {
@@ -413,7 +431,7 @@ impl Vm {
                 let (i, culprit) = if x.is_some() { (1, b) } else { (0, a) };
                 Err(self.fail_on(site, i, "perform arithmetic on", culprit))
             }
-            handler => Ok(Step::Call(handler, [a, b, NIL], 2, op.event())),
+            handler => Ok(Step::Call(handler, [a, b, NIL], 2, op.event(), (0, 0))),
         }
     }
 
@@ -444,7 +462,7 @@ impl Vm {
         }
         match self.metamethod(a, Tm::Unm) {
             NIL => Err(self.fail_on(site, 0, "perform arithmetic on", a)),
-            handler => Ok(Step::Call(handler, [a, a, NIL], 2, Tm::Unm)),
+            handler => Ok(Step::Call(handler, [a, a, NIL], 2, Tm::Unm, (0, 0))),
         }
     }
 
@@ -465,7 +483,7 @@ impl Vm {
         }
         match self.metamethod(a, Tm::Len) {
             NIL => Err(self.fail_on(site, 0, "get length of", a)),
-            handler => Ok(Step::Call(handler, [a, NIL, NIL], 2, Tm::Len)),
+            handler => Ok(Step::Call(handler, [a, NIL, NIL], 2, Tm::Len, (0, 0))),
         }
     }
 
@@ -474,11 +492,18 @@ impl Vm {
     pub fn finish(&mut self, step: Step, site: &Site) -> R<Value> {
         match step {
             Step::Value(value) => Ok(value),
-            Step::Call(handler, args, n, event) => {
+            Step::Call(handler, args, n, event, watched) => {
+                let miss = self.capture_observed_miss(watched, args[1]);
                 let prev_here = self.handles(event, site);
                 let result = self.nested_quick(handler, &args[..n]);
                 self.unhandle(prev_here);
-                result.map_err(|e| self.at(e, &site.of_event(event)))
+                let result = result.map_err(|e| self.at(e, &site.of_event(event)));
+                if let Some(miss) = miss
+                    && !matches!(result, Ok(value) if value != NIL)
+                {
+                    self.report_observed_miss(&miss);
+                }
+                result
             }
         }
     }
@@ -505,7 +530,7 @@ impl Vm {
         {
             return Ok(Step::Value(FALSE));
         }
-        Ok(Step::Call(handler, [a, b, NIL], 2, Tm::Eq))
+        Ok(Step::Call(handler, [a, b, NIL], 2, Tm::Eq, (0, 0)))
     }
 
     fn order_handler(&self, a: Value, b: Value, event: Tm) -> Value {
@@ -534,7 +559,7 @@ impl Vm {
         }
         match self.order_handler(a, b, Tm::Lt) {
             NIL => Err(self.not_ordered(a, b, site)),
-            handler => Ok(Step::Call(handler, [a, b, NIL], 2, Tm::Lt)),
+            handler => Ok(Step::Call(handler, [a, b, NIL], 2, Tm::Lt, (0, 0))),
         }
     }
 
@@ -558,11 +583,11 @@ impl Vm {
         }
         let handler = self.order_handler(a, b, Tm::Le);
         if handler != NIL {
-            return Ok((Step::Call(handler, [a, b, NIL], 2, Tm::Le), false));
+            return Ok((Step::Call(handler, [a, b, NIL], 2, Tm::Le, (0, 0)), false));
         }
         match self.order_handler(b, a, Tm::Lt) {
             NIL => Err(self.not_ordered(a, b, site)),
-            handler => Ok((Step::Call(handler, [b, a, NIL], 2, Tm::Lt), true)),
+            handler => Ok((Step::Call(handler, [b, a, NIL], 2, Tm::Lt, (0, 0)), true)),
         }
     }
 
@@ -636,7 +661,13 @@ impl Vm {
                 return Err(self.fail_on(site, operand, "concatenate", culprit));
             }
             *n -= 1;
-            return Ok(Step::Call(handler, [left, right, NIL], 2, Tm::Concat));
+            return Ok(Step::Call(
+                handler,
+                [left, right, NIL],
+                2,
+                Tm::Concat,
+                (0, 0),
+            ));
         }
         Ok(Step::Value(self.stack[base]))
     }

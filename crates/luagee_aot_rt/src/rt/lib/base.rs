@@ -738,7 +738,7 @@ fn rawequal(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 fn rawget(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let t = vm.check_table(a, 0)?;
     let key = vm.check_any(a, 1)?;
-    let value = vm.get(t, key);
+    let value = vm.rawget(t, key);
     vm.ret(a, &[value])
 }
 

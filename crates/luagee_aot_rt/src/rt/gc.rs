@@ -961,6 +961,7 @@ impl Vm {
             loads,
             traces,
             orders,
+            table_reads,
             ..
         } = &mut *self.x;
         *texts = crate::host::Texts::default();
@@ -970,6 +971,11 @@ impl Vm {
             if t.mark != epoch {
                 if t.has_custom_order() {
                     let _ = orders.remove(i);
+                }
+                if let Some(reads) = table_reads.as_deref_mut()
+                    && !reads.tables.is_empty()
+                {
+                    reads.tables.retain(|v| v.at() != i);
                 }
                 *t = Table::new(0);
             }
@@ -987,6 +993,11 @@ impl Vm {
             }
             if t.has_custom_order() {
                 let _ = orders.remove(i);
+            }
+            if let Some(reads) = table_reads.as_deref_mut()
+                && !reads.tables.is_empty()
+            {
+                reads.tables.retain(|v| v.at() != i);
             }
             // A small array's storage serves the next table made here, for nothing.
             if t.arr.capacity() > kept {

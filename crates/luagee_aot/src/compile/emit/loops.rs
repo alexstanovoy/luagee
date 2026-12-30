@@ -19,7 +19,7 @@ use super::parts::{Part, Piece, names};
 const MOST: usize = 6;
 
 /// Operations and fields of the state that neither touch the items of a table nor run code that could.
-const PLAIN: [&str; 65] = [
+const PLAIN: [&str; 68] = [
     "arg",
     "args",
     "assertion",
@@ -59,6 +59,8 @@ const PLAIN: [&str; 65] = [
     "num_arg",
     "num_str",
     "num_to_str",
+    "observe_miss_raw",
+    "observe_miss_walk",
     "offset",
     "pay_copy_values",
     "pay_transfer",
@@ -66,6 +68,7 @@ const PLAIN: [&str; 65] = [
     "put_at",
     "put_field",
     "raw_eq",
+    "rawget",
     "results",
     "seed",
     "slice",
@@ -90,7 +93,16 @@ const PLAIN: [&str; 65] = [
 /// Operations on a field by its name, and those of them that write one. The table may be the globals', which are among the
 /// program's variables: these are where they belong while such an operation runs. `toll` reads `__index` by name via
 /// `metamethod`, so cached globals are written back before it runs.
-const BY_NAME: [&str; 6] = ["get", "get_entry", "put", "put_field", "set", "toll"];
+const BY_NAME: [&str; 8] = [
+    "get",
+    "get_entry",
+    "observe_miss_walk",
+    "put",
+    "put_field",
+    "rawget",
+    "set",
+    "toll",
+];
 const WRITING: [&str; 3] = ["vm.put(", "vm.put_field(", "vm.set("];
 
 /// Operations that may run any code: the items are back in their tables while they do.
