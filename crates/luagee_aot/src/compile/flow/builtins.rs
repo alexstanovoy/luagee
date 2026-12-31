@@ -244,13 +244,7 @@ impl Flow<'_> {
         // What reaches `anyone` is reported where it comes from.
         if self.cur != self.anyone {
             self.record(|_| Deed::Fail(Box::new(failure.clone())));
-            self.add_failure(&failure);
-        }
-    }
-
-    pub(super) fn add_failure(&mut self, failure: &Failure) {
-        if !self.failures.contains(failure) {
-            self.failures.push(failure.clone());
+            self.failures.add(failure);
         }
     }
 

@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use super::Resolver;
 use super::hir::{BinOp, Block, Expr, Field, FuncId, Hir, Kind, Name, Stat, VarId};
-use super::map::{HashMap, HashSet};
+use super::map::{Distinct, HashMap, HashSet};
 use super::set::Set;
 use super::ty::{self, BUILTIN, FUNC, FUNCTION, HOST, NIL, NUM, Num, Obj, STR, TABLE, Ty};
 use crate::rt::lib;
@@ -364,7 +364,7 @@ struct Listing {
 }
 
 /// What cannot be compiled ahead of time.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Failure {
     /// In which function, and which expression of it.
     pub f: FuncId,
@@ -410,7 +410,7 @@ pub struct Flow<'a> {
     /// Where the library itself may suspend a coroutine; and where it may collect, or run code that no call leads to.
     pub yields: HashSet<usize>,
     pub collects: HashSet<usize>,
-    pub failures: Vec<Failure>,
+    pub failures: Distinct<Failure>,
     /// The calls its author says a program never gets to, and the numbers of those that were found.
     pub vouched: Vec<(String, u32)>,
     pub unreached: HashSet<usize>,
@@ -505,7 +505,7 @@ impl<'a> Flow<'a> {
             traced: false,
             yields: HashSet::default(),
             collects: HashSet::default(),
-            failures: Vec::new(),
+            failures: Distinct::default(),
             vouched: Vec::new(),
             unreached: HashSet::default(),
             outside: None,

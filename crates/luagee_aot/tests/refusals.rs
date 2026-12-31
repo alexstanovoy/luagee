@@ -400,6 +400,40 @@ fn a_call_its_author_vouches_for_is_compiled() {
     assert!(compiled(text, &[], &options).is_ok());
 }
 
+/// A large program that is refused is refused at thousands of places. They are told of in the order of their lines, each
+/// once, though every pass over the program comes by them; finding out which are new takes no look at all the others.
+#[test]
+fn thousands_of_refusals_are_told_once_each_and_in_order() {
+    const FUNCTIONS: usize = 150;
+    const SITES: usize = 200;
+    let (mut lines, mut expected) = (vec!["local n = tostring(os)".to_owned()], Vec::new());
+    for f in 0..FUNCTIONS {
+        lines.push(format!("local function load_{f}()"));
+        for site in 0..SITES {
+            let source = format!("n .. {}", f * SITES + site);
+            // What follows a call that is refused seems not to run.
+            lines.push(format!("if n == '{site}' then loadstring({source}) end"));
+            expected.push(format!(
+                "main.lua:{}: source text that is not a constant: `{source}`",
+                lines.len()
+            ));
+        }
+        lines.push(format!("end load_{f}() load_{f}()"));
+    }
+    let main = Source {
+        name: b"@main.lua".to_vec(),
+        text: lines.join("\n").into_bytes(),
+    };
+    let options = Options {
+        closed: true,
+        ..Options::default()
+    };
+    let refused = compile(&main, &mut Files(&[]), &options).expect_err("it loads sources");
+    let refused: Vec<String> = refused.iter().map(ToString::to_string).collect();
+    assert_eq!(refused.len(), FUNCTIONS * SITES);
+    assert!(refused == expected);
+}
+
 const LOOPS: &str = "local s = 0\nlocal function add(n) for i = 1, n do s = s + i end while s > 10 do s = s - 1 end return s end\nprint(add(10))";
 
 #[test]
