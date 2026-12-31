@@ -7,14 +7,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
-use super::call::{Args, Trust};
+use super::call::{Args, Said, Trust};
 use super::dynamic::{LOADED, Rest};
 use super::error::{R, Site, Thrown};
 use super::facts::{PASSED_IN, PASSED_OUT, RAISED, Way};
 pub use super::share::Body;
 use super::share::{Lent, Shared};
 use super::value::{NIL, Value};
-use super::{CALL, CALL_DEPTH, MARGIN, NATIVE, RELIES, STACK_LIMIT, Step, Vm};
+use super::{CALL, CALL_DEPTH, MARGIN, NATIVE, STACK_LIMIT, Step, Vm};
 use luagee_core::Limit;
 
 /// Where a coroutine's code finds the [`Vm`] while it runs: the one place all coroutines share, which names the cell
@@ -185,7 +185,7 @@ pub fn pause() -> impl Future<Output = ()> {
 /// they are does without this function.
 pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
     cx.with(|vm| {
-        let relies = std::mem::take(&mut vm.x.maker) == RELIES;
+        let relies = std::mem::take(&mut vm.x.said) == Said::Relies;
         vm.check_c_depth()?;
         let xfer = luagee_core::fuel::coroutine_transfer(a.n);
         if xfer > 0 {
@@ -263,7 +263,6 @@ pub async fn call_any(cx: &Cx, f: Value, a: Args) -> R<usize> {
 /// [`Vm::nested_protected`] of a function that may yield (`pcall` / `xpcall`).
 pub async fn nested_protected(cx: &Cx, f: Value, a: Args) -> R<usize> {
     let vouched = cx.with(|vm| {
-        vm.pass_on(f);
         vm.entered(f);
         vm.is_vouched()
     });
@@ -310,12 +309,15 @@ async fn enter(
                 || stack_depth >= STACK_LIMIT
                 || vm.stack_below_floor())
         {
-            return Err(Thrown);
+            return Err(vm.refuse());
         }
         let (f, a) = vm.callable(f, a)?;
         let is_lua = vm.is_lua_func(f);
         if check && is_lua && depth >= CALL_DEPTH {
-            return Err(Thrown);
+            return Err(vm.refuse());
+        }
+        if protect {
+            vm.pass_on(f);
         }
         let deeper = if protect { CALL } else { 0 };
         let stack_deeper = if !check || is_lua {
@@ -373,7 +375,7 @@ pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
         let f = vm.check_any(a, 0)?;
         vm.pay(1_u64)?;
         if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT || vm.stack_below_floor() {
-            return Err(Thrown);
+            return Err(vm.refuse());
         }
         if vm.releases_tail(f) {
             vm.stack[a.base] = NIL;

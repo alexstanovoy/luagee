@@ -13,11 +13,11 @@ use luagee_core::string::GsubCursor;
 use luagee_core::table::{self as core_table, SortMachine};
 
 use super::super::async_rt::{self, Body, Cx, Status};
-use super::super::call::{Args, Entry};
-use super::super::error::{R, Thrown};
+use super::super::call::{Args, Entry, Said};
+use super::super::error::R;
 use super::super::string::StrBytes;
 use super::super::value::{FALSE, NIL, TRUE, Value};
-use super::super::{CALL_DEPTH, IGNORES, STACK_LIMIT, Tm, Vm};
+use super::super::{CALL_DEPTH, STACK_LIMIT, Tm, Vm};
 use super::table::HeldSort;
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
@@ -71,7 +71,7 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
             }
             vm.pay(1 + luagee_core::fuel::copy_values(a.n.saturating_sub(2)))?;
             if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT || vm.stack_below_floor() {
-                return Err(Thrown);
+                return Err(vm.refuse());
             }
             if vm.releases_tail(f) {
                 vm.stack[a.base] = NIL;
@@ -437,7 +437,7 @@ fn check_thread(vm: &mut Vm, a: Args) -> R<Value> {
 }
 
 fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
-    let ignores = std::mem::take(&mut vm.x.maker) == IGNORES;
+    let ignores = std::mem::take(&mut vm.x.said) == Said::Ignores;
     let co = check_thread(vm, a)?;
     let given = Args {
         base: a.base + 1,
@@ -453,7 +453,7 @@ fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 pub fn wrap_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
-    let ignores = std::mem::take(&mut vm.x.maker) == IGNORES;
+    let ignores = std::mem::take(&mut vm.x.said) == Said::Ignores;
     let co = vm.funcs[me.at()].up[0];
     // Keep the wrapper rooted below the resumed coroutine's return base.
     vm.reserve(1)?;

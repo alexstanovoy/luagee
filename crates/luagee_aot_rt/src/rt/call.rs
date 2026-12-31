@@ -3,7 +3,7 @@
 use super::error::{Kind, R, Thrown};
 use super::facts::Way;
 use super::value::{NIL, Value};
-use super::{CALL, CALL_DEPTH, IGNORES, NATIVE, STACK_LIMIT, Tm, Vm};
+use super::{CALL, CALL_DEPTH, NATIVE, STACK_LIMIT, Tm, Vm};
 
 /// `n` values at `stack[base..]`: a call's arguments, then its results.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +40,18 @@ pub enum Trust {
     Called,
     /// Nobody it does not know runs in it.
     All,
+}
+
+/// What the evaluator says of the function of the library that it is about to call, if values pass into or out of a
+/// coroutine there. Only that function asks, and before it does anything else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Said {
+    #[default]
+    Nothing,
+    /// Nobody goes by what the coroutine gives.
+    Ignores,
+    /// Compiled code goes by what the coroutine is given.
+    Relies,
 }
 
 /// The entry of a reserved function not made yet, and of one that is gone.
@@ -417,7 +429,7 @@ impl Vm {
             || stack_depth >= STACK_LIMIT
             || self.stack_below_floor()
         {
-            return Err(Thrown);
+            return Err(self.refuse());
         }
         self.depth = depth + CALL;
         self.stack_depth = if is_lua {
@@ -456,7 +468,7 @@ impl Vm {
         let is_lua = self.resolves_to_lua(f);
         if (is_lua && depth >= CALL_DEPTH) || stack_depth >= STACK_LIMIT || self.stack_below_floor()
         {
-            return Err(Thrown);
+            return Err(self.refuse());
         }
         self.depth = depth;
         self.stack_depth = if !count_native_stack {
@@ -481,10 +493,10 @@ impl Vm {
         res
     }
 
-    /// What was said of a protected call is said of the one that it makes.
+    /// What was said of a protected call holds for the one that it makes, if that is one to say it of.
     #[inline(always)]
     pub(super) fn pass_on(&mut self, f: Value) {
-        if self.x.maker == IGNORES {
+        if self.x.said != Said::Nothing {
             self.pass_on_to(f);
         }
     }
@@ -492,10 +504,16 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn pass_on_to(&mut self, f: Value) {
-        self.x.maker = 0;
-        if self.library_function(f).is_some_and(super::lib::resumes) {
-            self.x.told = IGNORES;
+        if !self.library_function(f).is_some_and(super::lib::resumes) {
+            self.x.said = Said::Nothing;
         }
+    }
+
+    /// Refuses a call for which there is no room. What was said of it is nothing to any other.
+    #[cold]
+    pub(super) fn refuse(&mut self) -> Thrown {
+        self.x.said = Said::Nothing;
+        Thrown
     }
 
     /// The library's function that a value is, by its fixed index.
@@ -508,10 +526,10 @@ impl Vm {
 
     /// A protected call (`pcall`/`xpcall`), counting one extra frame for the protected boundary matching the interpreter.
     pub fn nested_protected(&mut self, f: Value, a: Args) -> R<usize> {
-        self.pass_on(f);
         if self.depth > CALL_DEPTH || self.stack_depth >= STACK_LIMIT || self.stack_below_floor() {
-            return Err(Thrown);
+            return Err(self.refuse());
         }
+        self.pass_on(f);
         let (f, a) = if f.is_func() {
             (f, a)
         } else {

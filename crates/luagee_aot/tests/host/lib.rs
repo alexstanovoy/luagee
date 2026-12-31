@@ -2521,6 +2521,45 @@ fn a_program_that_knows_of_no_host_has_its_objects_finalized_while_a_call_runs()
     });
 }
 
+/// Loaded code protects calls of the library's functions for coroutines, deeper and deeper until the stack ends, and has a
+/// function of the library make a table of each error. It gives how many of those there were and how many kept what was
+/// put into them.
+#[cfg(feature = "open")]
+const PROTECTED: Script = (
+    "protected",
+    "local make = package.preload['string.buffer']
+    local made, kept = 0, 0
+    local function down()
+        for _, resume in ipairs { coroutine.resume, coroutine.wrap(function() error() end) } do
+            local ok, given = xpcall(resume, make)
+            if type(given) == 'table' then
+                made = made + 1
+                given.first, given[1] = made, made
+                kept = kept + ((given.first == made and given[1] == made) and 1 or 0)
+            end
+        end
+        return pcall(down)
+    end
+    coroutine.wrap(down)()
+    down()
+    return made, kept",
+);
+
+/// Wherever the stack ends: also right between a call that finds no room and the handler, which finds some.
+#[cfg(feature = "open")]
+#[test]
+fn a_table_that_a_handler_makes_of_a_call_that_found_no_room_is_like_any_other() {
+    on_its_stack(limits(), || {
+        for more in (0..16 << 10).step_by(128) {
+            let world = &mut World::over("plain", limits(), HASHES[0]);
+            world.lua.set_stack_bytes((256 << 10) + more);
+            let given = world.exec(PROTECTED, &[]).expect("it runs");
+            assert_eq!(given[0], given[1], "{more} more bytes of stack");
+            assert!(matches!(given[0], Value::Number(made) if made > 10.0), "{given:?}");
+        }
+    });
+}
+
 /// A model for `newproxy` whose finalizer is loaded code. It counts in the global `ran`.
 #[cfg(any(feature = "open", feature = "interpreter"))]
 fn model(world: &mut World) -> Value {

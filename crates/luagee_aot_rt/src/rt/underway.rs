@@ -3,7 +3,7 @@
 //! ends them all before they can: for whoever catches it that is put back here, and where it cannot be, the state retires.
 
 use super::Vm;
-use super::call::Trust;
+use super::call::{Said, Trust};
 
 /// What is under way at some point. By default that is nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +91,7 @@ impl Vm {
         x.c_depth = since.c_depth;
         x.trace.xpcall_depth = since.xpcall_depth;
         (x.trust, x.maker, x.told) = (since.trust, since.maker, since.told);
+        x.said = Said::Nothing;
         // The one call of a function that runs once may have been among them: there is no other.
         if x.vouched != since.vouched {
             x.vouched = 0;

@@ -9,7 +9,7 @@ use luagee_core::fuel;
 use luagee_core::number::parse_in_base;
 use luagee_core::{ModuleName, module_name, shown};
 
-use super::super::call::{Args, Entry};
+use super::super::call::{Args, Entry, Said};
 use super::super::dynamic::Loader;
 use super::super::error::{Kind, R, Thrown};
 use super::super::facts::USER_METAS;
@@ -883,7 +883,7 @@ fn pcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     let f = vm.check_any(a, 0)?;
     vm.pay(1_u64)?;
     if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT || vm.stack_below_floor() {
-        return Err(Thrown);
+        return Err(vm.refuse());
     }
     if vm.releases_tail(f) {
         vm.stack[a.base] = NIL;
@@ -917,6 +917,8 @@ impl Vm {
 
     /// What `xpcall`'s handler makes of an error; an error in the handler ends as LuaJIT words it.
     pub fn handled(&mut self, handler: Value, thrown: Thrown) -> R<Value> {
+        // Whatever was said of the call that failed is nothing to this one.
+        self.x.said = Said::Nothing;
         let err_depth = self.x.err_depth;
         let error = self.caught(thrown)?;
         // There is no room for the handler's own call either; the library's functions need none.
@@ -964,7 +966,7 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     }
     vm.pay(1 + fuel::copy_values(a.n.saturating_sub(2)))?;
     if vm.depth > CALL_DEPTH || vm.stack_depth > STACK_LIMIT || vm.stack_below_floor() {
-        return Err(Thrown);
+        return Err(vm.refuse());
     }
     if vm.releases_tail(f) {
         vm.stack[a.base] = NIL;
