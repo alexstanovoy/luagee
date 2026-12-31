@@ -243,6 +243,7 @@ impl Vm {
         self.x.trace.calls.clear();
         self.x.trace.lua_calls.clear();
         self.x.trace.here = *Site::NONE;
+        self.x.trace.xpcall_depth = 0;
     }
 
     /// The calls an error came through to the host, innermost first, as `chunk:line`: those of its `route`, and those that

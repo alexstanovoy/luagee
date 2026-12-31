@@ -63,9 +63,14 @@ scripts!(
 #[cfg(feature = "counts")]
 scripts!(ENDLESS "endless");
 #[cfg(not(feature = "interpreter"))]
-scripts!(FLEETING "fleeting", GUARDED "guarded");
+scripts!(
+    FAILING "failing",
+    FLEETING "fleeting",
+    GUARDED "guarded",
+    LINES "lines"
+);
 #[cfg(feature = "open")]
-scripts!(STEPS "steps", WALKS "walks");
+scripts!(SIGNS "signs", STEPS "steps", WALKS "walks");
 #[cfg(any(feature = "interpreter", feature = "open"))]
 scripts!(NAMES "names");
 
@@ -116,7 +121,7 @@ impl World {
         World { lua, subscribed, nan_bits }
     }
 
-    fn exec(&mut self, (name, text): Script, args: &[Value]) -> Result<Vec<Value>, Error> {
+    fn exec(&mut self, (name, text): (&str, &str), args: &[Value]) -> Result<Vec<Value>, Error> {
         let chunk = self.lua.load(name, text.as_bytes())?;
         self.lua.call(chunk, args)
     }
@@ -2404,4 +2409,137 @@ fn the_host_is_told_of_all_calls_its_error_came_through_and_of_no_others() {
             }
         }
     });
+}
+
+/// The host catches a panic of its own code that calls of the program were in the middle of, and goes on: nothing is left
+/// of them. (The interpreter does not go on after a panic.)
+#[cfg(not(feature = "interpreter"))]
+mod after_a_panic {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    /// Whether what the host does panics.
+    fn unwinds<T>(work: impl FnOnce() -> T) -> bool {
+        catch_unwind(AssertUnwindSafe(work)).is_err()
+    }
+
+    /// The function of a script, pinned.
+    fn loaded(world: &mut World, (name, text): Script) -> Value {
+        let chunk = world.lua.load(name, text.as_bytes()).expect("a chunk");
+        world.lua.pin(chunk).expect("pinned");
+        chunk
+    }
+
+    /// A global that a script sets.
+    fn set(world: &mut World, script: Script, name: &str) -> Value {
+        world.exec(script, &[]).expect("it runs");
+        world.lua.global(name).expect("a global")
+    }
+
+    /// A function that a script returns, pinned.
+    fn made(world: &mut World, script: Script) -> Value {
+        let function = world.exec(script, &[]).expect("it runs")[0];
+        world.lua.pin(function).expect("pinned");
+        function
+    }
+
+    #[test]
+    fn calls_nest_as_deep_as_before_in_the_same_function_of_the_host() {
+        with(|world| {
+            let [failing, deep] = [FAILING, DEEP].map(|script| loaded(world, script));
+            // The first depth there is no room for.
+            let room = move |vm: &mut Vm| {
+                (100..300).find(|n| vm.call(deep, &[Value::Number(f64::from(*n))]).expect("it runs")[0] == Value::Boolean(false))
+            };
+            let both: HostFunction = Arc::new(move |vm, _| {
+                let before = room(vm);
+                for time in 0..500 {
+                    assert!(panics(vm, failing), "call {time} got to the end of the program");
+                }
+                assert!(before.is_some());
+                assert_eq!(room(vm), before);
+                Ok(0)
+            });
+            let both = world.lua.function("both", both).expect("a function");
+            assert_eq!(world.lua.call(both, &[]), Ok(vec![]));
+        });
+    }
+
+    #[test]
+    fn nobody_sees_the_calls_that_were_under_way() {
+        with_traces(|world| sees_only_calls_under_way(world, "panics"));
+    }
+
+    #[test]
+    fn an_error_the_host_kept_before_is_the_one_it_passes_on() {
+        with(|world| {
+            let failing = loaded(world, FAILING);
+            let raise = world.lua.global("error").expect("a function");
+            let both: HostFunction = Arc::new(move |vm, _| {
+                let word = vm.new_string(b"kept for later")?;
+                let kept = vm.call(raise, &[word]);
+                assert!(panics(vm, failing));
+                kept?;
+                Ok(0)
+            });
+            let both = world.lua.function("both", both).expect("a function");
+            assert_eq!(message(world.lua.call(both, &[])), "kept for later");
+        });
+    }
+
+    #[test]
+    fn the_memory_of_texts_that_were_put_together_is_free_again() {
+        const LINE: usize = 1 << 20;
+        let limits = limits().with_memory(16 << 20);
+        on_its_stack(limits, || {
+            let world = &mut World::open(limits, HASHES[0]);
+            world.lua.set_print(Box::new(|_| panic!("nobody prints")));
+            world.lua.collect().expect("collected");
+            let before = world.lua.memory();
+            for line in 0..64 {
+                assert!(unwinds(|| world.exec(LINES, &[Value::Number(LINE as f64)])), "line {line} has no room");
+            }
+            world.lua.collect().expect("collected");
+            assert!(world.lua.memory() < before + LINE, "{} bytes after {before}", world.lua.memory());
+        });
+    }
+
+    #[cfg(feature = "open")]
+    #[test]
+    fn the_program_stays_compiled_where_xpcall_was_to_record_its_calls() {
+        with(|world| {
+            let step = made(world, STEPS);
+            assert!(runs_as_compiled(world, step, 1.0));
+            let fails = "xpcall(Fail, debug.traceback)";
+            for text in [fails.to_owned(), format!("Attempt(function() {fails} end)"), format!("After(function() {fails} end, Double)")] {
+                let ended = unwinds(|| world.exec(("new", &text), &[]).map(drop));
+                assert_eq!(ended, text == fails, "{text}");
+                assert!(runs_as_compiled(world, step, 1.0), "after {text}");
+            }
+        });
+    }
+
+    /// `print` calls a function that the compiled code around it vouches for. That is over with the panic: a call that
+    /// gives a function what it was not compiled for is looked at.
+    #[cfg(feature = "open")]
+    #[test]
+    fn nobody_vouches_for_the_calls_that_come_after() {
+        with(|world| {
+            let show = set(world, SIGNS, "Show");
+            let twice = world.lua.global("Twice").expect("a function");
+            world.lua.set_print(Box::new(|_| panic!("nobody prints")));
+            let text = world.lua.string(b"21").expect("a string");
+            world.lua.pin(text).expect("pinned");
+            let both: HostFunction = Arc::new(move |vm, _| {
+                assert!(panics(vm, show));
+                let given = vm.call(twice, &[text])?;
+                vm.results(&given)
+            });
+            let both = world.lua.function("both", both).expect("a function");
+            assert_eq!(world.lua.call(both, &[]), Ok(vec![Value::Number(42.0)]));
+            assert!(unwinds(|| world.lua.call(show, &[])));
+            assert_eq!(world.lua.call(twice, &[text]), Ok(vec![Value::Number(42.0)]));
+        });
+    }
 }

@@ -187,54 +187,86 @@ impl Drop for HostScope<'_> {
     }
 }
 
+/// A call that a function of the host makes, which may go on whatever way that ends.
 struct NestedCallScope<'a> {
     vm: &'a mut rt::Vm,
     prev_floor: rt::StackGuard,
     prev_here: rt::Site,
     top: usize,
-    c_depth: u32,
-    calls: usize,
+    before: rt::Underway,
+    /// The error the function had kept, which waits for the end of the call.
+    kept: Option<rt::Fault>,
+    completed: bool,
+}
+
+impl NestedCallScope<'_> {
+    /// Ends the call where it did not panic. The kept error is for the caller to put back, if there is no new one.
+    fn complete(mut self) -> Option<rt::Fault> {
+        self.completed = true;
+        self.kept.take()
+    }
 }
 
 impl Drop for NestedCallScope<'_> {
     fn drop(&mut self) {
-        // A panic leaves native calls without counting them off, and the function of the host may go on after it.
-        self.vm.x.c_depth = self.c_depth;
-        // The calls are over, also those that an error came through.
-        self.vm.trace_cut(self.calls);
+        if self.completed {
+            // Also the calls that an error came through are over.
+            self.vm.trace_cut(self.before.calls());
+        } else {
+            self.vm.abandon(&self.before);
+            if let Some(kept) = self.kept.take() {
+                self.vm.resume_error(kept);
+            }
+        }
         self.vm.restore_stack_floor(self.prev_floor);
         self.vm.restore_here(self.prev_here);
         self.vm.top = self.top;
     }
 }
 
-struct FloorScope<'a> {
-    vm: &'a mut rt::Vm,
-    prev_floor: rt::StackGuard,
-}
-
-impl Drop for FloorScope<'_> {
-    fn drop(&mut self) {
-        self.vm.restore_stack_floor(self.prev_floor);
-    }
-}
-
-struct BudgetScope<'a> {
+/// What the host has the state do while nothing else is under way.
+struct EntryScope<'a> {
     vm: &'a mut rt::Vm,
     prev_floor: rt::StackGuard,
     top: usize,
+    before: rt::Underway,
     completed: bool,
 }
 
-impl Drop for BudgetScope<'_> {
+impl EntryScope<'_> {
+    fn new(vm: &mut rt::Vm, prev_floor: rt::StackGuard) -> EntryScope<'_> {
+        debug_assert!(
+            vm.is_idle(),
+            "the last call left something: {:?}",
+            vm.underway()
+        );
+        EntryScope {
+            prev_floor,
+            top: vm.top,
+            before: vm.underway().unvouched(),
+            completed: false,
+            vm,
+        }
+    }
+
+    /// Runs what the host does, and returns what that gives.
+    fn run<T>(mut self, f: impl FnOnce(&mut Vm<'_>) -> T) -> T {
+        let done = f(&mut Vm {
+            vm: self.vm,
+            base: self.top,
+        });
+        self.completed = true;
+        done
+    }
+}
+
+impl Drop for EntryScope<'_> {
     fn drop(&mut self) {
         self.vm.restore_stack_floor(self.prev_floor);
         self.vm.top = self.top;
         self.vm.x.c_depth = 0;
         if !self.completed {
-            if self.vm.x.current != 0 || self.vm.x.nesting != 0 {
-                self.vm.x.retired = true;
-            }
+            self.vm.abandon(&self.before);
             self.vm.x.hosting = 0;
             self.vm.forget_error();
             self.vm.trace_end();
@@ -739,23 +771,20 @@ impl Vm<'_> {
         let call_site = self.vm.traced_at().unnamed();
         let prev_here = self.vm.save_here();
         let prev_floor = self.vm.ensure_host_stack_floor();
-        let called = {
-            let c_depth = self.vm.x.c_depth;
-            let calls = self.vm.trace_depth();
-            let scope = NestedCallScope {
-                vm: self.vm,
-                prev_floor,
-                prev_here,
-                top,
-                c_depth,
-                calls,
-            };
-            let called = scope.vm.native_nested(f, a);
-            if called.is_err() {
-                scope.vm.note_route(calls);
-            }
-            called
+        let scope = NestedCallScope {
+            before: self.vm.underway(),
+            vm: self.vm,
+            prev_floor,
+            prev_here,
+            top,
+            kept: Some(kept),
+            completed: false,
         };
+        let called = scope.vm.native_nested(f, a);
+        if called.is_err() {
+            scope.vm.note_route(scope.before.calls());
+        }
+        let kept = scope.complete();
         self.check_active()?;
         let called = called.map_err(|e| {
             let e = self.vm.locate_host_call(e, &call_site);
@@ -766,7 +795,9 @@ impl Vm<'_> {
         let result_fuel = luagee_core::fuel::host_call_results(n);
         let paid_out = self.vm.pay(result_fuel);
         self.spent(paid_out)?;
-        self.vm.resume_error(kept);
+        if let Some(kept) = kept {
+            self.vm.resume_error(kept);
+        }
         Ok(self.vm.stack[a.base..a.base + n]
             .iter()
             .map(|v| (*v).into())
@@ -1250,23 +1281,14 @@ impl Lua {
         source: &[u8],
     ) -> Result<Value, Error> {
         let name = format!("@{chunk}");
+        self.vm.forget_error();
+        self.vm.fuel.fill(rt::ENDLESS);
         let prev_floor = self.vm.ensure_host_stack_floor();
-        let loaded = {
-            let scope = FloorScope {
-                vm: &mut self.vm,
-                prev_floor,
-            };
-            if scope.vm.x.hosting == 0 {
-                scope.vm.forget_error();
-                scope.vm.fuel.fill(rt::ENDLESS);
-            }
-            let base = scope.vm.top;
-            let mut vm = Vm { vm: scope.vm, base };
-            vm.new_string(name.as_bytes()).and_then(|name| {
-                let loaded = (loading.load)(vm.vm, source, name.into());
-                vm.spent(loaded)
-            })
-        };
+        let loaded = EntryScope::new(&mut self.vm, prev_floor).run(|vm| {
+            let name = vm.new_string(name.as_bytes())?;
+            let loaded = (loading.load)(vm.vm, source, name.into());
+            vm.spent(loaded)
+        });
         let loaded = loaded.map_err(|error| self.taken(error, Limit::FuelPerCall));
         match loaded? {
             Ok(function) => Ok(function.into()),
@@ -1427,23 +1449,8 @@ impl Lua {
         self.vm.x.base_depth = lua_base;
         self.vm.x.resume_base = u64::from(lua_base) | (u64::from(stack_base) << 32);
         self.vm.x.c_depth = 0;
-        let top = self.vm.top;
         let prev_floor = self.vm.set_host_stack_floor(&self.limits);
-        let result = {
-            let mut scope = BudgetScope {
-                vm: &mut self.vm,
-                prev_floor,
-                top,
-                completed: false,
-            };
-            let mut vm = Vm {
-                vm: scope.vm,
-                base: top,
-            };
-            let res = f(&mut vm);
-            scope.completed = true;
-            res
-        };
+        let result = EntryScope::new(&mut self.vm, prev_floor).run(f);
         let result = if self.vm.x.retired {
             Err(runtime(luagee_core::RETIRED_MESSAGE))
         } else {
@@ -1527,11 +1534,11 @@ impl Lua {
 
     fn gives<T>(&mut self, f: impl FnOnce(&mut Vm<'_>) -> Result<T, LuaError>) -> Result<T, Error> {
         self.ensure_active()?;
-        if self.vm.x.hosting == 0 {
-            self.vm.forget_error();
-            self.vm.fuel.fill(rt::ENDLESS);
-        }
-        f(&mut self.unarmed_vm()).map_err(|error| self.taken(error, Limit::FuelPerCall))
+        self.vm.forget_error();
+        self.vm.fuel.fill(rt::ENDLESS);
+        let floor = self.vm.stack_guard();
+        let given = EntryScope::new(&mut self.vm, floor).run(f);
+        given.map_err(|error| self.taken(error, Limit::FuelPerCall))
     }
 
     /// Gives a tick its fuel.

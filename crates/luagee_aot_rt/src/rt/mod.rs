@@ -29,11 +29,13 @@ mod table;
 mod tests;
 mod text;
 mod trace;
+mod underway;
 mod value;
 
 pub use call::{Args, Entry, Quick, spill};
 pub use digest::{Digest, sha256};
 pub use dynamic::OPEN;
+pub(crate) use error::Fault;
 #[doc(hidden)]
 pub use error::named_operand;
 pub use error::{R, Site, Texts, Thrown};
@@ -47,6 +49,7 @@ pub use ops::{Op, Step};
 pub use string::{INTERNED, append_number};
 pub use table::{CUSTOM_ORDER, Entry as TableEntry, SLOTS, Seed, Table};
 pub use text::Text;
+pub(crate) use underway::Underway;
 pub use value::{FALSE, NIL, SHORT_MAX, TRUE, Value};
 
 use memory::CELL_SIZE;
@@ -1123,7 +1126,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn stack_guard(&self) -> StackGuard {
+    pub(crate) fn stack_guard(&self) -> StackGuard {
         StackGuard {
             floor: self.x.stack_floor,
             unit: self.x.stack_unit,

@@ -25,7 +25,7 @@ const FUNCTIONS: [&str; 14] = [
     "Shout",
     "Subscribe",
 ];
-const TAKES: [&str; 10] = [
+const TAKES: [&str; 11] = [
     "Bump",
     "Color",
     "Greeting",
@@ -34,6 +34,7 @@ const TAKES: [&str; 10] = [
     "OnMissing",
     "History",
     "Reload",
+    "Show",
     "Shown",
     "Version",
 ];
