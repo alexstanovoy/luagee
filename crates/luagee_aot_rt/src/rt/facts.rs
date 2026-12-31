@@ -2172,11 +2172,17 @@ impl Vm {
         flags & REACHED == 0 || flags & TAKES_ANY != 0
     }
 
+    /// What is told of a function: nothing if it is not the program's. The facts are read when something is first held
+    /// against them, and compiled code may be left before that: until then one of the program's relies on all it can.
     #[cfg(feature = "open")]
     fn flags_of(&self, f: Value) -> usize {
+        let proto = self.funcs[f.at()].proto;
+        if proto >= super::dynamic::LOADED {
+            return 0;
+        }
         let watch = self.x.watch.as_deref();
-        let facts = watch.and_then(|watch| watch.functions.get(self.funcs[f.at()].proto as usize));
-        facts.map_or(0, |facts| usize::from(facts.flags))
+        let facts = watch.and_then(|watch| watch.functions.get(proto as usize));
+        facts.map_or(REACHED, |facts| usize::from(facts.flags))
     }
 
     /// The same for all values of a list on the stack.

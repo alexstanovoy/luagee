@@ -344,6 +344,74 @@ fn what_loaded_code_passes_to_coroutines_leaves_all_code_compiled() {
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+/// A function that is left goes on relying on what its coroutine is given, also if that is the first thing of all that
+/// anybody looks at: nobody has read by then what is known of the program.
+#[test]
+fn a_coroutine_that_is_left_before_anything_was_looked_at_goes_by_what_it_is_given() {
+    let before = "\
+Hold = {}
+local function touch(n) return n end
+local function wait(n)
+  KEEP local x = touch(n)
+  local got = coroutine.yield(x)
+  return got
+end
+local function never(n) return n end
+local own = coroutine.create(function()
+  local sum = 0
+  while true do
+    local got = (#tostring(sum) < 9 and wait or never)(sum)
+    sum = sum + (type(got) == 'table' and 100 or got)
+  end
+end)
+";
+    let rest = "\
+print('r1', coroutine.resume(own))
+print('r2', send(2))
+local f = assert(loadstring('return GO --' .. tostring(1)))
+Hold[2] = f
+print('r3', f())
+print('r4', send(4))
+";
+    let ways = [
+        (
+            "found",
+            "Hold[1] = coroutine.running()",
+            "local function send(x) return coroutine.resume(own, x) end\n",
+            "coroutine.resume(Hold[1], {})",
+        ),
+        (
+            "passed on",
+            "Hold[1] = n",
+            "function send(x) return coroutine.resume(own, x) end\n",
+            "send({})",
+        ),
+    ];
+    let programs = ways.map(|(name, keep, send, go)| Program {
+        name: name.to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: format!("{before}{send}{rest}")
+            .replace("KEEP", keep)
+            .replace("GO", go)
+            .into(),
+    });
+    let options = Options {
+        open: true,
+        fuel: true,
+        exits_everywhere: true,
+        ..Options::default()
+    };
+    let batch = Batch::build("changed_unread", &programs, &options);
+    let every: Vec<String> = (1..=24).map(|every: u32| every.to_string()).collect();
+    let settings: Vec<_> = every
+        .iter()
+        .map(|every| [("LUAGEE_AOT_LEAVE", every.as_str())])
+        .collect();
+    let settings: Vec<&[(&str, &str)]> = settings.iter().map(|setting| &setting[..]).collect();
+    batch.check(&programs, Program::interpret, &settings);
+}
+
 /// What a program with a coroutine is compiled to, if it also loads code that may do anything with its globals.
 fn compiled_beside_loaded_code(coroutine: &str) -> String {
     let program = Program {
