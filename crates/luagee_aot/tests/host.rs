@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use luagee_aot::compile::emit::Options;
-use luagee_aot::compile::{Entry, Folders, Given, Host, Source, compile_hosted};
+use luagee_aot::compile::{Entry, Folders, Given, Host, Source, compile, compile_hosted};
 
 /// What the host sets before the program runs, and what it takes from it by name.
 const FUNCTIONS: [&str; 14] = [
@@ -46,18 +46,37 @@ fn scripts() -> PathBuf {
 }
 
 /// The program for each of the project's modules: of the scripts, whose host may load more, of one whose host gives only
-/// what is its own, and of one that asks for the calls under way, which all of its code then keeps.
-fn translate(fuel: bool, loads_more: bool) -> [(&'static str, String); 3] {
+/// what is its own, and of one that asks for the calls under way, which all of its code then keeps. Where more is loaded,
+/// there is one that was compiled for no host as well.
+fn translate(fuel: bool, loads_more: bool) -> Vec<(&'static str, String)> {
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let (objects, traces) = (host.join("objects"), host.join("traces"));
-    [
+    let mut programs = vec![
         (
             "program",
             translate_folder(&scripts(), false, loads_more, fuel),
         ),
         ("objects", translate_folder(&objects, true, false, fuel)),
         ("traces", translate_folder(&traces, false, loads_more, fuel)),
-    ]
+    ];
+    if loads_more {
+        programs.push(("plain", translate_plain(&host.join("plain"), fuel)));
+    }
+    programs
+}
+
+fn translate_plain(folder: &Path, fuel: bool) -> String {
+    let main = Source {
+        name: b"@main.lua".to_vec(),
+        text: std::fs::read(folder.join("main.lua")).expect("the main chunk"),
+    };
+    let options = Options {
+        open: true,
+        fuel,
+        ..Options::default()
+    };
+    let compiled = compile(&main, &mut Folders(vec![folder.to_owned()]), &options);
+    compiled.expect("it compiles").text
 }
 
 fn translate_folder(folder: &Path, gives_its_own: bool, loads_more: bool, fuel: bool) -> String {

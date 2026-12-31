@@ -9,6 +9,8 @@ use luagee as engine;
 use luagee_aot_rt::host as engine;
 #[cfg(not(feature = "interpreter"))]
 mod objects;
+#[cfg(feature = "open")]
+mod plain;
 #[cfg(not(feature = "interpreter"))]
 mod program;
 #[cfg(not(feature = "interpreter"))]
@@ -104,6 +106,8 @@ fn interpreter(limits: Limits, keys: Keys, program: &str) -> Lua {
     let program = match program {
         "objects" => &objects::PROGRAM,
         "traces" => &traces::PROGRAM,
+        #[cfg(feature = "open")]
+        "plain" => &plain::PROGRAM,
         _ => &program::PROGRAM,
     };
     Lua::open(program, limits, keys)
@@ -2407,6 +2411,40 @@ fn a_finalizer_that_collects_takes_nothing_the_host_is_given() {
             assert_eq!(world.lua.global("ran"), Ok(count), "{stress:?}");
         });
     }
+}
+
+/// A program that was compiled for no host has one all the same. What it does by itself does not tell that there are
+/// finalizers: the collector comes by the first of them where compiled code leaves things to it, and lets it be. Then that
+/// code must hear of it, and all of them run while the call does.
+#[cfg(feature = "open")]
+#[test]
+fn a_program_that_knows_of_no_host_has_its_objects_finalized_while_a_call_runs() {
+    let limits = limits().with_memory(ROOM).with_fuel_per_call(1 << 30).with_fuel_per_tick(1 << 32);
+    on_its_stack(limits, || {
+        let world = &mut World::over("plain", limits, HASHES[0]);
+        let (count, kind) = (Arc::new(Mutex::new(0)), Mutex::new(None));
+        let finalized = count.clone();
+        let finalizer: HostFunction = Arc::new(move |_, _| {
+            *finalized.lock().expect("the count") += 1;
+            Ok(0)
+        });
+        let make: HostFunction = Arc::new(move |vm, args| {
+            let mut kind = kind.lock().expect("the kind");
+            if let Value::Table(table) = vm.arg(args, 0) {
+                *kind = Some(table);
+            }
+            vm.userdata((), *kind, HELD).map(|_| 0)
+        });
+        let finalizer = world.lua.function("finalizer", finalizer).expect("a function");
+        let make = world.lua.function("Make", make).expect("a function");
+        world.lua.set_global("Finalizer", finalizer).expect("a global");
+        world.lua.set_global("Make", make).expect("a global");
+        let (event, many) = (world.lua.string(b"__gc").expect("a string"), Value::Number(MANY as f64));
+        let text = "return require('steady')(...)";
+        assert_eq!(world.exec(("new", text), &[many, event]), Ok(vec![many]));
+        let count = *count.lock().expect("the count");
+        assert!(count > MANY - ROOM / HELD, "{count} were finalized");
+    });
 }
 
 /// Functions give back all they are given, more than there was room for on the stack.

@@ -495,11 +495,21 @@ impl Vm {
     /// code that runs, and they would pile up until it ends.
     #[inline(always)]
     pub(crate) fn finalize_waiting(&mut self, live: &[Value]) -> R<()> {
-        if self.x.condemned.is_empty() || !self.is_watching() {
+        let nothing = self.x.condemned.is_empty() && self.x.observers != Observers::Found;
+        if nothing || !self.is_watching() {
             Ok(())
         } else {
-            self.run_waiting(live)
+            self.finalize_before_host(live)
         }
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn finalize_before_host(&mut self, live: &[Value]) -> R<()> {
+        if self.x.observers == Observers::Found {
+            self.notice_observers()?;
+        }
+        self.run_waiting(live)
     }
 
     #[inline(never)]
