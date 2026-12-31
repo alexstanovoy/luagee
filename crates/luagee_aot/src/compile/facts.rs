@@ -475,6 +475,7 @@ impl Facts<'_, '_> {
                 (told::CAPTURES, !func.captures.is_empty()),
                 (told::FINALIZES, self.finalizers.contains(&f)),
                 (told::FRAME_BLIND, super::flow::hir_is_frame_blind(func)),
+                (told::TAKES_ANY, self.flow.is_resumed_by_strangers(f)),
             ] {
                 if set {
                     flags |= flag;

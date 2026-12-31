@@ -134,7 +134,11 @@ impl Flow<'_> {
     ) -> Many {
         let told = given.clone();
         let walk = |flow: &mut Self| Some(flow.known_call(e, f, args, given, tail));
-        let result = self.telling(f.sole(), &told, e.id, walk);
+        let waits = f.keep(FUNC).sole() == Some(builtin("coroutine", "yield"));
+        let result = match waits && !f.has(TABLE | ty::USER) {
+            true => self.waiting_in_sight(walk),
+            false => self.telling(f.sole(), &told, e.id, walk),
+        };
         result.unwrap_or_default()
     }
 
@@ -1791,7 +1795,7 @@ impl Flow<'_> {
         let first = args.get(0);
         match name {
             "create" | "wrap" => {
-                let into = self.read(self.into);
+                let into = self.given_to_bodies();
                 let mut bodies = first.keep(FUNC);
                 self.create(site);
                 let (given, theirs) =
@@ -1828,8 +1832,7 @@ impl Flow<'_> {
             "yield" => {
                 self.wait(site);
                 self.give(self.out, args);
-                let into = self.read(self.into);
-                Many::any(into)
+                Many::any(self.given_to_waiting())
             }
             "status" => Many::one(Ty::STR),
             "running" => Many::one(Ty::tags(ty::THREAD | NIL)),

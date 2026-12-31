@@ -93,6 +93,8 @@ pub const CAPTURES: usize = 128;
 pub const FINALIZES: usize = 256;
 /// Syntactically pure as an `xpcall` error handler (zero calls, globals, metamethods, loops, or allocations).
 pub const FRAME_BLIND: usize = 512;
+/// Whoever it is may resume a coroutine that waits in it: its code takes whatever that brings.
+pub const TAKES_ANY: usize = 1024;
 /// Somebody who asked was told that it runs again though it was to run once. The runtime's own: no program says so.
 const TOLD: u16 = 1 << 15;
 
@@ -2140,6 +2142,27 @@ impl Vm {
     /// A value is about to come to one of the places that are no table's.
     pub fn stray_special(&mut self, special: usize, value: Value) -> R<()> {
         self.watching(|vm, watch| vm.hold_against(watch, watch.specials[special], value))
+    }
+
+    /// Whether what a function gives and is given is nothing that compiled code goes by: the program does not have it, or
+    /// never gets to it.
+    #[cfg(feature = "open")]
+    pub(super) fn is_foreign(&self, f: Value) -> bool {
+        self.flags_of(f) & REACHED == 0
+    }
+
+    /// Whether nothing is known of what a coroutine that waits in a function is given.
+    #[cfg(feature = "open")]
+    pub(super) fn waits_for_any(&self, f: Value) -> bool {
+        let flags = self.flags_of(f);
+        flags & REACHED == 0 || flags & TAKES_ANY != 0
+    }
+
+    #[cfg(feature = "open")]
+    fn flags_of(&self, f: Value) -> usize {
+        let watch = self.x.watch.as_deref();
+        let facts = watch.and_then(|watch| watch.functions.get(self.funcs[f.at()].proto as usize));
+        facts.map_or(0, |facts| usize::from(facts.flags))
     }
 
     /// The same for all values of a list on the stack.

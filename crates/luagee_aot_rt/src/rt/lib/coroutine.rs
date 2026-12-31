@@ -15,10 +15,9 @@ use luagee_core::table::{self as core_table, SortMachine};
 use super::super::async_rt::{self, Body, Cx, Status};
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Thrown};
-use super::super::facts::PASSED_IN;
 use super::super::string::StrBytes;
 use super::super::value::{FALSE, NIL, TRUE, Value};
-use super::super::{CALL_DEPTH, STACK_LIMIT, Tm, Vm};
+use super::super::{CALL_DEPTH, IGNORES, STACK_LIMIT, Tm, Vm};
 use super::table::HeldSort;
 
 pub const FUNCTIONS: &[(&str, Entry)] = &[
@@ -438,13 +437,13 @@ fn check_thread(vm: &mut Vm, a: Args) -> R<Value> {
 }
 
 fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
+    let ignores = std::mem::take(&mut vm.x.maker) == IGNORES;
     let co = check_thread(vm, a)?;
     let given = Args {
         base: a.base + 1,
         n: a.n - 1,
     };
-    vm.stray_list(PASSED_IN, given)?;
-    match vm.resume_inner(co, given)? {
+    match vm.resume_with_any(co, given, ignores)? {
         Ok(n) => {
             vm.stack[a.base] = TRUE;
             Ok(n + 1)
@@ -454,8 +453,8 @@ fn resume(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
 }
 
 pub fn wrap_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
+    let ignores = std::mem::take(&mut vm.x.maker) == IGNORES;
     let co = vm.funcs[me.at()].up[0];
-    vm.stray_list(PASSED_IN, a)?;
     // Keep the wrapper rooted below the resumed coroutine's return base.
     vm.reserve(1)?;
     vm.stack.copy_within(a.base..a.base + a.n, a.base + 1);
@@ -465,7 +464,7 @@ pub fn wrap_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
         n: a.n,
     };
     vm.top = resumed.base + resumed.n;
-    match vm.resume_inner(co, resumed)? {
+    match vm.resume_with_any(co, resumed, ignores)? {
         Ok(n) => {
             vm.stack.copy_within(resumed.base..resumed.base + n, a.base);
             Ok(n)

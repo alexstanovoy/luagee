@@ -384,3 +384,57 @@ print(second(behind(1, inner)))
 print(third(behind(3, inner)))
 print(run("local f = ... local n = f(1) return X, n", behind(2, inner)))
 print(X)
+
+--- a coroutine of the program that loaded code only finds as it runs in it
+run("function visit() found = coroutine.running() end")
+local function wait(n) local got = coroutine.yield(n) return got end
+local own = coroutine.create(function()
+  visit()
+  local sum = 0
+  while true do sum = sum + (wait(sum) or 100) end
+end)
+print(coroutine.resume(own))
+print(coroutine.resume(own, 2))
+run("print(coroutine.resume(found, '7')) print(coroutine.resume(found)) print(coroutine.resume(found, 0.5))")
+print(coroutine.resume(own, 5))
+
+--- what a coroutine is given goes through a function that may have been left
+run("function visit() found = coroutine.running() end")
+local function wait(n) visit() local got = coroutine.yield(n) return got end
+local function never(n) return n end
+local own = coroutine.create(function()
+  local sum = 0
+  while true do
+    local got = (#tostring(sum) < 9 and wait or never)(sum)
+    sum = sum + (type(got) == "table" and 100 or got)
+  end
+end)
+print(coroutine.resume(own))
+print(coroutine.resume(own, 2))
+print(run("return coroutine.resume(found, {})"))
+print(coroutine.resume(own, 4))
+
+--- what a coroutine gives goes through a function that may have been left
+local idle = coroutine.create(function() while true do coroutine.yield() end end)
+local function step(co, x) coroutine.resume(idle) local _, given = coroutine.resume(co, x) return given end
+local function all(...) return ... end
+local function once(co, x)
+  local _, given = all(pcall(step, co, x))
+  return type(given) == "table" and "a table" or given + 1
+end
+local mine = coroutine.create(function(a) while true do a = coroutine.yield(a * 2) end end)
+print(once(mine, 1), once(mine, 2))
+local theirs = run("return coroutine.create(function() while true do coroutine.yield({}) end end)")
+print(once(theirs, 3), once(theirs, 4))
+print(once(mine, 5))
+
+--- a coroutine of loaded code gives compiled code what none of the program's gives
+local function step(co, x) local _, given = coroutine.resume(co, x) return given end
+local mine = coroutine.create(function(a) while true do a = coroutine.yield(a * 2) end end)
+print(step(mine, 1) + 1)
+theirs = run("return coroutine.wrap(function(a) while true do a = coroutine.yield(tostring(a)) end end)")
+print(pcall(function() return theirs(1) + 1 end))
+thread = run("return coroutine.create(function(a) coroutine.yield('8') return {}, 'end' end)")
+print(pcall(function() return step(thread, 1) + 1 end))
+print(pcall(function() return step(thread, 1) + 1 end))
+print(step(mine, 2) + 1)

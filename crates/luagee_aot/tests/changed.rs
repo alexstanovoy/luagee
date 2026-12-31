@@ -54,8 +54,12 @@ fn compiled_code_sees_every_change_as_the_interpreter_does() {
     let settings = [PLAIN, SEEDS[0], SEEDS[1], STRESS];
     batch.check(&cases, Program::interpret, &settings);
     // Leaving where nothing changed yet must not show either.
-    let left: [&[(&str, &str)]; 2] = [&[("LUAGEE_AOT_LEAVE", "1")], &[("LUAGEE_AOT_LEAVE", "3")]];
-    batch.check(&cases, Program::interpret, &left);
+    let left = ["1", "2", "3"].map(|every| [("LUAGEE_AOT_LEAVE", every)]);
+    batch.check(
+        &cases,
+        Program::interpret,
+        &left.each_ref().map(|one| &one[..]),
+    );
 }
 
 /// The cases as programs that count fuel, for the tests that ask what that does.
@@ -313,6 +317,69 @@ print(own.word, own.name, require('cfg').count, #list, list[4], slots[3], slots.
         assert_eq!(ended.printed, program.interpret().printed);
         assert_eq!(told, "", "{} broke an assumption", program.name);
     }
+}
+
+/// Coroutines that loaded code can get at are compiled for whatever that starts and resumes them with, and those it cannot
+/// get at do not mind what it does with others.
+#[test]
+fn what_loaded_code_passes_to_coroutines_leaves_all_code_compiled() {
+    let cases = cases();
+    let batch = counting_fuel(&cases);
+    let passed: Vec<&Program> = (cases.iter())
+        .filter(|case| case.name.starts_with("passed: "))
+        .collect();
+    assert_eq!(passed.len(), 10);
+    let wrong = support::each(&passed, |case| {
+        let (expected, spent) = case.interpret_counting();
+        let (ended, told) = batch.run_saying(case, &[("LUAGEE_AOT_EXPLAIN", "1")]);
+        let differs = expected.difference(&ended);
+        let differs = differs.or_else(|| (!told.is_empty()).then_some(told));
+        let differs = differs.or_else(|| {
+            let runs = [PLAIN, SEEDS[1]].map(|keys| batch.run_counting(case, keys).1);
+            (runs != [spent; 2]).then(|| format!("{runs:?} were spent and not {spent}"))
+        });
+        differs.map(|what| format!("{}: {what}", case.name))
+    });
+    let wrong: Vec<String> = wrong.into_iter().flatten().collect();
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// What a program with a coroutine is compiled to, if it also loads code that may do anything with its globals.
+fn compiled_beside_loaded_code(coroutine: &str) -> String {
+    let program = Program {
+        name: "waits".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: format!("{coroutine}\nassert(loadstring('return 1 --' .. tostring(1)))()\n").into(),
+    };
+    program.translate(&Options::default()).expect("it compiles")
+}
+
+/// Only where loaded code may resume a coroutine is nothing known of what it is given.
+#[test]
+fn a_coroutine_that_loaded_code_cannot_get_at_is_compiled_for_what_the_program_passes() {
+    let waits = |of: &str| {
+        let code = compiled_beside_loaded_code(&format!(
+            "{of} = coroutine.wrap(function(n) while true do n = n + coroutine.yield(n) end end)\n\
+             print(task(1), task(2))"
+        ));
+        ["vm.part(", "vm.part_for_any("].map(|part| code.contains(part))
+    };
+    assert_eq!(waits("local task"), [true, false]);
+    assert_eq!(waits("task"), [false, true]);
+}
+
+/// Where it may, what the program itself passes is still known: the functions that this leads to are compiled.
+#[test]
+fn what_the_program_passes_to_a_coroutine_that_loaded_code_can_get_at_is_known() {
+    let task = "\
+         task = coroutine.wrap(function(t) while true do print(tostring(t)) t = coroutine.yield() end end)\n\
+         task(setmetatable({}, { __tostring = function() return 'begun' end }))\n\
+         task(setmetatable({}, { __tostring = function() return 'resumed' end }))";
+    let [code, without] = [task, ""].map(compiled_beside_loaded_code);
+    assert!(code.contains("vm.part_for_any("));
+    let uncalled = |code: &str| code.matches("uncalled").count();
+    assert_eq!(uncalled(&code), uncalled(&without));
 }
 
 /// What the program's author says varies is a change nobody needs to be told of.

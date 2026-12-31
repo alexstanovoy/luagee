@@ -331,12 +331,21 @@ impl Emit<'_, '_> {
         self.check_c_depth(site);
         let (at, count, d0) = (self.temp(), self.temp(), self.temp());
         let sent = known.unwrap_or(n);
+        // Whether the runtime has to look at what is brought, for this code to go by it.
+        let takes_any = results
+            .rest
+            .as_ref()
+            .is_some_and(|any| self.flow.holds_anything(any));
+        let (part, passed) = match takes_any {
+            true => ("part_for_any", "passed_any"),
+            false => ("part", "passed"),
+        };
         if self.options.fuel {
             let fails = self.fails();
             self.line(&format!("vm.pay_transfer({sent}){fails};"));
         }
         self.line(&format!(
-            "let {d0} = vm.resume_offset(d);\nvm.set_depth(d);\nlet {at} = {base};\nvm.part({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\n{REBORROW_VM}\nd = vm.sync_resumed_depth({d0});\nlet {count} = vm.passed();"
+            "let {d0} = vm.resume_offset(d);\nvm.set_depth(d);\nlet {at} = {base};\nvm.{part}({at}, {sent});\ndrop(vm);\nasync_rt::pause().await;\n{REBORROW_VM}\nd = vm.sync_resumed_depth({d0});\nlet {count} = vm.{passed}();"
         ));
         self.given(&at, &count, results)
     }

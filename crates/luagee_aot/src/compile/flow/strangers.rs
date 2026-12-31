@@ -19,7 +19,7 @@ use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, Stat, VarId};
 use super::super::map::{HashMap, HashSet};
 use super::super::set::Set;
 use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
-use super::builtins::gives_code;
+use super::builtins::{builtin, gives_code};
 use super::order::Order;
 use super::replay::{Deed, Visit, short};
 use super::{Age, ClassId, Flow, GLOBALS, LocId, Many};
@@ -70,6 +70,12 @@ pub struct Strangers {
     /// The functions that may, and whether a coroutine's may.
     raising: HashMap<FuncId, LocId>,
     bodies_raise: LocId,
+    /// The functions in which a coroutine waits, and whether strangers may resume it there; and whether they can get at
+    /// the coroutines of the program at all.
+    waiting: HashMap<FuncId, LocId>,
+    resumed: LocId,
+    /// The call being walked is one of `coroutine.yield` itself.
+    waits_in_sight: bool,
     /// The table chunks have their globals in when they are loaded: the program's, for all it knows by itself.
     environment: LocId,
     /// They are a host's, which may give userdata of its own from the start.
@@ -95,9 +101,10 @@ impl Strangers {
     /// The places that are its own.
     #[cfg(test)]
     pub(super) fn places(&self) -> Vec<LocId> {
-        let raising = self.raising.values().copied();
-        raising
-            .chain([self.bodies_raise, self.environment])
+        let by_function = self.raising.values().chain(self.waiting.values());
+        by_function
+            .copied()
+            .chain([self.bodies_raise, self.resumed, self.environment])
             .collect()
     }
 
@@ -132,7 +139,7 @@ impl Flow<'_> {
             self.make_host(&super::host::Host::default(), &[]);
         }
         let class = self.outside.as_ref().map_or(0, |outside| outside.class);
-        let (bodies_raise, environment) = (self.new_loc(), self.new_loc());
+        let [bodies_raise, resumed, environment] = [(); 3].map(|()| self.new_loc());
         let varies = varies.iter().map(|path| Name::from(path.as_bytes()));
         self.strangers = Some(Strangers {
             class,
@@ -157,6 +164,9 @@ impl Flow<'_> {
             protects: false,
             raising: HashMap::default(),
             bodies_raise,
+            waiting: HashMap::default(),
+            resumed,
+            waits_in_sight: false,
             environment,
             hosted,
             everywhere,
@@ -295,6 +305,11 @@ impl Flow<'_> {
 
     /// Notes that strangers have some values from here on.
     pub(super) fn hand_over(&mut self, ty: &Ty) {
+        if let Some(resumed) = self.strangers.as_ref().map(|s| s.resumed)
+            && self.may_be_own_coroutine(ty)
+        {
+            self.join(resumed, &Ty::bool(true));
+        }
         if let (Some(_), Some(objs)) = (&self.strangers, &ty.objs) {
             self.record(|_| Deed::HandOver(objs.clone()));
             self.add_handed(objs);
@@ -425,6 +440,108 @@ impl Flow<'_> {
         }
     }
 
+    // --- coroutines that they resume --------------------------------------------------------------------------
+
+    /// Whether a value may be a coroutine that the program made, or the function it resumes one with. Of those that may
+    /// be a stranger's nothing is known.
+    fn may_be_own_coroutine(&self, ty: &Ty) -> bool {
+        ty.each_builtin()
+            .any(|function| function == builtin("", "wrap"))
+            || ty.has(ty::THREAD) && !self.may_be_strange(ty)
+    }
+
+    /// What a coroutine of the program's is given when it begins: anything if strangers can get at it.
+    pub(super) fn given_to_bodies(&mut self) -> Ty {
+        let resumed = self.strangers.as_ref().map(|s| s.resumed);
+        self.given_as(resumed)
+    }
+
+    /// What one is given that waits in the function being walked. Where the call of `coroutine.yield` is in sight,
+    /// compiled code goes by what the program gives, and the runtime looks at what others do; it does not where the
+    /// library or a value stands in between.
+    pub(super) fn given_to_waiting(&mut self) -> Ty {
+        let Some(strangers) = &mut self.strangers else {
+            return self.read(self.into);
+        };
+        if !std::mem::take(&mut strangers.waits_in_sight) {
+            return self
+                .read(self.into)
+                .or(&self.anything().unwrap_or_default());
+        }
+        let loc = match strangers.waiting.get(&self.cur) {
+            Some(loc) => *loc,
+            None => self.new_loc(),
+        };
+        if let Some(strangers) = &mut self.strangers {
+            strangers.waiting.insert(self.cur, loc);
+        }
+        self.given_as(Some(loc))
+    }
+
+    /// What the program itself gives coroutines, and anything besides if `resumed` says that strangers do.
+    fn given_as(&mut self, resumed: Option<LocId>) -> Ty {
+        let given = self.read(self.into);
+        match self.anything() {
+            Some(any) if resumed.is_some_and(|loc| !self.read(loc).is_bottom()) => given.or(&any),
+            _ => given,
+        }
+    }
+
+    /// Walks a call of `coroutine.yield` that is in sight.
+    pub(super) fn waiting_in_sight<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> T {
+        if let Some(strangers) = &mut self.strangers {
+            strangers.waits_in_sight = true;
+        }
+        let given = walk(self);
+        if let Some(strangers) = &mut self.strangers {
+            strangers.waits_in_sight = false;
+        }
+        given
+    }
+
+    /// Whether strangers may resume a coroutine that waits in a function.
+    pub fn is_resumed_by_strangers(&self, f: FuncId) -> bool {
+        let loc = self.strangers.as_ref().and_then(|s| s.waiting.get(&f));
+        loc.is_some_and(|loc| !self.locs[*loc].ty.is_bottom())
+    }
+
+    /// Finds the functions in which a coroutine may wait that strangers resume: what runs in one that they made, of a
+    /// function they know, or in one of the program's that they can get at. True if there are more than before.
+    fn find_resumed(&mut self) -> bool {
+        let Some(strangers) = self.strangers.as_ref().filter(|s| !s.waiting.is_empty()) else {
+            return false;
+        };
+        let known = strangers.known.iter().filter(|o| **o >= FUNCTION);
+        let mut next: Vec<FuncId> = known.map(|o| (o - FUNCTION) as FuncId).collect();
+        if !self.locs[strangers.resumed].ty.is_bottom() {
+            next.extend(&self.bodies);
+        }
+        let mut callees: Vec<Vec<FuncId>> = vec![Vec::new(); self.infos.len()];
+        for (f, info) in self.infos.iter().enumerate() {
+            // What a coroutine is made of runs in that one, not in this.
+            let here = (info.callers.iter()).filter(|caller| {
+                !strangers.creations.contains(&caller.site) || caller.func == self.anyone
+            });
+            here.for_each(|caller| callees[caller.func].push(f));
+        }
+        let mut found = vec![false; self.infos.len()];
+        while let Some(f) = next.pop() {
+            if !std::mem::replace(&mut found[f], true) {
+                next.append(&mut callees[f]);
+            }
+        }
+        let mut waiting: Vec<LocId> = (strangers.waiting.iter())
+            .filter(|(f, _)| found[**f])
+            .map(|(_, loc)| *loc)
+            .collect();
+        waiting.sort_unstable();
+        let before = self.grown;
+        for loc in waiting {
+            self.vary((self.locs[loc].age, loc), &Ty::bool(true));
+        }
+        self.grown > before
+    }
+
     /// Walks a call whose errors are caught, and tells whether it may raise one of theirs.
     pub(super) fn raising<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> (T, bool) {
         let around = self.strangers.as_mut().map(|strangers| {
@@ -504,7 +621,7 @@ impl Flow<'_> {
     /// Walks the call that a protected one makes of `function`.
     pub(super) fn trying(&mut self, function: &Ty, walk: impl FnOnce(&mut Self) -> Many) -> Many {
         if let Some(strangers) = &mut self.strangers {
-            strangers.tries = function.sole() == Some(super::builtins::builtin("_G", "require"));
+            strangers.tries = function.sole() == Some(builtin("_G", "require"));
         }
         let given = walk(self);
         self.is_tried();
@@ -598,8 +715,11 @@ impl Flow<'_> {
         let mut next: Vec<Obj> = strangers.handed.iter().flat_map(Set::iter).collect();
         next.extend((GLOBALS..lib::TABLES).map(|c| c as Obj));
         let none = &self.classes[0];
+        let mut resumes = false;
         for loc in [self.thrown, self.into, self.out, none.meta, none.other] {
-            next.extend(self.locs[loc].ty.each_object());
+            let ty = &self.locs[loc].ty;
+            resumes |= self.may_be_own_coroutine(ty);
+            next.extend(ty.each_object());
         }
         next.extend(known.iter());
         let mut met: BTreeSet<Obj> = BTreeSet::new();
@@ -611,7 +731,9 @@ impl Flow<'_> {
             };
             if met.insert(o) {
                 for loc in self.leading_from(o) {
-                    next.extend(self.locs[loc].ty.each_object());
+                    let ty = &self.locs[loc].ty;
+                    resumes |= self.may_be_own_coroutine(ty);
+                    next.extend(ty.each_object());
                 }
             }
         }
@@ -622,7 +744,11 @@ impl Flow<'_> {
         };
         let more = known.len() > strangers.known.len();
         strangers.known = known;
-        more
+        let (resumed, before) = (strangers.resumed, self.grown);
+        if resumes {
+            self.vary((self.locs[resumed].age, resumed), &Ty::bool(true));
+        }
+        more || self.grown > before
     }
 
     /// The places whose values a table or a function leads to.
@@ -706,7 +832,7 @@ impl Flow<'_> {
                 }
             }
             self.drain();
-            if !(self.find_known() | self.widen_known()) {
+            if !(self.find_known() | self.widen_known() | self.find_resumed()) {
                 break;
             }
         }

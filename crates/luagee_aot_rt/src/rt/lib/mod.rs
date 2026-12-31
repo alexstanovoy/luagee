@@ -148,6 +148,10 @@ const FLAG_TAIL_REDUCES_DEPTH: u8 = 1 << 1;
 const FLAG_REPLACES_TAIL_FRAME: u8 = 1 << 2;
 /// Strictly frame-blind `xpcall` error handlers: never inspect call frames and never call back into Lua.
 const FLAG_FRAME_BLIND: u8 = 1 << 3;
+/// Those that resume a coroutine and give what that gives, or may be called to call one of them.
+const FLAG_RESUMES: u8 = 1 << 4;
+/// The one that has the running coroutine wait.
+const FLAG_WAITS: u8 = 1 << 5;
 
 /// Per-builtin compile-time property flags (1-indexed fixed library functions).
 const FLAGS: [u8; FUNCTIONS] = {
@@ -183,7 +187,13 @@ const FLAGS: [u8; FUNCTIONS] = {
                         ],
                     ))
                 || (same(lib, "table") && any(name, &["maxn", "getn"]));
+            let resumes = (same(lib, "coroutine") && same(name, "resume"))
+                || (same(lib, "") && same(name, "wrap"))
+                || (same(lib, "_G") && any(name, &["pcall", "xpcall"]));
+            let waits = same(lib, "coroutine") && same(name, "yield");
             flags[at] = (FLAG_RESUMABLE * resumable as u8)
+                | (FLAG_RESUMES * resumes as u8)
+                | (FLAG_WAITS * waits as u8)
                 | (FLAG_TAIL_REDUCES_DEPTH * tail_reduces as u8)
                 | (FLAG_REPLACES_TAIL_FRAME * replaces_trace as u8)
                 | (FLAG_FRAME_BLIND * frame_blind as u8);
@@ -301,6 +311,18 @@ pub fn is_frame_blind(function: Value) -> bool {
 #[inline(always)]
 pub fn is_resumable(function: Value) -> bool {
     has_flag(function, FLAG_RESUMABLE)
+}
+
+/// Whether a library function gives what a coroutine gives that it resumes, itself or in a protected call.
+#[inline(always)]
+pub fn resumes(function: Value) -> bool {
+    has_flag(function, FLAG_RESUMES)
+}
+
+/// Whether a library function is the one that has the running coroutine wait.
+#[inline(always)]
+pub fn waits(function: Value) -> bool {
+    has_flag(function, FLAG_WAITS)
 }
 
 /// Fills the reserved functions and tables of the library.

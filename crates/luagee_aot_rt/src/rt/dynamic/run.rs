@@ -10,7 +10,9 @@ use super::super::error::{R, Site, Thrown};
 use super::super::facts::Way;
 use super::super::lib::{self, LOADED as MODULES, LOADING};
 use super::super::share::Shared;
-use super::super::{CALL, CALL_DEPTH, Func, NATIVE, NIL, STACK_LIMIT, Step, Tm, Value, Vm, num};
+use super::super::{
+    CALL, CALL_DEPTH, Func, IGNORES, NATIVE, NIL, RELIES, STACK_LIMIT, Step, Tm, Value, Vm, num,
+};
 use super::unit::{Capture, Function, Op, Other, Place, Unit, Want, Whose};
 use super::{LOADED, Rest, unit_of};
 
@@ -727,6 +729,8 @@ impl Activation {
 
     /// Goes on with what a call gave: the results are where its arguments were.
     fn returned(&mut self, vm: &mut Vm, given: R<usize>) -> R<Next> {
+        // What was said of the call is nothing to the next one, which this one may have failed too early to ask.
+        (vm.x.told, vm.x.maker) = (0, 0);
         match self.after {
             After::Results(at, want) => {
                 let n = given.map_err(|e| vm.at(e, &self.site()))?;
@@ -864,11 +868,18 @@ impl Activation {
         }
     }
 
-    /// Has the library know what it makes, as compiled code does.
+    /// Has the library know what it makes, as compiled code does, and whether anybody goes by what coroutines pass: the
+    /// evaluator does not, but one of the program's functions may give that to compiled code.
     fn tell(&mut self, vm: &mut Vm, f: Value) {
         let (number, function) = std::mem::replace(&mut self.told, (0, NIL));
         if number != 0 && f == function {
             vm.x.told = number;
+        } else if let Some(called) = vm.library_function(f) {
+            if lib::resumes(called) && vm.is_foreign(self.me(vm)) {
+                vm.x.told = IGNORES;
+            } else if lib::waits(called) && !vm.waits_for_any(self.me(vm)) {
+                vm.x.told = RELIES;
+            }
         }
     }
 

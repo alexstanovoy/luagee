@@ -201,6 +201,11 @@ pub struct Func {
 /// In a table's `layout`: it has no slots, and the number only tells which class of tables it is one of.
 pub const PLAIN: u32 = 1 << 31;
 
+/// Told of the next call of the library instead of a class: its caller goes by nothing that a coroutine gives.
+const IGNORES: u32 = u32::MAX;
+/// Its caller goes by what a coroutine is given.
+const RELIES: u32 = u32::MAX - 1;
+
 /// The first `proto` of library functions.
 pub const NATIVE: u32 = 1 << 31;
 /// The number of a host's function: those of the library begin after it.
@@ -811,7 +816,7 @@ pub struct Cold {
     /// Whether compiled code that asked for what the runtime does right now knows what that stores and whom it calls:
     /// then nobody has to look.
     trust: call::Trust,
-    /// The class the evaluator says the next call of the library makes a table of.
+    /// What the evaluator says of the next call of the library: the class it makes a table of, [`IGNORES`] or [`RELIES`].
     told: u32,
     /// The number, plus one, of a function that runs once, if the call about to be made is the one there is of it.
     vouched: u32,

@@ -10,11 +10,11 @@ use std::task::{Context, Poll, Waker};
 use super::call::{Args, Trust};
 use super::dynamic::{LOADED, Rest};
 use super::error::{R, Site, Thrown};
-use super::facts::{PASSED_OUT, RAISED, Way};
+use super::facts::{PASSED_IN, PASSED_OUT, RAISED, Way};
 pub use super::share::Body;
 use super::share::{Lent, Shared};
 use super::value::{NIL, Value};
-use super::{CALL, CALL_DEPTH, MARGIN, NATIVE, STACK_LIMIT, Step, Vm};
+use super::{CALL, CALL_DEPTH, MARGIN, NATIVE, RELIES, STACK_LIMIT, Step, Vm};
 use luagee_core::Limit;
 
 /// Where a coroutine's code finds the [`Vm`] while it runs: the one place all coroutines share, which names the cell
@@ -83,6 +83,10 @@ pub struct Thread {
     /// What the code that made it knows: `Called`: whom it calls; `All`: also that nobody asks for the calls in it, nor
     /// does it keep any while it waits.
     trust: Trust,
+    /// It waits where any value may come: nobody has to look at what a resume brings.
+    takes_any: bool,
+    /// The same of who resumed it and what it gives.
+    gives_any: bool,
     /// True while this coroutine's initial guessed code size is still counted in `Vm::debt`
     /// (cleared on the first GC sweep after `start()` or in `empty_thread()`).
     pub(super) guess_counted: bool,
@@ -111,6 +115,8 @@ impl Thread {
             yield_lua: 0,
             yield_stack: 0,
             mark: 0,
+            takes_any: false,
+            gives_any: false,
             guess_counted: false,
             code: 0,
         }
@@ -175,20 +181,27 @@ pub fn pause() -> impl Future<Output = ()> {
     Suspend(false)
 }
 
-/// `coroutine.yield` of the values at `a`; those of the next resume take their place.
+/// `coroutine.yield` of the values at `a`; those of the next resume take their place. Compiled code that relies on what
+/// they are does without this function.
 pub async fn suspend(cx: &Cx, a: Args) -> R<usize> {
     cx.with(|vm| {
+        let relies = std::mem::take(&mut vm.x.maker) == RELIES;
         vm.check_c_depth()?;
         let xfer = luagee_core::fuel::coroutine_transfer(a.n);
         if xfer > 0 {
             vm.pay(xfer)?;
         }
-        vm.stray_list(PASSED_OUT, a)?;
-        vm.part(a.base, a.n);
+        if !vm.x.threads[vm.x.current as usize].gives_any {
+            vm.stray_list(PASSED_OUT, a)?;
+        }
+        match relies {
+            true => vm.part(a.base, a.n),
+            false => vm.part_for_any(a.base, a.n),
+        }
         Ok(())
     })?;
     pause().await;
-    Ok(cx.with(|vm| vm.passed()))
+    Ok(cx.with(|vm| vm.passed_any()))
 }
 
 /// [`Vm::resume`] from a coroutine's own code: the state stays in its cell.
@@ -250,6 +263,7 @@ pub async fn call_any(cx: &Cx, f: Value, a: Args) -> R<usize> {
 /// [`Vm::nested_protected`] of a function that may yield (`pcall` / `xpcall`).
 pub async fn nested_protected(cx: &Cx, f: Value, a: Args) -> R<usize> {
     let vouched = cx.with(|vm| {
+        vm.pass_on(f);
         vm.entered(f);
         vm.is_vouched()
     });
@@ -559,6 +573,55 @@ impl Vm {
     #[inline(always)]
     pub fn passed(&self) -> usize {
         self.x.transfer.n
+    }
+
+    /// [`Vm::part`] where whatever a resume brings is right.
+    #[inline(always)]
+    pub fn part_for_any(&mut self, base: usize, n: usize) {
+        let current = self.x.current as usize;
+        self.x.threads[current].takes_any = true;
+        self.part(base, n);
+    }
+
+    /// [`Vm::passed`] there.
+    #[inline(always)]
+    pub fn passed_any(&mut self) -> usize {
+        let current = self.x.current as usize;
+        self.x.threads[current].takes_any = false;
+        self.passed()
+    }
+
+    /// Runs a coroutine with values that may be any until it yields or ends. `ignores`: who resumes it takes whatever it
+    /// gives.
+    #[inline(always)]
+    pub(super) fn resume_with_any(
+        &mut self,
+        co: Value,
+        a: Args,
+        ignores: bool,
+    ) -> R<Result<usize, Value>> {
+        match self.is_watching() && !self.is_vouched() {
+            true => self.resume_watched(co, a, ignores),
+            false => self.resume_inner(co, a),
+        }
+    }
+
+    /// The same where nobody knows the values. If the coroutine waits in compiled code, that may rely on what they are;
+    /// one that has yet to begin is looked at as every function is that somebody calls.
+    #[inline(never)]
+    fn resume_watched(&mut self, co: Value, a: Args, ignores: bool) -> R<Result<usize, Value>> {
+        let thread = &self.x.threads[co.at()];
+        let waits = thread.status == Status::Suspended;
+        if waits && thread.body.is_some() && !thread.takes_any {
+            self.stray_list(PASSED_IN, a)?;
+        }
+        if !(waits && ignores) {
+            return self.resume_inner(co, a);
+        }
+        self.x.threads[co.at()].gives_any = true;
+        let given = self.resume_inner(co, a);
+        self.x.threads[co.at()].gives_any = false;
+        given
     }
 
     /// Runs a coroutine until it yields or ends, entering `c_depth` for direct compiled `coroutine.resume` calls.
@@ -905,7 +968,8 @@ impl Vm {
     /// code made, and only as long as all it goes by is true.
     #[inline]
     fn check_given(&mut self, co: Value, out: Args) -> R<()> {
-        if self.x.threads[co.at()].trust != Trust::None && !self.x.broken {
+        let thread = &self.x.threads[co.at()];
+        if thread.gives_any || thread.trust != Trust::None && !self.x.broken {
             return Ok(());
         }
         self.doubt();

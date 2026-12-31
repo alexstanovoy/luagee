@@ -3,7 +3,7 @@
 use super::error::{Kind, R, Thrown};
 use super::facts::Way;
 use super::value::{NIL, Value};
-use super::{CALL, CALL_DEPTH, NATIVE, STACK_LIMIT, Tm, Vm};
+use super::{CALL, CALL_DEPTH, IGNORES, NATIVE, STACK_LIMIT, Tm, Vm};
 
 /// `n` values at `stack[base..]`: a call's arguments, then its results.
 #[derive(Clone, Copy, Debug)]
@@ -481,8 +481,34 @@ impl Vm {
         res
     }
 
+    /// What was said of a protected call is said of the one that it makes.
+    #[inline(always)]
+    pub(super) fn pass_on(&mut self, f: Value) {
+        if self.x.maker == IGNORES {
+            self.pass_on_to(f);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pass_on_to(&mut self, f: Value) {
+        self.x.maker = 0;
+        if self.library_function(f).is_some_and(super::lib::resumes) {
+            self.x.told = IGNORES;
+        }
+    }
+
+    /// The library's function that a value is, by its fixed index.
+    #[inline(always)]
+    pub(super) fn library_function(&self, f: Value) -> Option<Value> {
+        let proto = f.is_func().then(|| self.funcs[f.at()].proto);
+        let index = proto.filter(|proto| *proto > super::HOSTED);
+        index.map(|proto| Value::func(proto - NATIVE))
+    }
+
     /// A protected call (`pcall`/`xpcall`), counting one extra frame for the protected boundary matching the interpreter.
     pub fn nested_protected(&mut self, f: Value, a: Args) -> R<usize> {
+        self.pass_on(f);
         if self.depth > CALL_DEPTH || self.stack_depth >= STACK_LIMIT || self.stack_below_floor() {
             return Err(Thrown);
         }
