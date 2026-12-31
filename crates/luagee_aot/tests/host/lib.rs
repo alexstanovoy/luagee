@@ -2227,6 +2227,19 @@ const HELD: usize = 64 << 10;
 const ROOM: usize = 8 << 20;
 /// More objects than there is room for, by far.
 const MANY: usize = 4096;
+/// The ways to drop them that every engine collects in.
+const DROPPED: [&str; 10] = [
+    "called",
+    "protected",
+    "added",
+    "indexed",
+    "helped",
+    "led",
+    "rested",
+    "halved",
+    "recovered",
+    "resumed",
+];
 
 /// Runs a test in which `Make` gives an object of the host that holds much, as do `object + object` and `object.part`. All
 /// of them have a finalizer: it is given how many ran before it, and the first table that `Make` was given. `Make(true)`
@@ -2282,7 +2295,7 @@ fn with_objects(
 /// program collects.)
 #[test]
 fn objects_that_one_long_call_drops_are_finalized_while_it_runs() {
-    let mut ways = vec!["called", "protected", "added", "indexed", "resumed"];
+    let mut ways = DROPPED.to_vec();
     if cfg!(any(feature = "open", feature = "interpreter")) {
         ways.push("replaced");
     }
@@ -2351,7 +2364,7 @@ fn a_loop_notices_what_a_finalizer_of_the_host_changes_while_it_runs() {
 #[test]
 fn each_object_is_finalized_once_when_everything_dead_goes_at_once() {
     const FEW: usize = 100;
-    for how in ["called", "protected", "added", "indexed", "resumed"] {
+    for how in DROPPED {
         with_objects(|_, _, _| Ok(()), |world, finalized| {
             world.lua.set_gc_stress(GcStress::Full);
             let name = world.lua.string(how.as_bytes()).expect("a string");

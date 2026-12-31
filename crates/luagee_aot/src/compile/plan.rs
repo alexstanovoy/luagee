@@ -716,7 +716,7 @@ impl Plan {
         self.spread(&edges, |f| &mut f.allocates);
         self.spread(&edges, |f| &mut f.writes);
         self.spread(&edges, |f| &mut f.yields);
-        self.find_polling_loops(flow, &looped);
+        self.find_polling_loops(&looped);
         self.spread(&edges, |f| &mut f.collects);
         let sites: Vec<usize> = self.calls.keys().copied().collect();
         for site in sites {
@@ -752,17 +752,13 @@ impl Plan {
         }
     }
 
-    /// A loop that may allocate collects where it goes back, a recursive function where it starts. What strangers do in a
-    /// metamethod may leave as much behind as a call.
-    fn find_polling_loops(&mut self, flow: &Flow<'_>, looped: &[Vec<(usize, Vec<usize>)>]) {
-        let strange = flow.strangers.as_ref().map(|strangers| &strangers.sites);
+    /// A loop that may allocate collects where it goes back, a recursive function where it starts.
+    fn find_polling_loops(&mut self, looped: &[Vec<(usize, Vec<usize>)>]) {
         for (f, loops) in looped.iter().enumerate() {
             for (id, inside) in loops {
                 let allocates = inside.iter().any(|site| {
                     let mut called = self.calls.get(site).into_iter().flatten();
-                    self.polls.contains(site)
-                        || strange.is_some_and(|sites| sites.contains(site))
-                        || called.any(|g| self.funcs[*g].allocates)
+                    self.polls.contains(site) || called.any(|g| self.funcs[*g].allocates)
                 });
                 if allocates {
                     self.polls.insert(*id);
@@ -839,18 +835,18 @@ impl Plan {
         }
     }
 
-    /// Whether an expression itself makes something the collector owns.
+    /// Whether something the collector owns is made at a place itself, by the program or by strangers: what they do in a
+    /// metamethod may leave as much behind as a call.
     fn allocates_at(&mut self, flow: &Flow<'_>, e: &Site<'_>) -> bool {
-        let Some(e) = e.expr else {
-            return false;
-        };
-        let allocates = match &e.kind {
-            Kind::Table(_) => true,
-            Kind::Func(f) => self.funcs[*f].index.is_none(),
-            _ => writes_at(flow, e),
-        };
+        let strangers = flow.strangers.as_ref();
+        let allocates = strangers.is_some_and(|strangers| strangers.sites.contains(&e.site))
+            || e.expr.is_some_and(|expr| match &expr.kind {
+                Kind::Table(_) => true,
+                Kind::Func(f) => self.funcs[*f].index.is_none(),
+                _ => writes_at(flow, expr),
+            });
         if allocates {
-            self.polls.insert(e.id);
+            self.polls.insert(e.site);
         }
         allocates
     }
