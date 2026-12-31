@@ -3,9 +3,10 @@
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use super::super::Folders;
 use super::super::emit::{self, Options};
 use super::super::plan::Plan;
+use super::super::{Folders, Resolver, Source};
+use super::builtins::{GUESSED_TEXT, GUESSES};
 use super::host::{Given, Host};
 use super::*;
 
@@ -495,4 +496,61 @@ fn of_two_things_that_a_host_says_of_one_name_only_the_last_is_a_promise() {
     let promises = super::super::facts::promises(&flow);
     let kept: Vec<_> = promises.iter().map(|(_, name, at)| (*name, *at)).collect();
     assert_eq!(kept, [("Where", 3), ("pi", 0)]);
+}
+
+/// A folder with so many files of some size, whose names all begin alike.
+struct Crowded {
+    files: usize,
+    size: usize,
+    read: usize,
+}
+
+impl Resolver for Crowded {
+    fn module(&mut self, _: &str) -> Option<Source> {
+        None
+    }
+
+    fn file(&mut self, path: &str) -> Option<Source> {
+        self.read += 1;
+        let mut text = format!("return '{path}'--").into_bytes();
+        text.resize(self.size, b'-');
+        let name = format!("@{path}").into_bytes();
+        Some(Source { name, text })
+    }
+
+    fn files(&mut self, stem: &str) -> Option<Vec<String>> {
+        Some((0..self.files).map(|i| format!("{stem}{i:07}")).collect())
+    }
+}
+
+/// How many files of a crowded folder a program is compiled with that asks for two by name and for any by its beginning.
+fn compiled_of(files: usize, size: usize) -> usize {
+    let text = b"local name = ...
+        dofile('part/one') dofile('part/two')
+        return dofile('part/' .. name), dofile('part/' .. name .. name)";
+    let mut hir = Hir::default();
+    let main = hir.add_chunk(text, b"=main").expect("it parses");
+    let mut folder = Crowded {
+        files,
+        size,
+        read: 0,
+    };
+    let mut flow = Flow::new(hir, main, &mut folder);
+    flow.meet_strangers(&[], false);
+    flow.run();
+    assert!(flow.failures.is_empty());
+    let compiled = flow.hir.chunks.len() - 1;
+    // Those by their full names are there in any case, and each file is read a few times at most.
+    let shown = |name: &str| flow.hir.chunks.iter().any(|chunk| chunk.shown == name);
+    assert!(shown("part/one") && shown("part/two"));
+    drop(flow);
+    assert!(folder.read < 40 * (GUESSES + 3), "{} reads", folder.read);
+    compiled
+}
+
+#[test]
+fn a_program_is_compiled_with_no_more_files_than_there_is_room_for_whatever_a_folder_has() {
+    assert_eq!(compiled_of(100, 100), 102);
+    assert_eq!(compiled_of(100_000, 40), GUESSES + 2);
+    assert_eq!(compiled_of(100, GUESSED_TEXT / 10), 10 + 2);
 }

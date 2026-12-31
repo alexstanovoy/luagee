@@ -15,7 +15,7 @@ fn folder() -> &'static Path {
 
 fn programs() -> Vec<Program> {
     let mut programs = Program::all(folder());
-    for name in ["main", "once"] {
+    for name in ["main", "once", "guessed"] {
         let mut files = Program::read(&folder().join("files").join(name).with_extension("lua"));
         files.name = format!("files_{name}");
         programs.push(files);
@@ -29,6 +29,17 @@ fn compiled_and_loaded_code_work_on_the_same_values() {
     let batch = Batch::build("loaded", &programs, &Options::default());
     let settings = [PLAIN, SEEDS[0], SEEDS[1], STRESS];
     batch.check(&programs, Program::interpret, &settings);
+}
+
+/// The library runs a file that is only known by the beginning of its name, and does so however often it is asked.
+#[test]
+fn a_file_whose_name_only_the_run_knows_runs_as_compiled_the_first_time() {
+    let mut programs = programs();
+    programs.retain(|program| program.name == "files_guessed");
+    let batch = Batch::build("loaded_guessed", &programs, &Options::default());
+    let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(programs[0].interpret().difference(&ended), None);
+    assert_eq!(told, "");
 }
 
 #[test]

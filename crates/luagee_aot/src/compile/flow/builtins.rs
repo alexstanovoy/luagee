@@ -22,6 +22,12 @@ pub fn builtin(library: &str, name: &str) -> Obj {
 
 const SIZE: f64 = 4_294_967_295.0;
 
+/// How many names of files a program is compiled with that it may ask for, as far as their beginnings tell, and how much
+/// text those have together. A folder may have any number of such files: the run loads the others, as it does all that
+/// nobody knew of.
+pub(super) const GUESSES: usize = 2048;
+pub(super) const GUESSED_TEXT: usize = 4 << 20;
+
 /// Global functions to which neither the length of a table nor the order of its keys shows.
 const BLIND: [&str; 8] = [
     "assert",
@@ -371,16 +377,24 @@ impl Flow<'_> {
             } else {
                 self.resolver.files(&text)
             };
+            let is_module = what.starts_with("require");
+            let found = found.map(|mut found| {
+                let had_any = !found.is_empty();
+                found.retain(|name| self.may_guess(name, is_module));
+                (found, had_any)
+            });
             match found {
                 // As with a single name: a program may try a module it can do without.
-                Some(found) if found.is_empty() && what.starts_with("require") => {}
-                Some(found) if found.is_empty() => {
+                Some((_, false)) if is_module => {}
+                Some((_, false)) => {
                     self.fail(site, &format!("{what}, none of which begins with '{text}'"))
                 }
-                Some(found) => names.extend(found.iter().map(|name| Name::from(name.as_bytes()))),
+                Some((found, true)) => {
+                    names.extend(found.iter().map(|name| Name::from(name.as_bytes())))
+                }
                 None => self.fail(site, &format!("{what} whose name is not a constant")),
             }
-            if what.starts_with("require") {
+            if is_module {
                 self.known_modules_starting_with(stem, &mut names);
             }
         }

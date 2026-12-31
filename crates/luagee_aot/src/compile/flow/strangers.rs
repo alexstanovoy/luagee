@@ -19,7 +19,7 @@ use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, Stat, VarId};
 use super::super::map::{HashMap, HashSet};
 use super::super::set::Set;
 use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
-use super::builtins::{builtin, gives_code};
+use super::builtins::{GUESSED_TEXT, GUESSES, builtin, gives_code};
 use super::order::Order;
 use super::replay::{Deed, Visit, short};
 use super::{Age, ClassId, Flow, GLOBALS, LocId, Many};
@@ -76,6 +76,11 @@ pub struct Strangers {
     resumed: LocId,
     /// The call being walked is one of `coroutine.yield` itself.
     waits_in_sight: bool,
+    /// The files that the program is compiled with though it is only known how their names begin, and how much text they
+    /// have; and whether that is all there is room for.
+    guessed: HashSet<Name>,
+    guessed_text: usize,
+    is_full: bool,
     /// The table chunks have their globals in when they are loaded: the program's, for all it knows by itself.
     environment: LocId,
     /// They are a host's, which may give userdata of its own from the start.
@@ -167,6 +172,9 @@ impl Flow<'_> {
             waiting: HashMap::default(),
             resumed,
             waits_in_sight: false,
+            guessed: HashSet::default(),
+            guessed_text: 0,
+            is_full: false,
             environment,
             hosted,
             everywhere,
@@ -639,6 +647,32 @@ impl Flow<'_> {
     pub(super) fn miss_module(&mut self, site: usize) {
         self.touch(site);
         self.raise();
+    }
+
+    /// Whether the program is compiled with a file that it may ask for, as far as the beginning of its name tells. Once
+    /// there is no room for one there is none for any other.
+    pub(super) fn may_guess(&mut self, name: &str, is_module: bool) -> bool {
+        let known = Name::from(name.as_bytes());
+        match &self.strangers {
+            None => return true,
+            Some(strangers) if strangers.guessed.contains(&known) => return true,
+            Some(strangers) if strangers.is_full => return false,
+            Some(_) => {}
+        }
+        let source = match is_module {
+            true => self.resolver.module(name),
+            false => self.resolver.file(name),
+        };
+        let Some(strangers) = &mut self.strangers else {
+            return true;
+        };
+        let text = strangers.guessed_text + source.map_or(0, |source| source.text.len());
+        strangers.is_full = strangers.guessed.len() == GUESSES || text > GUESSED_TEXT;
+        if !strangers.is_full {
+            strangers.guessed_text = text;
+            strangers.guessed.insert(known);
+        }
+        !strangers.is_full
     }
 
     /// Notes a function that a loader makes of a source in sight.
