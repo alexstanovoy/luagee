@@ -83,6 +83,17 @@ pub struct Outside {
 }
 
 impl Outside {
+    /// What the host has before the program runs, by the table that is in and its name there.
+    pub fn gives(&self) -> impl Iterator<Item = ((ClassId, &str), &Given)> {
+        self.host.gives.iter().map(|(path, given)| {
+            let place = match path.split_once('.') {
+                Some((library, name)) => (lib::library(library).map_or(0, Value::at), name),
+                None => (GLOBALS, &path[..]),
+            };
+            (place, given)
+        })
+    }
+
     /// The places that are its own: some may be one and the same.
     #[cfg(test)]
     pub(super) fn places(&self) -> [LocId; 3] {
@@ -305,11 +316,7 @@ impl Flow<'_> {
             }
         }
         self.seed(outside.fallback, "__index", &Ty::obj(GLOBALS as Obj));
-        for (i, (path, given)) in outside.host.gives.iter().enumerate() {
-            let (table, name) = match path.split_once('.') {
-                Some((library, name)) => (lib::library(library).map_or(0, Value::at), name),
-                None => (GLOBALS, &path[..]),
-            };
+        for (i, ((table, name), given)) in outside.gives().enumerate() {
             let ty = match given {
                 Given::Anything => any.clone(),
                 Given::Number(n) => Ty::num(Num::of(*n)),
@@ -335,6 +342,18 @@ impl Flow<'_> {
             .gives
             .get(at)
             .map(|(_, given)| given)
+    }
+
+    /// The number of what the host says that one of its functions does: the same for all that do the same. None if it
+    /// says nothing.
+    pub fn promise(&self, function: Obj) -> Option<usize> {
+        let own = self.host_function(function)?;
+        let gives = &self.outside.as_ref()?.host.gives;
+        let same = || gives.iter().position(|(_, given)| given == own);
+        match own {
+            Given::Text(_) | Given::Require | Given::DoFile => same(),
+            _ => None,
+        }
     }
 
     pub(super) fn call_host(&mut self, function: Obj, args: &Many, site: usize) -> Many {

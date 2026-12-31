@@ -545,6 +545,7 @@ static SLOTTED_WATCHED: super::facts::Watched = super::facts::Watched {
     minding: false,
     moded: &[],
     library: &[],
+    promises: &[],
     code: b"",
     texts: 0,
     entries: &[],

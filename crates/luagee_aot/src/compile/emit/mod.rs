@@ -2549,9 +2549,16 @@ impl Emit<'_, '_> {
             false => facts::moded_numbers(flow, plan),
         };
         let library = facts::library_numbers(plan);
+        let promises: String = facts::promises(flow)
+            .into_iter()
+            .map(|(table, name, promise)| {
+                let name = self.key_value(name.as_bytes());
+                format!("(Value({:#x}), Value({:#x}), {promise}), ", table.0, name.0)
+            })
+            .collect();
         let entries = (0..flow.hir.funcs.len()).map(|f| format!("({}), ", self.entries(f)));
         format!(
-            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nminding: {},\nmoded: &{moded:?},\nlibrary: &{library:?},\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
+            "static LOADING: dynamic::Loading = dynamic::Loading::new(&WATCHED);\nstatic WATCHED: facts::Watched = facts::Watched {{\nfacts: {},\nminding: {},\nmoded: &{moded:?},\nlibrary: &{library:?},\npromises: &[{promises}],\ncode: {},\ntexts: {},\nentries: &[{}],\n}};\n\n",
             bytes(&facts),
             !minding.is_empty(),
             bytes(&own::write_all(&units)),

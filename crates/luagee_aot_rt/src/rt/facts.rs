@@ -15,7 +15,7 @@ use super::fuel::FUEL;
 use super::gc::Observers;
 use super::lib::LOADERS;
 use super::value::{FALSE, NIL, TRUE, Value};
-use super::{GLOBALS, NATIVE, PLAIN, Tm, Vm};
+use super::{GLOBALS, HOSTED, NATIVE, PLAIN, Tm, Vm};
 
 // What a kind allows: the lowest bits are the compiler's tags for nil, false, true, numbers, strings, tables,
 // functions, userdata and threads.
@@ -101,6 +101,12 @@ pub const NOBODY: usize = 0;
 pub const CALL_ANYONE: usize = 1;
 pub const THROUGH_ANYONE: usize = 2;
 pub const COMMON: usize = 3;
+
+/// The number, among the functions of a kind, of those that do what the host promised with some number: past the
+/// library's.
+pub const fn promised(promise: u32) -> u32 {
+    2 * (super::lib::FUNCTIONS as u32 + 1 + promise) + 1
+}
 
 /// How many there are of everything in the facts: they begin with it, so the room they take is known, to the byte,
 /// before any of it is allocated.
@@ -221,6 +227,8 @@ pub struct Watched {
     pub moded: &'static [u32],
     /// The numbers of the library's tables, by their indexes.
     pub library: &'static [u32],
+    /// Where the host has the functions of which it promised what they do: the table, the name, and the number of that.
+    pub promises: &'static [(Value, Value, u32)],
     /// Its functions, for the evaluator.
     pub code: &'static [u8],
     /// The number of the first text places go by.
@@ -237,9 +245,20 @@ struct Kind {
     high: f64,
     allows: u32,
     texts: Range,
-    /// The classes of tables, by number, and the functions: twice their number, plus one for the library's.
+    /// The classes of tables, by number, and the functions: twice their number, plus one for the library's and those of
+    /// the host by what it [`promised`].
     tables: Range,
     functions: Range,
+}
+
+/// Which of its functions do what the host promised: those it has under the names it gave when the program begins to run.
+/// Each has the number of that as its second captured value.
+#[derive(Debug, Default)]
+pub(crate) struct Promises {
+    /// The places that have got theirs, by index.
+    kept: Vec<usize>,
+    /// Code of the program ran.
+    pub began: bool,
 }
 
 /// A list of functions, as it was written: it matters only once a fact is true no more.
@@ -1435,9 +1454,10 @@ impl Kind {
             let library = |index: u32| super::lib::describe(Value::func(index));
             known.push(match *self.functions.of(&watch.numbers) {
                 [one] if one % 2 == 0 => Known::Function(one / 2),
-                [one] => library(one / 2).map_or(Known::Kind("function"), |(library, name)| {
-                    Known::Library(library, name)
-                }),
+                [one] => library(one / 2)
+                    .map_or(Known::Kind("function of the host"), |(library, name)| {
+                        Known::Library(library, name)
+                    }),
                 _ => Known::Kind("function"),
             });
         }
@@ -1791,6 +1811,11 @@ impl Vm {
             // Each wrapped coroutine and each `gmatch` is a function of its own: of those the program itself makes, the
             // compiler knows what they give.
             Some(_) if func.fresh => return false,
+            // Of a host's function nothing is known but what the host promised.
+            _ if func.proto == HOSTED => match func.up[1] {
+                NIL => return false,
+                promise => promised(promise.i() as u32),
+            },
             Some(index) => index * 2 + 1,
             None => func.proto * 2,
         };
@@ -1823,6 +1848,41 @@ impl Vm {
             return self.stray_far(t, key, value);
         }
         Ok(())
+    }
+
+    /// The host itself is about to store `t[key] = value`, and none of its functions is under way. If it promised what the
+    /// function does that it has there, this is that one: the first, or the last before the program runs.
+    pub(crate) fn keep_promise(&mut self, t: Value, key: Value, value: Value) {
+        let Some(watched) = self.watched() else {
+            return;
+        };
+        if !self.is_hosted(value) {
+            return;
+        }
+        let mut places = watched.promises.iter();
+        let Some(at) = places.position(|(table, name, _)| (*table, *name) == (t, key)) else {
+            return;
+        };
+        let promise = Value::int(i64::from(watched.promises[at].2));
+        if self.x.promises.kept.contains(&at) {
+            if self.x.promises.began {
+                return;
+            }
+            let before = self.get(t, key);
+            if self.is_hosted(before) && self.funcs[before.at()].up[1] == promise {
+                self.funcs[before.at()].up[1] = NIL;
+            }
+        } else {
+            self.x.promises.kept.push(at);
+        }
+        let own = &mut self.funcs[value.at()].up[1];
+        if *own == NIL {
+            *own = promise;
+        }
+    }
+
+    fn is_hosted(&self, value: Value) -> bool {
+        value.is_func() && self.funcs[value.at()].proto == HOSTED
     }
 
     /// `rawset` by anybody.

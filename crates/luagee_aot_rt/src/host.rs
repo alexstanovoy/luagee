@@ -564,6 +564,9 @@ impl Vm<'_> {
         self.check_string_write(table, Some(key))?;
         let paid = self.vm.pay(1_u64);
         self.spent(paid)?;
+        if self.vm.x.hosting == 0 {
+            self.vm.keep_promise(table.0, key.into(), value.into());
+        }
         let set = self.vm.set_any(table.0, key.into(), value.into());
         self.vm.tables[table.0.at()].absent.set(0);
         self.spent(set)
@@ -960,6 +963,7 @@ impl Vm<'_> {
         self.spent(paid)?;
         self.admit(rt::OBJECT)?;
         let mut func = Func::new(enter, rt::spill, HOSTED);
+        // The second one is for what it is known to do.
         func.up[0] = rt::Value::int(self.vm.x.hosted.add(f) as i64);
         Ok(self.vm.new_func(func).into())
     }
@@ -1400,6 +1404,7 @@ impl Lua {
         limit: Limit,
         charge_tick: bool,
     ) -> (Result<Vec<Value>, Error>, u64) {
+        self.vm.x.promises.began = true;
         let (result, spent) = self.with_budget(budget, limit, |vm| {
             let entry_fuel = luagee_core::fuel::host_call_entry(args.len());
             let paid = vm.vm.pay(entry_fuel);

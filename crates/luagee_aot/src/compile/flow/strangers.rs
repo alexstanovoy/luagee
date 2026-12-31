@@ -20,7 +20,6 @@ use super::super::map::{HashMap, HashSet};
 use super::super::set::Set;
 use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
 use super::builtins::gives_code;
-use super::host::Given;
 use super::order::Order;
 use super::replay::{Deed, Visit, short};
 use super::{Age, ClassId, Flow, GLOBALS, LocId, Many};
@@ -222,12 +221,9 @@ impl Flow<'_> {
     }
 
     /// Whether an object stands for those of strangers. What some functions of a host do is known.
-    fn is_strangers(&self, o: Obj) -> bool {
+    pub fn is_strangers(&self, o: Obj) -> bool {
         match o {
-            HOST.. => !matches!(
-                self.host_function(o),
-                Some(Given::Text(_) | Given::Require | Given::DoFile)
-            ),
+            HOST.. => self.promise(o).is_none(),
             FUNCTION.. => false,
             _ => self.is_strange(self.class(o as ClassId)),
         }

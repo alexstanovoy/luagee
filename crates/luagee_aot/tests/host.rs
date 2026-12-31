@@ -25,6 +25,8 @@ const FUNCTIONS: [&str; 14] = [
     "Shout",
     "Subscribe",
 ];
+/// The loaders of a host that has its own.
+const LOADERS: [(&str, Given); 2] = [("require", Given::Require), ("dofile", Given::DoFile)];
 const TAKES: [&str; 13] = [
     "Bump",
     "Color",
@@ -46,18 +48,37 @@ fn scripts() -> PathBuf {
 }
 
 /// The program for each of the project's modules: of the scripts, whose host may load more, of one whose host gives only
-/// what is its own, and of one that asks for the calls under way, which all of its code then keeps. Where more is loaded,
-/// there is one that was compiled for no host as well.
+/// what is its own, of one that asks for the calls under way, which all of its code then keeps, and of one whose host has
+/// loaders of its own. Where more is loaded, there is one that was compiled for no host as well.
 fn translate(fuel: bool, loads_more: bool) -> Vec<(&'static str, String)> {
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
-    let (objects, traces) = (host.join("objects"), host.join("traces"));
+    let more = Host {
+        loads_more,
+        ..Host::default()
+    };
+    let (own, loaders) = (
+        Host {
+            gives_its_own: true,
+            ..Host::default()
+        },
+        Host {
+            gives: LOADERS
+                .map(|(name, given)| (name.to_owned(), given))
+                .to_vec(),
+            ..more.clone()
+        },
+    );
     let mut programs = vec![
+        ("program", translate_folder(&scripts(), more.clone(), fuel)),
         (
-            "program",
-            translate_folder(&scripts(), false, loads_more, fuel),
+            "objects",
+            translate_folder(&host.join("objects"), own, fuel),
         ),
-        ("objects", translate_folder(&objects, true, false, fuel)),
-        ("traces", translate_folder(&traces, false, loads_more, fuel)),
+        ("traces", translate_folder(&host.join("traces"), more, fuel)),
+        (
+            "loaders",
+            translate_folder(&host.join("loaders"), loaders, fuel),
+        ),
     ];
     if loads_more {
         programs.push(("plain", translate_plain(&host.join("plain"), fuel)));
@@ -79,22 +100,19 @@ fn translate_plain(folder: &Path, fuel: bool) -> String {
     compiled.expect("it compiles").text
 }
 
-fn translate_folder(folder: &Path, gives_its_own: bool, loads_more: bool, fuel: bool) -> String {
-    let host = Host {
-        gives_its_own,
-        loads_more,
-        gives: FUNCTIONS
+/// Compiles the scripts of a folder for a host that gives, besides what `host` does, what every one gives here.
+fn translate_folder(folder: &Path, mut host: Host, fuel: bool) -> String {
+    host.gives.extend(
+        FUNCTIONS
             .map(|name| (name.to_owned(), Given::Function))
             .into_iter()
             .chain(["Mode", "Mirror"].map(|name| (name.to_owned(), Given::Anything)))
             .chain([(
                 "Folder".to_owned(),
                 Given::Text(b"scripts".as_slice().into()),
-            )])
-            .collect(),
-        takes: TAKES.map(str::to_owned).to_vec(),
-        ..Host::default()
-    };
+            )]),
+    );
+    host.takes = TAKES.map(str::to_owned).to_vec();
     let mut paths: Vec<PathBuf> = std::fs::read_dir(folder)
         .expect("the scripts")
         .map(|entry| entry.expect("an entry").path())
@@ -108,7 +126,7 @@ fn translate_folder(folder: &Path, gives_its_own: bool, loads_more: bool, fuel: 
                 name: format!("@{name}").into_bytes(),
                 text: std::fs::read(path).expect("a script"),
             },
-            own_globals: ["alone", "hooks", "sandbox", "walks"].contains(&&*name),
+            own_globals: ["alone", "hooks", "sandbox", "shadowed", "walks"].contains(&&*name),
         }
     });
     let entries: Vec<Entry> = entries.collect();
@@ -147,6 +165,8 @@ fn run(name: &str, features: &str, programs: &[(&str, String)]) {
         ("scripts/modules", "src/scripts/modules"),
         ("objects", "src/scripts"),
         ("traces", "src/scripts"),
+        ("loaders", "src/scripts"),
+        ("loaders/scripts", "src/scripts"),
     ];
     for (from, to) in texts {
         for entry in std::fs::read_dir(own.join("tests/host").join(from)).expect("the scripts") {

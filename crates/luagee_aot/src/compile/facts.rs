@@ -11,7 +11,8 @@ use super::flow::{ClassId, Flow, LocId};
 use super::hir::{FuncId, Name, VarId};
 use super::map::{HashMap, HashSet};
 use super::plan::{Plan, Store};
-use super::ty::{BUILTIN, FUNCTION, HOST, NIL, NUM, STR, Ty};
+use super::ty::{BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
+use crate::rt::Value;
 use crate::rt::codec::Writer;
 use crate::rt::facts as told;
 use crate::rt::lib;
@@ -202,7 +203,7 @@ impl Facts<'_, '_> {
     fn write_kind(&mut self, ty: &Ty) -> (Vec<u8>, told::Room) {
         let (mut out, mut room) = (Writer::default(), told::Room::default());
         let strange = ty.classes().any(|c| self.flow.is_strange(c));
-        let host = ty.functions().last().is_some_and(|f| *f >= HOST);
+        let host = ty.each_of_host().any(|f| self.flow.is_strangers(f));
         let mut flags = usize::from(ty.tags);
         for (flag, set) in [
             (told::ANY_TABLE, strange),
@@ -246,7 +247,11 @@ impl Facts<'_, '_> {
             out.list(&numbers);
         }
         if !host {
-            let number = |f: &u32| match *f {
+            let number = |f: &Obj| match *f {
+                HOST.. => {
+                    let promise = self.flow.promise(*f).expect("nobody's function is known");
+                    told::promised(promise as u32) as usize
+                }
                 BUILTIN.. => (f - BUILTIN) as usize * 2 + 1,
                 _ => (f - FUNCTION) as usize * 2,
             };
@@ -525,6 +530,18 @@ impl Facts<'_, '_> {
 /// Whether some number of the kind a type allows is none of its own.
 fn is_bounded(ty: &Ty) -> bool {
     ty.num.lo > f64::NEG_INFINITY || ty.num.hi < f64::INFINITY
+}
+
+/// Where the host has the functions of which it says what they do: the table and the name, and the number of that.
+pub fn promises<'f>(flow: &'f Flow<'_>) -> Vec<(Value, &'f str, u32)> {
+    let gives = flow.outside.iter().flat_map(|outside| outside.gives());
+    gives
+        .enumerate()
+        .filter_map(|(i, ((table, name), _))| {
+            let promise = flow.promise(HOST + 1 + i as Obj)?;
+            Some((Value::table(table as u32), name, promise as u32))
+        })
+        .collect()
 }
 
 /// The numbers of the library's tables, by their indexes.
