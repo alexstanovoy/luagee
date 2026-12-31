@@ -253,16 +253,6 @@ struct Kind {
     functions: Range,
 }
 
-/// Which of its functions do what the host promised: those it has under the names it gave when the program begins to run.
-/// Each has the number of that as its second captured value.
-#[derive(Debug, Default)]
-pub(crate) struct Promises {
-    /// The places that have got theirs, by index.
-    kept: Vec<usize>,
-    /// Code of the program ran.
-    pub began: bool,
-}
-
 /// A list of functions, as it was written: it matters only once a fact is true no more.
 #[derive(Clone, Copy, Debug, Default)]
 struct List {
@@ -1852,35 +1842,59 @@ impl Vm {
         Ok(())
     }
 
-    /// The host itself is about to store `t[key] = value`, and none of its functions is under way. If it promised what the
-    /// function does that it has there, this is that one: the first, or the last before the program runs.
-    pub(crate) fn keep_promise(&mut self, t: Value, key: Value, value: Value) {
-        let Some(watched) = self.watched() else {
-            return;
+    /// `rawset` by the host. If it promised what the function does that it has there when any code begins to run, this is
+    /// that one, until it puts something else there: such a function has the number of the promise as its second captured
+    /// value. Any that comes later is another.
+    pub(crate) fn set_as_promised(&mut self, t: Value, key: Value, value: Value) -> R<()> {
+        let promise = match self.x.began {
+            false => self.promise_of(t, key),
+            true => None,
         };
-        if !self.is_hosted(value) {
-            return;
-        }
-        let mut places = watched.promises.iter();
-        let Some(at) = places.position(|(table, name, _)| (*table, *name) == (t, key)) else {
-            return;
+        let Some(promise) = promise else {
+            return self.set_any(t, key, value);
         };
-        let promise = Value::int(i64::from(watched.promises[at].2));
-        if self.x.promises.kept.contains(&at) {
-            if self.x.promises.began {
-                return;
-            }
-            let before = self.get(t, key);
-            if self.is_hosted(before) && self.funcs[before.at()].up[1] == promise {
-                self.funcs[before.at()].up[1] = NIL;
-            }
-        } else {
-            self.x.promises.kept.push(at);
+        let before = self.get(t, key);
+        // The store itself asks whether the function is the one. If it fails all is as it was.
+        let had =
+            self.has_promise(before, promise) && !self.is_promised_elsewhere((t, key), before);
+        if had {
+            self.funcs[before.at()].up[1] = NIL;
         }
-        let own = &mut self.funcs[value.at()].up[1];
-        if *own == NIL {
-            *own = promise;
+        let gets = self.has_promise(value, NIL);
+        if gets {
+            self.funcs[value.at()].up[1] = promise;
         }
+        let set = self.set_any(t, key, value);
+        if set.is_err() && gets {
+            self.funcs[value.at()].up[1] = NIL;
+        }
+        if set.is_err() && had {
+            self.funcs[before.at()].up[1] = promise;
+        }
+        set
+    }
+
+    /// The number of what the host promised of the function that it has under a name.
+    fn promise_of(&self, t: Value, key: Value) -> Option<Value> {
+        let mut promises = self.watched()?.promises.iter();
+        let promise = promises.find(|(table, name, _)| (*table, *name) == (t, key));
+        promise.map(|(_, _, number)| Value::int(i64::from(*number)))
+    }
+
+    /// Whether a value is a function of the host with that promise, or with none if it is nil.
+    fn has_promise(&self, value: Value, promise: Value) -> bool {
+        self.is_hosted(value) && self.funcs[value.at()].up[1] == promise
+    }
+
+    /// Whether a function with a promise is also the one under another name of which the host says the same.
+    fn is_promised_elsewhere(&self, (t, key): (Value, Value), function: Value) -> bool {
+        let promise = self.funcs[function.at()].up[1];
+        let promises = self.watched().map_or(&[][..], |watched| watched.promises);
+        promises.iter().any(|(table, name, number)| {
+            (*table, *name) != (t, key)
+                && Value::int(i64::from(*number)) == promise
+                && self.get(*table, *name) == function
+        })
     }
 
     fn is_hosted(&self, value: Value) -> bool {

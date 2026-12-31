@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use super::super::Folders;
 use super::super::emit::{self, Options};
 use super::super::plan::Plan;
-use super::host::Host;
+use super::host::{Given, Host};
 use super::*;
 
 /// What is counted of an analysis.
@@ -470,4 +470,29 @@ fn a_function_that_the_main_chunk_gives_its_host_does_not_run_once() {
     assert_eq!(lines_run_once(text, meet(true)), [0, 1]);
     // What a program that runs by itself returns goes nowhere.
     assert_eq!(lines_run_once(text, meet(false)), [0, 1, 2]);
+}
+
+#[test]
+fn of_two_things_that_a_host_says_of_one_name_only_the_last_is_a_promise() {
+    let text = |text: &str| Given::Text(text.as_bytes().into());
+    let gives = [
+        ("Folder", text("scripts")),
+        ("Where", text("scripts")),
+        ("Folder", Given::Function),
+        ("Where", text("elsewhere")),
+        ("math.pi", text("scripts")),
+    ];
+    let host = Host {
+        gives: gives.map(|(name, given)| (name.to_owned(), given)).to_vec(),
+        loads_more: true,
+        ..Host::default()
+    };
+    let mut hir = Hir::default();
+    let main = hir.add_chunk(b"return 1", b"=main").expect("it parses");
+    let mut folders = Folders::default();
+    let mut flow = Flow::new(hir, main, &mut folders);
+    flow.make_host(&host, &[]);
+    let promises = super::super::facts::promises(&flow);
+    let kept: Vec<_> = promises.iter().map(|(_, name, at)| (*name, *at)).collect();
+    assert_eq!(kept, [("Where", 3), ("pi", 0)]);
 }

@@ -564,10 +564,7 @@ impl Vm<'_> {
         self.check_string_write(table, Some(key))?;
         let paid = self.vm.pay(1_u64);
         self.spent(paid)?;
-        if self.vm.x.hosting == 0 {
-            self.vm.keep_promise(table.0, key.into(), value.into());
-        }
-        let set = self.vm.set_any(table.0, key.into(), value.into());
+        let set = (self.vm).set_as_promised(table.0, key.into(), value.into());
         self.vm.tables[table.0.at()].absent.set(0);
         self.spent(set)
     }
@@ -1404,7 +1401,7 @@ impl Lua {
         limit: Limit,
         charge_tick: bool,
     ) -> (Result<Vec<Value>, Error>, u64) {
-        self.vm.x.promises.began = true;
+        self.vm.x.began = true;
         let (result, spent) = self.with_budget(budget, limit, |vm| {
             let entry_fuel = luagee_core::fuel::host_call_entry(args.len());
             let paid = vm.vm.pay(entry_fuel);

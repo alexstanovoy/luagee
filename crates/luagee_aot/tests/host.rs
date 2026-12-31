@@ -63,8 +63,10 @@ fn translate(fuel: bool, loads_more: bool) -> Vec<(&'static str, String)> {
         },
         Host {
             gives: LOADERS
+                .into_iter()
+                .chain([("Where", Given::Text(b"scripts".as_slice().into()))])
                 .map(|(name, given)| (name.to_owned(), given))
-                .to_vec(),
+                .collect(),
             ..more.clone()
         },
     );

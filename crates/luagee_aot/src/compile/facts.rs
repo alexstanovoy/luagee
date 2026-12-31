@@ -533,14 +533,16 @@ fn is_bounded(ty: &Ty) -> bool {
     ty.num.lo > f64::NEG_INFINITY || ty.num.hi < f64::INFINITY
 }
 
-/// Where the host has the functions of which it says what they do: the table and the name, and the number of that.
+/// Where the host has the functions of which it says what they do: the table and the name, and the number of that. Of
+/// two things that it says of one name the last holds.
 pub fn promises<'f>(flow: &'f Flow<'_>) -> Vec<(Value, &'f str, u32)> {
     let gives = flow.outside.iter().flat_map(|outside| outside.gives());
-    gives
-        .enumerate()
-        .filter_map(|(i, ((table, name), _))| {
+    let places: Vec<_> = gives.map(|(place, _)| place).collect();
+    (places.iter().enumerate())
+        .filter(|(i, place)| !places[i + 1..].contains(place))
+        .filter_map(|(i, (table, name))| {
             let promise = flow.promise(HOST + 1 + i as Obj)?;
-            Some((Value::table(table as u32), name, promise as u32))
+            Some((Value::table(*table as u32), *name, promise as u32))
         })
         .collect()
 }

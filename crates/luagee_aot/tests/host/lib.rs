@@ -134,7 +134,10 @@ impl World {
     }
 
     fn over(program: &str, limits: Limits, hash: [u64; 2]) -> World {
-        let mut lua = interpreter(limits, Keys { hash, random: 7 }, program);
+        World::of(interpreter(limits, Keys { hash, random: 7 }, program))
+    }
+
+    fn of(mut lua: Lua) -> World {
         let subscribed = Subscribed::default();
         let nan_bits = Arc::new(Mutex::new(f64::NAN.to_bits()));
         for (name, function) in functions(&subscribed, &nan_bits) {
@@ -3008,17 +3011,174 @@ fn a_function_that_the_host_replaces_by_another_is_called_as_what_it_is() {
     });
 }
 
-/// Some code may run before the host has all of its functions.
+/// A host's function that gives something else than the program was told.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+fn another(world: &mut World, gives_text: bool) -> Value {
+    let given: HostFunction = match gives_text {
+        true => Arc::new(|vm, _| vm.new_string(b"other").and_then(|text| vm.results(&[text]))),
+        false => Arc::new(|vm, _| {
+            let (made, text) = (vm.new_table()?, vm.new_string(b"other")?);
+            vm.raw_set_field(made, b"size", Value::Number(9.0))?;
+            vm.raw_set_field(made, b"name", text)?;
+            vm.results(&[Value::Table(made)])
+        }),
+    };
+    world.lua.function("Other", given).expect("a function")
+}
+
+/// Where the host leaves the library's own loaders until the program ran, a function that it puts there later is another:
+/// also if a script took the library's away before that.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_function_of_the_host_in_place_of_the_librarys_is_called_as_what_it_is_once_the_program_ran() {
+    let cases = [("require", "asks"), ("dofile", "runs")];
+    for ((global, way), between) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+        on_its_stack(limits(), || {
+            let world = &mut World::over("loaders", limits(), HASHES[0]);
+            let ways = world.exec(REPLACED, &[]).expect("the chunk runs")[0];
+            world.lua.pin(ways).expect("pinned");
+            let [of_global, of_argument] = ["global", "argument"].map(|from| format!("{from} {way}"));
+            assert_eq!(called(world, ways, &of_global, "nil"), "as told");
+            if between {
+                world.exec(("between", &format!("{global} = nil")), &[]).expect("it runs");
+            }
+            let other = another(world, false);
+            world.lua.set_global(global, other).expect("a global");
+            assert_eq!(called(world, ways, &of_global, "nil"), "not other9", "{global}, {between}");
+            assert_eq!(called(world, ways, &of_argument, global), "not other9", "{global}, {between}");
+        });
+    }
+}
+
+/// Before the program runs the host may change its mind in any way: what it took away again is not the function that it
+/// told of, whoever finds it elsewhere.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_function_that_the_host_took_away_again_is_none_that_it_told_of() {
+    for between in ["nothing", "a function of a script", "another function of the host"] {
+        with_loaders(|world| {
+            let own = world.lua.global("Folder").expect("a global");
+            world.lua.pin(own).expect("pinned");
+            let other = another(world, true);
+            world.lua.set_global("Folder", other).expect("a global");
+            world.lua.set_global("Other", other).expect("a global");
+            let between = match between {
+                "nothing" => Value::Nil,
+                "a function of a script" => world.lua.load("late", b"return 'late'").expect("a chunk"),
+                _ => another(world, true),
+            };
+            world.lua.set_global("Folder", between).expect("a global");
+            world.lua.set_global("Folder", own).expect("a global");
+            let ways = world.exec(REPLACED, &[]).expect("the chunk runs")[0];
+            world.lua.pin(ways).expect("pinned");
+            assert_eq!(called(world, ways, "argument where", "Other"), "not other5");
+            assert_eq!(called(world, ways, "argument where", "Folder"), "as told");
+            assert_eq!(called(world, ways, "global where", "nil"), "as told");
+        });
+    }
+}
+
+/// The same function may be there by two names: what becomes of one is nothing to the other.
 #[cfg(feature = "open")]
 #[test]
-fn a_function_that_the_host_sets_after_some_code_ran_is_the_one_it_gave() {
+fn a_function_that_the_host_has_by_two_names_is_the_one_it_told_of_as_long_as_one_is_left() {
+    with_loaders(|world| {
+        let own = world.lua.global("Folder").expect("a global");
+        world.lua.set_global("Where", own).expect("a global");
+        for _ in 0..2 {
+            let other = another(world, true);
+            world.lua.set_global("Folder", other).expect("a global");
+        }
+        world.lua.set_global("Folder", own).expect("a global");
+        world.lua.set_global("Folder", Value::Nil).expect("a global");
+        let given = "return function(own) return own() == 'scripts' end";
+        let same = world.exec(("same", given), &[]).expect("it runs")[0];
+        world.lua.set_global("Same", same).expect("a global");
+        assert_eq!(world.exec(("asks", "return Same(Where)"), &[]), Ok(vec![Value::Boolean(true)]));
+        world.lua.explain(true);
+        world.lua.set_global("Where", own).expect("a global");
+        assert_eq!(world.lua.explained(), [""; 0]);
+    });
+}
+
+/// The program's own code may run before any call: as a finalizer. From then on another function is a change as well.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_function_that_the_host_replaces_after_a_finalizer_ran_is_called_as_what_it_is() {
+    with_loaders(|world| {
+        let finalizer = world.lua.load(REPLACED.0, REPLACED.1.as_bytes()).expect("the chunk");
+        {
+            let vm = &mut world.lua.vm();
+            let meta = vm.new_table().expect("a table");
+            vm.raw_set_field(meta, b"__gc", finalizer).expect("a finalizer");
+            vm.userdata((), Some(meta), 0).expect("userdata");
+        }
+        world.lua.collect().expect("collected");
+        let own = world.lua.global("Folder").expect("a global");
+        world.lua.pin(own).expect("pinned");
+        let other = another(world, true);
+        world.lua.set_global("Folder", other).expect("a global");
+        let given = "local given = Rest() return given['argument where'](...)";
+        let given = [other, own].map(|function| {
+            world.lua.pin(function).expect("pinned");
+            let text = world.exec(("after", given), &[function]).expect("it runs")[0];
+            world.text(text)
+        });
+        assert_eq!(given, ["not other5", "as told"]);
+    });
+}
+
+/// What the host could not store for want of memory is nothing that it told of.
+#[cfg(feature = "open")]
+#[test]
+fn a_function_that_the_host_failed_to_store_is_none_that_it_told_of() {
+    let limits = limits().with_memory(4 << 20);
+    on_its_stack(limits, || {
+        let mut lua = interpreter(limits, Keys { hash: HASHES[0], random: 7 }, "loaders");
+        let other: HostFunction = Arc::new(|vm, _| vm.new_string(b"other").and_then(|text| vm.results(&[text])));
+        let other = lua.function("Other", other).expect("a function");
+        lua.pin(other).expect("pinned");
+        // There is room for the name then, and not for all that is known of the program, which the first store asks for.
+        // What is alive may go a quarter beyond the limit until the next collection.
+        let mut texts = Vec::new();
+        while lua.memory() + (2 << 10) < 5 << 20 {
+            let text = lua.string(format!("{:1000}", texts.len()).as_bytes()).expect("a string");
+            lua.pin(text).expect("pinned");
+            texts.push(text);
+        }
+        assert!(lua.set_global("Folder", other).is_err(), "there was room for it");
+        assert_eq!(lua.global("Folder"), Ok(Value::Nil));
+        for text in texts {
+            lua.unpin(text).expect("unpinned");
+        }
+        lua.collect().expect("collected");
+        let world = &mut World::of(lua);
+        world.lua.set_global("Other", other).expect("a global");
+        open_loaders(&mut world.lua, true).expect("the loaders");
+        let ways = world.exec(REPLACED, &[]).expect("the chunk runs")[0];
+        world.lua.pin(ways).expect("pinned");
+        assert_eq!(called(world, ways, "argument where", "Other"), "not other5");
+        assert_eq!(called(world, ways, "argument where", "Folder"), "as told");
+    });
+}
+
+/// Some code may run before the host has all of its functions. That may have met others there, so that those which come
+/// then are none that the host told of, and what was compiled for these is not what runs.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn functions_that_the_host_sets_after_some_code_ran_are_called_as_what_they_are() {
     on_its_stack(limits(), || {
         let world = &mut World::over("loaders", limits(), HASHES[0]);
-        world.exec(("early", "return Folder()"), &[]).expect("it runs");
+        world.exec(("early", "return Folder"), &[]).expect("it runs");
         open_loaders(&mut world.lua, true).expect("the loaders");
-        world.lua.explain(true);
-        world.exec(REPLACED, &[]).expect("the chunk runs");
-        assert_eq!(world.lua.explained(), [""; 0]);
+        let ways = world.exec(REPLACED, &[]).expect("the chunk runs")[0];
+        world.lua.pin(ways).expect("pinned");
+        assert_eq!(called(world, ways, "global where", "nil"), "as told");
+        let other = another(world, true);
+        world.lua.set_global("Folder", other).expect("a global");
+        for way in ["global where", "argument where"] {
+            assert_eq!(called(world, ways, way, "Folder"), "not other5", "{way}");
+        }
     });
 }
 

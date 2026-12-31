@@ -1012,6 +1012,7 @@ impl Vm {
         }
         self.x.condemned.pop_front();
         if !gone {
+            self.x.began = true;
             self.with_c(|vm| vm.native_invoke(finalizer, &[user]))?;
         }
         Ok(true)

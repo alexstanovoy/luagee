@@ -786,7 +786,8 @@ pub struct Cold {
     account: memory::Account,
     /// What is true of the program's places, once strangers stored something; whether some of it is true no more.
     watch: Option<Box<facts::Watch>>,
-    pub(crate) promises: facts::Promises,
+    /// Some code ran, be it the program's or loaded.
+    pub(crate) began: bool,
     /// Per-table exact insertion order for open-mode slotted tables whose order diverged from a canonical prefix.
     orders: facts::Orders,
     /// Reusable ephemeron waitlist kept across collections and released by `give_back`.
@@ -1000,7 +1001,7 @@ impl Vm {
             stress: false,
             account: memory::Account::default(),
             watch: None,
-            promises: facts::Promises::default(),
+            began: false,
             orders: facts::Orders::default(),
             waitlist: gc::EphemeronWaitlist::default(),
             broken: false,
