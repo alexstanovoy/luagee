@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::map::HashMap;
-use super::ty::{BUILTIN, FUNC, FUNCTION, HOST, Obj, TABLE, Ty};
+use super::ty::{BUILTIN, FUNCTION, HOST, Obj};
 
 /// Tables, functions, the library's and the host's: the highest bits of an object tell which of them it is.
 const KINDS: usize = 4;
@@ -129,7 +129,15 @@ impl Set {
         self.0.tables.iter().chain(self.0.functions.iter())
     }
 
-    fn functions_from(&self, least: Obj) -> impl Iterator<Item = Obj> + '_ {
+    pub fn has_tables(&self) -> bool {
+        self.0.tables.count > 0
+    }
+
+    pub fn has_functions(&self) -> bool {
+        self.0.functions.count > 0
+    }
+
+    pub(super) fn functions_from(&self, least: Obj) -> impl Iterator<Item = Obj> + '_ {
         self.0.functions.iter_from(least)
     }
 
@@ -158,7 +166,7 @@ impl Set {
         self.0.tables.list()
     }
 
-    /// Its functions as a list, which is kept: [`Ty::each_function`] needs none.
+    /// Its functions as a list, which is kept: [`super::ty::Ty::each_function`] needs none.
     pub fn functions(&self) -> &[Obj] {
         self.0.functions.list()
     }
@@ -517,69 +525,11 @@ impl Bitmap {
     }
 }
 
-/// What the analysis asks of types that large sets are in. The slices that [`Ty::functions`] and its like give of a
-/// bitmap must be made first, and are kept.
-impl Ty {
-    /// A type whose only values are the members of a set.
-    pub fn of_set(set: Option<Set>) -> Ty {
-        let Some(set) = set else {
-            return Ty::BOTTOM;
-        };
-        let tag = |half: &Group, tag| if half.count == 0 { 0 } else { tag };
-        Ty {
-            tags: tag(&set.0.tables, TABLE) | tag(&set.0.functions, FUNC),
-            objs: Some(set),
-            ..Ty::BOTTOM
-        }
-    }
-
-    pub fn count_objects(&self) -> usize {
-        self.objs.as_ref().map_or(0, Set::len)
-    }
-
-    /// [`Ty::single`] for a type that is likely to have many objects.
-    pub fn sole(&self) -> Option<Obj> {
-        if self.count_objects() == 1 {
-            self.single()
-        } else {
-            None
-        }
-    }
-
-    pub fn each_object(&self) -> impl Iterator<Item = Obj> + '_ {
-        self.objs.iter().flat_map(Set::iter)
-    }
-
-    /// Its functions in order.
-    pub fn each_function(&self) -> impl Iterator<Item = Obj> + '_ {
-        self.functions_from(FUNCTION)
-    }
-
-    /// Library and host functions (`>= BUILTIN`).
-    pub fn each_builtin(&self) -> impl Iterator<Item = Obj> + '_ {
-        self.functions_from(BUILTIN)
-    }
-
-    /// Host functions alone.
-    pub fn each_of_host(&self) -> impl Iterator<Item = Obj> + '_ {
-        self.functions_from(HOST)
-    }
-
-    fn functions_from(&self, least: Obj) -> impl Iterator<Item = Obj> + '_ {
-        self.objs
-            .iter()
-            .flat_map(move |set| set.functions_from(least))
-    }
-
-    pub fn has_function(&self, o: Obj) -> bool {
-        o >= FUNCTION && self.objs.as_ref().is_some_and(|set| set.contains(o))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
+    use super::super::ty::Ty;
     use super::*;
 
     /// Numbers that look random and are the same in every run.
