@@ -483,7 +483,7 @@ impl Vm {
         if self.debt > 0 {
             self.collect_unless_hosting(live, true)?;
         }
-        let waits = self.is_watching() && !self.x.condemned.is_empty();
+        let waits = !self.x.condemned.is_empty();
         if waits && self.x.hosting == 0 && self.x.finalizing == 0 {
             self.run_finalizers(live, true)?;
         }

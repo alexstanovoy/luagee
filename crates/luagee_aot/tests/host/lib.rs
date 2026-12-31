@@ -39,6 +39,7 @@ scripts!(
     DEEP "deep",
     ENDS "ends",
     GREETING "greeting",
+    HOARDING "hoarding",
     HOOKS "hooks",
     LISTED "listed",
     LOADS "loads",
@@ -2367,6 +2368,52 @@ fn runs_as_compiled(world: &mut World, function: Value, arg: f64) -> bool {
     let before = held(world);
     assert_eq!(world.lua.call(function, &[Value::Number(arg)]), Ok(vec![Value::Number(arg + 1.0)]));
     held(world) == before
+}
+
+/// A program runs out of memory and leaves an object whose finalizer calls a function of the host. Then the host loads
+/// something, which takes a collection and spends no fuel: so none of the program's code runs. What the next call gives is
+/// returned, and how often the finalizer had run after that and after one more.
+fn calls_after_a_load_that_collected(finalizer: fn(&mut Vm) -> Result<usize, LuaError>) -> (Result<Vec<Value>, Error>, [usize; 2]) {
+    let limits = limits().with_memory(4 << 20).with_fuel_per_call(1 << 30).with_fuel_per_tick(1 << 32);
+    let mut found = (Ok(Vec::new()), [0; 2]);
+    on_its_stack(limits, || {
+        let world = &mut World::open(limits, HASHES[0]);
+        let ran = Arc::new(Mutex::new(0));
+        let count = ran.clone();
+        let make: HostFunction = Arc::new(move |vm, _| {
+            *count.lock().expect("the count") += 1;
+            finalizer(vm)
+        });
+        let make = world.lua.function("Make", make).expect("a function");
+        world.lua.set_global("Make", make).expect("a global");
+        assert_eq!(world.exec(HOARDING, &[]), Err(Error::Limit(Limit::Memory)));
+        let deep = world.lua.load(DEEP.0, DEEP.1.as_bytes()).expect("a chunk");
+        world.lua.pin(deep).expect("pinned");
+        let ran = || *ran.lock().expect("the count");
+        assert_eq!(ran(), 0, "it ran while the host loaded something");
+        found.0 = world.lua.call(deep, &[Value::Number(1.0)]);
+        found.1[0] = ran();
+        world.lua.call(deep, &[Value::Number(1.0)]).expect("nothing is in the way of this one");
+        found.1[1] = ran();
+    });
+    found
+}
+
+#[test]
+fn a_finalizer_waits_while_the_host_loads_something_and_runs_in_the_next_call() {
+    let found = calls_after_a_load_that_collected(|_| Ok(0));
+    assert_eq!(found, (Ok(vec![Value::Boolean(true), Value::Number(1.0)]), [1, 1]));
+}
+
+#[cfg(feature = "counts")]
+#[test]
+fn a_finalizer_that_never_ends_takes_the_fuel_of_the_call_after_a_load() {
+    let found = calls_after_a_load_that_collected(|vm| {
+        loop {
+            vm.charge_fuel(1 << 20)?;
+        }
+    });
+    assert_eq!(found, (Err(Error::Limit(Limit::FuelPerCall)), [1, 1]));
 }
 
 /// Runs a test with the program that asks for the calls under way.

@@ -1204,9 +1204,10 @@ impl Lua {
     pub fn load(&mut self, chunk: &str, source: &[u8]) -> Result<Value, Error> {
         self.ensure_active()?;
         if self.vm.is_over() {
+            // Finalizers are the program's code. They wait for a call, which has a budget.
             self.gives(|vm| {
-                let tidied = vm.vm.tidy_between_calls(&[]);
-                vm.spent(tidied)
+                let collected = vm.vm.collect_without_finalizers(&[]);
+                vm.spent(collected)
             })?;
         }
         if chunk.len().saturating_add(1) > self.limits.string_length {
