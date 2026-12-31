@@ -405,16 +405,62 @@ fn has_part_that_asks(code: &str) -> bool {
     })
 }
 
+/// The cases of one file.
+fn cases_of(file: &str) -> Vec<Program> {
+    let folder = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/changed"));
+    split(&Program::read(&folder.join(file)))
+}
+
+/// Every case prints what it does on the interpreter and spends as much, wherever and however often it is left. What a
+/// collection costs that the program asks for is each engine's own.
+fn check_to_the_unit(name: &str, cases: &[Program], options: &Options) {
+    let batch = Batch::build(name, cases, options);
+    let settings = [
+        PLAIN,
+        SEEDS[1],
+        STRESS,
+        &[("LUAGEE_AOT_LEAVE", "1")],
+        &[("LUAGEE_AOT_LEAVE", "2")],
+    ];
+    let wrong = support::each(cases, |case| {
+        let (expected, spent) = case.interpret_counting();
+        let counts = !support::source_observes_gc(&case.text);
+        let differs = |setting: &&[(&str, &str)]| {
+            let (ended, units) = batch.run_counting(case, setting);
+            let what = expected.difference(&ended);
+            let what = what.or_else(|| {
+                (counts && units != spent).then(|| format!("{units} units were spent, not {spent}"))
+            })?;
+            Some(format!("{name}, {} {setting:?}: {what}", case.name))
+        };
+        settings.iter().filter_map(differs).collect::<Vec<_>>()
+    });
+    assert_eq!(wrong.concat(), Vec::<String>::new());
+}
+
+/// What was found when a function was last called through its value holds until something it goes by changes, and never
+/// longer: its globals, its facts, and what it is given.
+#[test]
+fn functions_called_through_their_values_notice_what_changed_since_the_last_call() {
+    let cases = cases_of("warmed.lua");
+    for (name, trace) in [("changed_warmed", false), ("changed_warmed_traced", true)] {
+        let options = Options {
+            fuel: true,
+            trace,
+            ..Options::default()
+        };
+        // One result comes in a register, several on the stack.
+        let code = cases[0].translate(&options).expect("compiles");
+        assert!(code.contains("vm.quick_at(") && code.contains("vm.call_at("));
+        check_to_the_unit(name, &cases, &options);
+    }
+}
+
 /// The cases in which facts break one after another, with functions as long as they are and in many parts: every call
 /// under way finds out in time, spends what the interpreter does, and those that go by none of it stay compiled.
 #[test]
 fn calls_under_way_notice_each_of_many_changes_in_whole_and_split_functions() {
-    let file = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/changed/marks.lua"
-    ));
-    let cases = split(&Program::read(file));
-    let expected: Vec<_> = cases.iter().map(Program::interpret_counting).collect();
+    let cases = cases_of("marks.lua");
     for (name, longest) in [("changed_marks", None), ("changed_marks_split", Some(400))] {
         let options = Options {
             fuel: true,
@@ -426,14 +472,7 @@ fn calls_under_way_notice_each_of_many_changes_in_whole_and_split_functions() {
             .iter()
             .any(|case| has_part_that_asks(&case.translate(&options).expect("compiles")));
         assert_eq!(asks_in_parts, longest.is_some());
-        let batch = Batch::build(name, &cases, &options);
-        for (case, (ended, spent)) in cases.iter().zip(&expected) {
-            for settings in [PLAIN, SEEDS[1], STRESS, &[("LUAGEE_AOT_LEAVE", "2")]] {
-                let (other, units) = batch.run_counting(case, settings);
-                assert_eq!(ended.difference(&other), None, "{name} {}", case.name);
-                assert_eq!(units, *spent, "{name} {} {settings:?}", case.name);
-            }
-        }
+        check_to_the_unit(name, &cases, &options);
     }
 }
 

@@ -1267,6 +1267,15 @@ impl Watch {
             + of(&self.params)
     }
 
+    /// Whether a function may be given anything, and any number of that.
+    fn takes_anything(&self, facts: &FunctionFacts) -> bool {
+        let allows_anything = |kind: u32| self.kinds[kind as usize].allows_anything();
+        let extra = usize::from(facts.flags) & VARARG == 0
+            || facts.extra_min == 0 && facts.extra_end == 0 && allows_anything(facts.extra);
+        let mut params = facts.params.of(&self.params).iter();
+        extra && params.all(|kind| allows_anything(*kind))
+    }
+
     fn fields(&self, class: usize) -> &[Field] {
         self.classes[class].fields.of(&self.fields)
     }
@@ -1387,6 +1396,14 @@ impl Watch {
 }
 
 impl Kind {
+    /// Whether there is no value it does not allow.
+    fn allows_anything(&self) -> bool {
+        const TAGS: usize = ANY_TABLE - 1;
+        const ALL: usize =
+            TAGS | ANY_TABLE | ANY_FUNCTION | FRACTIONS | NEGATIVE_ZERO | NOT_A_NUMBER;
+        self.allows as usize & (ALL | BOUNDED | LISTED | BEGINNING) == ALL
+    }
+
     fn describe(&self, watch: &Watch) -> Vec<Known> {
         let has = |tag: usize| self.allows as usize & tag != 0;
         let mut known = Vec::new();
@@ -2114,7 +2131,7 @@ impl Vm {
     /// more, and is given what the compiler reckoned with. `waits`: a coroutine may be suspended in it.
     pub(super) fn way(&mut self, f: Value, a: Args, waits: bool) -> R<Way> {
         let proto = self.funcs[f.at()].proto;
-        if proto >= super::dynamic::LOADED {
+        if proto >= super::dynamic::LOADED || self.is_vetted(f, self.values(a), waits) {
             return Ok(Way::Compiled);
         }
         // The library may be called before what it calls.
@@ -2123,6 +2140,35 @@ impl Vm {
             self.x.vouched = 0;
         }
         self.watching(|vm, watch| vm.way_of(watch, f, a, (vouched, waits)))
+    }
+
+    /// Whether a call runs as compiled by what was found at an earlier one of the same function. Its globals are looked at
+    /// each time, since there is more than one way to replace them.
+    #[inline]
+    pub(super) fn is_vetted(&self, f: Value, given: &[Value], waits: bool) -> bool {
+        let func = &self.funcs[f.at()];
+        func.vetted == self.x.marks
+            && func.env == GLOBALS.at() as u32
+            && !(waits && func.waits)
+            && self.x.trace.xpcall_depth == 0
+            && (func.takes_anything || self.takes_given(func.proto, given))
+    }
+
+    fn takes_given(&self, proto: u32, given: &[Value]) -> bool {
+        let watch = self.x.watch.as_deref();
+        watch.is_some_and(|watch| self.takes(watch, &watch.functions[proto as usize], given))
+    }
+
+    /// Notes for later calls that a function runs as compiled, as long as it is given what fits.
+    fn vet(&mut self, watch: &Watch, f: Value) {
+        let func = &mut self.funcs[f.at()];
+        if func.env != GLOBALS.at() as u32 {
+            return;
+        }
+        let facts = &watch.functions[func.proto as usize];
+        func.takes_anything = watch.takes_anything(facts);
+        func.waits = usize::from(facts.flags) & WAITS != 0;
+        func.vetted = self.x.marks;
     }
 
     /// `vouched`: it is the one call there is of a function that runs once.
@@ -2155,6 +2201,9 @@ impl Vm {
             self.lose_order(watch);
             return Way::Evaluated;
         }
+        if !once {
+            self.vet(watch, f);
+        }
         match waits && may_wait {
             true => Way::Evaluated,
             false => Way::Compiled,
@@ -2167,17 +2216,26 @@ impl Vm {
         if !compiled || facts.unsound || !self.is_ordinary(watch, f) {
             return false;
         }
+        self.takes(watch, facts, self.values(a))
+    }
+
+    /// Whether a function is given what the compiler reckoned with.
+    fn takes(&self, watch: &Watch, facts: &FunctionFacts, given: &[Value]) -> bool {
         let params = facts.params.of(&watch.params);
-        let count = params.len();
-        let mut params = params.iter().enumerate();
-        if !params.all(|(i, kind)| self.fits(watch, *kind, self.arg(a, i))) {
+        let of = |i: usize| given.get(i).copied().unwrap_or(NIL);
+        let mut kinds = params.iter().enumerate();
+        if !kinds.all(|(i, kind)| self.fits(watch, *kind, of(i))) {
             return false;
         }
-        let extra = a.n.saturating_sub(count);
-        let known = extra >= facts.extra_min as usize
-            && (facts.extra_end == 0 || extra < facts.extra_end as usize)
-            && (count..count + extra).all(|i| self.fits(watch, facts.extra, self.arg(a, i)));
-        usize::from(facts.flags) & VARARG == 0 || known
+        if usize::from(facts.flags) & VARARG == 0 {
+            return true;
+        }
+        let extra = given.get(params.len()..).unwrap_or_default();
+        extra.len() >= facts.extra_min as usize
+            && (facts.extra_end == 0 || extra.len() < facts.extra_end as usize)
+            && extra
+                .iter()
+                .all(|value| self.fits(watch, facts.extra, *value))
     }
 
     /// Whether a finalizer may run in the middle of compiled code: that reckons with those the program has by itself, as
@@ -3073,6 +3131,92 @@ mod tests {
         for epoch in [&mut begun_since, &mut outer, &mut waiting] {
             assert!(vm.leaves(0, epoch));
         }
+    }
+
+    #[test]
+    fn a_function_is_vetted_until_a_mark_or_other_globals_and_only_for_what_fits() {
+        let mut vm = two_functions();
+        let f = vm.new_func(super::super::Func::new(
+            super::super::call::unset,
+            super::super::spill,
+            0,
+        ));
+        let mut watch = vm.x.watch.take().expect("the facts were read");
+        watch.kinds = vec![Kind {
+            allows: HAS_NUMBER as u32,
+            low: 0.0,
+            high: 9.0,
+            ..Kind::default()
+        }];
+        watch.params = vec![0];
+        watch.functions[0].params = Range { from: 0, to: 1 };
+        vm.vet(&watch, f);
+        vm.x.watch = Some(watch);
+
+        let (fits, other) = ([Value::int(5), TRUE], [Value::int(10)]);
+        assert!(vm.is_vetted(f, &fits, true));
+        assert!(!vm.is_vetted(f, &other, true));
+        assert!(!vm.is_vetted(f, &[], true));
+
+        let env = vm.new_table(0);
+        vm.funcs[f.at()].env = env.at() as u32;
+        assert!(!vm.is_vetted(f, &fits, false), "it has other globals");
+        vm.funcs[f.at()].env = GLOBALS.at() as u32;
+        assert!(vm.is_vetted(f, &fits, false));
+
+        vm.x.trace.xpcall_depth = 1;
+        assert!(!vm.is_vetted(f, &fits, false), "its calls are asked for");
+        vm.x.trace.xpcall_depth = 0;
+        break_place_of(&mut vm, 2);
+        assert!(!vm.is_vetted(f, &fits, false), "who knows what was marked");
+    }
+
+    #[test]
+    fn a_function_whose_compiled_code_cannot_wait_is_vetted_only_where_it_need_not() {
+        let mut vm = two_functions();
+        let mut watch = vm.x.watch.take().expect("the facts were read");
+        watch.functions[0].flags |= WAITS as u16;
+        let f = vm.new_func(super::super::Func::new(
+            super::super::call::unset,
+            super::super::spill,
+            0,
+        ));
+        vm.vet(&watch, f);
+        vm.x.watch = Some(watch);
+        assert!(vm.is_vetted(f, &[], false));
+        assert!(!vm.is_vetted(f, &[], true));
+    }
+
+    #[test]
+    fn a_function_with_other_globals_is_never_vetted() {
+        let mut vm = two_functions();
+        let watch = vm.x.watch.take().expect("the facts were read");
+        let mut func = super::super::Func::new(super::super::call::unset, super::super::spill, 0);
+        func.env = vm.new_table(0).at() as u32;
+        let f = vm.new_func(func);
+        vm.vet(&watch, f);
+        vm.x.watch = Some(watch);
+        vm.funcs[f.at()].env = GLOBALS.at() as u32;
+        assert!(!vm.is_vetted(f, &[], false));
+    }
+
+    #[test]
+    fn a_kind_allows_anything_only_if_nothing_is_left_out() {
+        let all = (BOUNDED - 1) as u32;
+        let allows = |allows: u32| {
+            let kind = Kind {
+                allows,
+                ..Kind::default()
+            };
+            kind.allows_anything()
+        };
+        assert!(allows(all));
+        assert!((0..14).all(|bit| !allows(all & !(1 << bit))));
+        assert!(
+            [BOUNDED, LISTED, BEGINNING]
+                .iter()
+                .all(|limit| !allows(all | *limit as u32))
+        );
     }
 
     #[test]

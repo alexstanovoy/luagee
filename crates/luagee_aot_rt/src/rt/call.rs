@@ -108,8 +108,12 @@ impl Vm {
 
     #[inline(never)]
     fn call_watched(&mut self, f: Value, a: Args) -> R<usize> {
-        self.top = a.base;
-        let (f, a) = self.callable(f, a)?;
+        let (f, a) = if f.is_func() {
+            (f, a)
+        } else {
+            self.top = a.base;
+            self.callable(f, a)?
+        };
         self.top = a.base + a.n;
         let trust = std::mem::take(&mut self.x.trust);
         self.x.maker = std::mem::take(&mut self.x.told);
@@ -134,15 +138,33 @@ impl Vm {
     /// The same for anybody.
     #[inline]
     pub fn quick_any(&mut self, f: Value, x: Value, y: Value, z: Value, n: u32) -> R<Value> {
-        if !self.is_watching() {
-            return self.quick(f, x, y, z, n);
+        if self.is_watching() {
+            self.quick_watched(f, x, y, z, n)
+        } else {
+            self.quick(f, x, y, z, n)
         }
-        let a = Args {
-            n: n as usize,
-            ..self.args(&[x, y, z])?
-        };
-        let n = self.call_watched(f, a)?;
-        Ok(self.result(a, n))
+    }
+
+    /// A function that need not be looked at again gets its arguments in registers, any other on the stack.
+    #[inline(never)]
+    fn quick_watched(&mut self, f: Value, x: Value, y: Value, z: Value, n: u32) -> R<Value> {
+        let given = [x, y, z];
+        let is_vetted = given
+            .get(..n as usize)
+            .is_some_and(|given| f.is_func() && self.is_vetted(f, given, false));
+        if !is_vetted {
+            let a = Args {
+                n: n as usize,
+                ..self.args(&given)?
+            };
+            let n = self.call_watched(f, a)?;
+            return Ok(self.result(a, n));
+        }
+        let (top, trust) = (self.top, std::mem::take(&mut self.x.trust));
+        self.x.maker = std::mem::take(&mut self.x.told);
+        let given = self.quick(f, x, y, z, n);
+        (self.top, self.x.trust) = (top, trust);
+        given
     }
 
     #[cold]

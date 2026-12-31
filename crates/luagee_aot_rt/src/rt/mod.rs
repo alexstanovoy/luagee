@@ -181,6 +181,14 @@ pub struct Func {
     /// It was made by code of the program that is to run once and ran again: it captured other variables than the ones
     /// compiled code uses, and never runs as compiled. Or it is one of the library's, and not the program made it.
     pub fresh: bool,
+    /// The count of marks when a call of it was last found to run as compiled, for one that has the program's globals and
+    /// may run any number of times; 0 before that. What was found stays true until the next mark, but for its globals
+    /// and what it is given.
+    vetted: u32,
+    /// Found at the same time: whatever it is given is what the compiler reckoned with; and a coroutine may have to wait
+    /// in it, which its compiled code cannot.
+    takes_anything: bool,
+    waits: bool,
 }
 
 /// In a table's `layout`: it has no slots, and the number only tells which class of tables it is one of.
@@ -1836,6 +1844,9 @@ impl Func {
             env: GLOBALS.at() as u32,
             mark: 0,
             fresh: false,
+            vetted: 0,
+            takes_anything: false,
+            waits: false,
         }
     }
 
