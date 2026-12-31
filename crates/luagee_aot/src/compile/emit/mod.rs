@@ -2560,6 +2560,47 @@ impl Emit<'_, '_> {
         )
     }
 
+    /// A chunk a host or loaded code asks for by a name, as the runtime is told of it.
+    fn chunk(&self, f: FuncId, name: &str) -> String {
+        let own_chunk = &self.flow.hir.chunks[self.flow.hir.funcs[f].chunk];
+        let text = own_chunk.digest;
+        let compile_fuel = own_chunk.compile_fuel;
+        let mut limits_code = String::new();
+        for event in &own_chunk.limits {
+            match *event {
+                luagee_syntax::LimitEvent::StringLen { len, line } => {
+                    write!(
+                        limits_code,
+                        "ChunkLimit::StringLen {{ len: {len}, line: {line} }}, "
+                    )
+                    .ok();
+                }
+                luagee_syntax::LimitEvent::SyntaxDepth { depth, line } => {
+                    write!(
+                        limits_code,
+                        "ChunkLimit::SyntaxDepth {{ depth: {depth}, line: {line} }}, "
+                    )
+                    .ok();
+                }
+                luagee_syntax::LimitEvent::Upvalues {
+                    count,
+                    line,
+                    defined,
+                } => {
+                    write!(
+                        limits_code,
+                        "ChunkLimit::Upvalues {{ count: {count}, line: {line}, defined: {defined} }}, "
+                    )
+                    .ok();
+                }
+            }
+        }
+        let entries = self.entries(f).replacen(", ", ", quick: ", 1);
+        format!(
+            "Chunk {{ name: {name:?}, text: {text:?}, entry: {entries}, proto: {f}, compile_fuel: {compile_fuel}, limits: &[{limits_code}] }},\n"
+        )
+    }
+
     fn print_program(&mut self, functions: &str, frames: &HashMap<FuncId, u32>) -> String {
         let (flow, plan) = (self.flow, self.plan);
         let mut out = String::from(
@@ -2585,57 +2626,18 @@ impl Emit<'_, '_> {
                 writeln!(start, "vm.s[{slot}] = Value({:#x});", value.0).ok();
             }
         }
-        let chunk = |f: FuncId, name: &str| {
-            let own_chunk = &flow.hir.chunks[flow.hir.funcs[f].chunk];
-            let text = own_chunk.fingerprint;
-            let compile_fuel = own_chunk.compile_fuel;
-            let mut limits_code = String::new();
-            for event in &own_chunk.limits {
-                match *event {
-                    luagee_syntax::LimitEvent::StringLen { len, line } => {
-                        write!(
-                            limits_code,
-                            "ChunkLimit::StringLen {{ len: {len}, line: {line} }}, "
-                        )
-                        .ok();
-                    }
-                    luagee_syntax::LimitEvent::SyntaxDepth { depth, line } => {
-                        write!(
-                            limits_code,
-                            "ChunkLimit::SyntaxDepth {{ depth: {depth}, line: {line} }}, "
-                        )
-                        .ok();
-                    }
-                    luagee_syntax::LimitEvent::Upvalues {
-                        count,
-                        line,
-                        defined,
-                    } => {
-                        write!(
-                            limits_code,
-                            "ChunkLimit::Upvalues {{ count: {count}, line: {line}, defined: {defined} }}, "
-                        )
-                        .ok();
-                    }
-                }
-            }
-            let entries = self.entries(f).replacen(", ", ", quick: ", 1);
-            format!(
-                "Chunk {{ name: {name:?}, text: {text:#x}, entry: {entries}, proto: {f}, compile_fuel: {compile_fuel}, limits: &[{limits_code}] }},\n"
-            )
-        };
         let shown = |f: FuncId| &flow.hir.chunks[flow.hir.funcs[f].chunk].shown;
         let chunks: String = flow
             .loadable()
             .into_iter()
-            .map(|f| chunk(f, shown(f)))
+            .map(|f| self.chunk(f, shown(f)))
             .collect();
         // Loaded code finds what was compiled with the program before it looks for a source.
         let files = flow.files.values().flatten().filter(|_| flow.loads_more());
         let files: BTreeSet<(&Name, FuncId)> = files.map(|(name, f)| (name, *f)).collect();
         let files: String = files
             .into_iter()
-            .map(|(name, f)| chunk(f, &String::from_utf8_lossy(name)))
+            .map(|(name, f)| self.chunk(f, &String::from_utf8_lossy(name)))
             .collect();
         let loading = match flow.loads_more() {
             true => "Some(&LOADING)",

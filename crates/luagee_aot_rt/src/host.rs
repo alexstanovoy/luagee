@@ -1165,113 +1165,107 @@ impl Lua {
         if chunk.len().saturating_add(1) > self.limits.string_length {
             return Err(runtime("string length overflow"));
         }
-        let text = rt::fingerprint(source);
         let program = self.vm.x.program;
-        if let Some(found) = program
-            .chunks
-            .iter()
-            .find(|c| c.text == text && c.name == chunk)
-        {
-            let saved_scripts = self.vm.x.loads.scripts_loaded;
-            let saved_modules = self.vm.x.loads.modules_loaded;
-            let next_scripts = match luagee_core::base::precheck_source(
-                source,
-                chunk,
-                &self.limits,
-                saved_scripts,
-                saved_modules,
-            ) {
-                Ok(next) => next,
-                Err(luagee_core::base::SourcePrecheckError::Bytecode(message)) => {
-                    return Err(Error::Syntax {
-                        chunk: chunk.to_owned(),
-                        line: 0,
-                        message,
-                    });
-                }
-                Err(luagee_core::base::SourcePrecheckError::Limit(limit)) => {
-                    return Err(Error::Limit(limit));
-                }
-            };
-            self.vm.x.loads.scripts_loaded = next_scripts;
-            self.vm.x.loads.modules_loaded = saved_modules + 1;
-
-            for event in found.limits {
-                match *event {
-                    rt::ChunkLimit::StringLen { len, line } if len > self.limits.string_length => {
-                        return Err(Error::Syntax {
-                            chunk: chunk.to_owned(),
-                            line,
-                            message: format!("{chunk}:{line}: string too long"),
-                        });
-                    }
-                    rt::ChunkLimit::SyntaxDepth { depth, line }
-                        if depth > self.limits.syntax_depth =>
-                    {
-                        return Err(Error::Syntax {
-                            chunk: chunk.to_owned(),
-                            line,
-                            message: format!("{chunk}:{line}: chunk has too many syntax levels"),
-                        });
-                    }
-                    rt::ChunkLimit::Upvalues {
-                        count,
-                        line,
-                        defined,
-                    } if count > self.limits.function_upvalues => {
-                        let max = self.limits.function_upvalues;
-                        let what = match defined {
-                            0 => format!("main function has more than {max} upvalues"),
-                            defined => {
-                                format!("function at line {defined} has more than {max} upvalues")
-                            }
-                        };
-                        return Err(Error::Syntax {
-                            chunk: chunk.to_owned(),
-                            line,
-                            message: format!("{chunk}:{line}: {what}"),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-
-            let mut function = Func::new(found.entry, found.quick, found.proto);
-            function.env = self.vm.environment().at() as u32;
-            return Ok(self.vm.new_func(function).into());
+        if let Some(found) = program.chunk(chunk, source) {
+            return self.load_compiled(found, source);
         }
         if let Some(loading) = program.loading {
-            let name = format!("@{chunk}");
-            let prev_floor = self.vm.ensure_host_stack_floor();
-            let loaded = {
-                let scope = FloorScope {
-                    vm: &mut self.vm,
-                    prev_floor,
-                };
-                if scope.vm.x.hosting == 0 {
-                    scope.vm.forget_error();
-                    scope.vm.fuel.fill(rt::ENDLESS);
-                }
-                let base = scope.vm.top;
-                let mut vm = Vm { vm: scope.vm, base };
-                vm.new_string(name.as_bytes()).and_then(|name| {
-                    let loaded = (loading.load)(vm.vm, source, name.into());
-                    vm.spent(loaded)
-                })
-            };
-            let loaded = loaded.map_err(|error| self.taken(error, Limit::FuelPerCall));
-            return match loaded? {
-                Ok(function) => Ok(function.into()),
-                Err(fault) => Err(Error::Syntax {
-                    chunk: chunk.to_owned(),
-                    line: fault.line,
-                    message: fault.message,
-                }),
-            };
+            return self.load_unknown(loading, chunk, source);
         }
         Err(runtime(&format!(
             "chunk {chunk:?} was not compiled ahead of time"
         )))
+    }
+
+    /// The function of a compiled chunk, unless the interpreter would not take its source under these limits.
+    fn load_compiled(&mut self, found: &rt::Chunk, source: &[u8]) -> Result<Value, Error> {
+        let loads = &mut self.vm.x.loads;
+        let modules = loads.modules_loaded;
+        let checked = luagee_core::base::precheck_source(
+            source,
+            found.name,
+            &self.limits,
+            loads.scripts_loaded,
+            modules,
+        );
+        loads.scripts_loaded = checked.map_err(|error| match error {
+            luagee_core::base::SourcePrecheckError::Bytecode(message) => Error::Syntax {
+                chunk: found.name.to_owned(),
+                line: 0,
+                message,
+            },
+            luagee_core::base::SourcePrecheckError::Limit(limit) => Error::Limit(limit),
+        })?;
+        loads.modules_loaded = modules + 1;
+        if let Some((line, what)) = found.limits.iter().find_map(|event| self.exceeded(*event)) {
+            return Err(Error::Syntax {
+                chunk: found.name.to_owned(),
+                line,
+                message: format!("{}:{line}: {what}", found.name),
+            });
+        }
+        let mut function = Func::new(found.entry, found.quick, found.proto);
+        function.env = self.vm.environment().at() as u32;
+        Ok(self.vm.new_func(function).into())
+    }
+
+    /// Where a compiled chunk goes past a limit on sources, and what the interpreter says of that.
+    fn exceeded(&self, event: rt::ChunkLimit) -> Option<(u32, String)> {
+        match event {
+            rt::ChunkLimit::StringLen { len, line } => {
+                (len > self.limits.string_length).then(|| (line, "string too long".to_owned()))
+            }
+            rt::ChunkLimit::SyntaxDepth { depth, line } => (depth > self.limits.syntax_depth)
+                .then(|| (line, "chunk has too many syntax levels".to_owned())),
+            rt::ChunkLimit::Upvalues {
+                count,
+                line,
+                defined,
+            } => {
+                let max = self.limits.function_upvalues;
+                let function = match defined {
+                    0 => "main function".to_owned(),
+                    defined => format!("function at line {defined}"),
+                };
+                (count > max).then(|| (line, format!("{function} has more than {max} upvalues")))
+            }
+        }
+    }
+
+    /// The function of a source that nobody compiled.
+    fn load_unknown(
+        &mut self,
+        loading: &rt::dynamic::Loading,
+        chunk: &str,
+        source: &[u8],
+    ) -> Result<Value, Error> {
+        let name = format!("@{chunk}");
+        let prev_floor = self.vm.ensure_host_stack_floor();
+        let loaded = {
+            let scope = FloorScope {
+                vm: &mut self.vm,
+                prev_floor,
+            };
+            if scope.vm.x.hosting == 0 {
+                scope.vm.forget_error();
+                scope.vm.fuel.fill(rt::ENDLESS);
+            }
+            let base = scope.vm.top;
+            let mut vm = Vm { vm: scope.vm, base };
+            vm.new_string(name.as_bytes()).and_then(|name| {
+                let loaded = (loading.load)(vm.vm, source, name.into());
+                vm.spent(loaded)
+            })
+        };
+        let loaded = loaded.map_err(|error| self.taken(error, Limit::FuelPerCall));
+        match loaded? {
+            Ok(function) => Ok(function.into()),
+            Err(fault) => Err(Error::Syntax {
+                chunk: chunk.to_owned(),
+                line: fault.line,
+                message: fault.message,
+            }),
+        }
     }
 
     /// From now on notes what loaded code or this host changes that the program was compiled to rely on, for

@@ -356,8 +356,8 @@ impl Stat {
 pub struct Chunk {
     pub source: Name,
     pub shown: String,
-    /// Tells its text from others'.
-    pub fingerprint: u64,
+    /// Tells its text from any other.
+    pub digest: crate::rt::Digest,
     /// Canonical load + parse fuel for compiling this source at runtime.
     pub compile_fuel: u64,
     /// Ordered compile-time limit frontier recorded by `luagee_syntax::parse_and_check`.
@@ -403,7 +403,7 @@ impl Hir {
         self.chunks.push(Chunk {
             source: name.into(),
             shown,
-            fingerprint: crate::rt::fingerprint(source),
+            digest: crate::rt::sha256(source),
             compile_fuel,
             limits: tree.limit_events,
         });

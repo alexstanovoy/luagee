@@ -30,6 +30,7 @@ macro_rules! scripts {
 }
 
 scripts!(
+    ALIKE "alike",
     ALONE "alone",
     ARGUMENTS "arguments",
     CALLBACKS "callbacks",
@@ -1018,6 +1019,30 @@ fn source_that_does_not_parse_is_told_as_the_interpreter_tells_it() {
     with(|world| {
         let error = world.lua.load("new", b"local x = = 1").expect_err("no Lua");
         assert!(error.to_string().ends_with("new:1: unexpected symbol near '='"), "{error}");
+    });
+}
+
+/// Whoever writes a source can give it the length and the 64-bit FNV-1a hash of one that was compiled.
+#[test]
+fn a_source_crafted_to_hash_like_a_compiled_one_is_not_taken_for_it() {
+    const CRAFTED: &str = "return \"replaced\" -- NfEA5gfOo0C\n";
+    let hash = |text: &str| {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        })
+    };
+    assert_eq!((CRAFTED.len(), hash(CRAFTED)), (ALIKE.1.len(), hash(ALIKE.1)));
+    with(|world| {
+        let given = world.exec(ALIKE, &[]).expect("the chunk runs");
+        assert_eq!(world.text(given[0]), "compiled");
+        let crafted = world.exec((ALIKE.0, CRAFTED), &[]);
+        if cfg!(any(feature = "interpreter", feature = "open")) {
+            assert_eq!(world.text(crafted.expect("the source runs")[0]), "replaced");
+        } else {
+            assert_eq!(message(crafted), "chunk \"alike\" was not compiled ahead of time");
+        }
+        let given = world.exec(ALIKE, &[]).expect("the chunk runs again");
+        assert_eq!(world.text(given[0]), "compiled");
     });
 }
 

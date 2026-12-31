@@ -7,6 +7,7 @@ pub mod async_rt;
 pub mod build;
 mod call;
 pub mod codec;
+mod digest;
 pub mod dynamic;
 mod error;
 mod explain;
@@ -31,6 +32,7 @@ mod trace;
 mod value;
 
 pub use call::{Args, Entry, Quick, spill};
+pub use digest::{Digest, sha256};
 pub use dynamic::OPEN;
 #[doc(hidden)]
 pub use error::named_operand;
@@ -241,8 +243,8 @@ pub enum ChunkLimit {
 #[derive(Debug)]
 pub struct Chunk {
     pub name: &'static str,
-    /// The [`fingerprint`] of its text.
-    pub text: u64,
+    /// The [`sha256`] of its text.
+    pub text: Digest,
     pub entry: Entry,
     pub quick: Quick,
     pub proto: u32,
@@ -262,13 +264,6 @@ pub struct Module {
     pub quick: Quick,
     pub proto: u32,
     pub compile_fuel: u64,
-}
-
-/// Tells the texts of a host's chunks apart (FNV-1a).
-pub fn fingerprint(text: &[u8]) -> u64 {
-    text.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
-    })
 }
 
 /// A compiled program, as its generated crate describes it.
@@ -324,6 +319,16 @@ pub struct Program {
     pub once: &'static [(u32, Entry, Quick, u32)],
     /// What it may take when it runs as a process, where nobody says otherwise. A host has limits of its own.
     pub limits: Limits,
+}
+
+impl Program {
+    /// The chunk that was compiled from this text under this name. Only a text whose name is known is worth a digest.
+    pub(crate) fn chunk(&self, name: &str, text: &[u8]) -> Option<&'static Chunk> {
+        let mut named = self.chunks.iter().filter(|c| c.name == name).peekable();
+        named.peek()?;
+        let text = sha256(text);
+        named.find(|c| c.text == text)
+    }
 }
 
 /// A userdata: a proxy, a string buffer, or a host's value.
