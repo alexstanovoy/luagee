@@ -51,6 +51,7 @@ scripts!(
     MIRROR "mirror",
     MODULES "modules",
     NAN "nan",
+    PASSING "passing",
     OBJECTS "objects",
     OUTPUT "output",
     PASSED "passed",
@@ -2395,6 +2396,58 @@ fn a_finalizer_that_collects_takes_nothing_the_host_is_given() {
     }
 }
 
+/// Functions give back all they are given, more than there was room for on the stack.
+#[test]
+fn functions_give_back_more_values_than_the_stack_had_room_for() {
+    for (count, units) in [(3_u32, 16_u64), (600, 541), (1500, 1325)] {
+        with(|world| {
+            let ways = world.exec(PASSING, &[]).expect("it runs");
+            assert_eq!(ways.len(), 3);
+            for way in &ways {
+                world.lua.pin(*way).expect("pinned");
+            }
+            let given: Vec<Value> = (1..=count).map(|i| Value::Number(i.into())).collect();
+            world.lua.begin_tick();
+            let before = world.lua.tick_fuel_left();
+            for way in ways {
+                assert_eq!(world.lua.call(way, &given), Ok(given.clone()), "{count}");
+            }
+            let spent = before - world.lua.tick_fuel_left();
+            assert_eq!(spent, if cfg!(feature = "counts") { units } else { 0 }, "units for {count}");
+        });
+    }
+}
+
+/// The same where memory is short: there is room for them all, or the call ends with that limit.
+#[test]
+fn functions_that_give_back_more_values_than_fit_end_with_the_limit_on_memory() {
+    let mut ended = [0; 2];
+    for kilobytes in (128..=512).step_by(16) {
+        let limits = limits().with_memory(kilobytes << 10);
+        on_its_stack(limits, || {
+            let world = &mut World::open(limits, HASHES[0]);
+            let Ok(ways) = world.exec(PASSING, &[]) else { return };
+            for way in &ways {
+                world.lua.pin(*way).expect("pinned");
+            }
+            let given: Vec<Value> = (1..=6000_u32).map(|i| Value::Number(i.into())).collect();
+            for way in ways {
+                match world.lua.call(way, &given) {
+                    Ok(values) => {
+                        assert_eq!(values, given);
+                        ended[0] += 1;
+                    }
+                    Err(error) => {
+                        assert_eq!(error, Error::Limit(Limit::Memory));
+                        ended[1] += 1;
+                    }
+                }
+            }
+        });
+    }
+    assert!(ended.iter().all(|count| *count > 0), "{ended:?}");
+}
+
 /// A finalizer that fails ends the call it runs in, and the others wait for the next. Which line it is said to fail at is
 /// each engine's own, as is where it runs.
 #[test]
@@ -2590,7 +2643,9 @@ fn functions_that_get_fewer_or_more_values_than_from_the_program_stay_compiled()
         // The evaluator has the code of the copy, and what the calls need besides.
         let [ways, copy] = [VARIED, ("copy", VARIED.1)].map(|script| world.exec(script, &[]).expect("it runs")[0]);
         let call = world.lua.load("call", call.as_bytes()).expect("a chunk");
-        [ways, copy, call].map(|value| world.lua.pin(value).expect("pinned"));
+        for value in [ways, copy, call] {
+            world.lua.pin(value).expect("pinned");
+        }
         for (name, expected) in given {
             let way = world.lua.string(name.as_bytes()).expect("a string");
             world.lua.pin(way).expect("pinned");

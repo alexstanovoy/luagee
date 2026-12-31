@@ -95,3 +95,33 @@ print(run("return pcall(check)"))
 print(run("return pcall(check, 1, 2, 3)"))
 print(run("return pcall(check, 1, 2)"))
 print(run("return xpcall(check, function(text) return 'caught ' .. text end)"))
+
+--- more values than there was room for on the stack are given back
+function plain(...) return ... end
+function framed(...) local kept = { 1 } local one = kept[1] return ... end
+function chosen(...) return select(1, ...) end
+function fewer(...) return select(3, ...) end
+function on(...) return plain(...) end
+function after(...) return "after", ... end
+function deeper(n, ...) if n == 0 then return ... end return deeper(n - 1, ...) end
+function guarded(...) return pcall(plain, ...) end
+function paused(...) return coroutine.yield(...) end
+print(plain(1, 2)) print(framed(1, 2)) print(chosen(1, 2)) print(fewer(1, 2, 3)) print(on(1, 2)) print(after(1, 2))
+print(deeper(2, 1, 2)) print(guarded(1, 2)) print(coroutine.wrap(paused)(1, 1500))
+run([[
+  local function ends(name, ...)
+    local count = select("#", ...)
+    print(name, count, (...), (select(count, ...)))
+  end
+  for _, count in ipairs({ 600, 1500 }) do
+    local list = {}
+    for i = 1, count do list[i] = i end
+    for _, name in ipairs({ "plain", "framed", "chosen", "fewer", "on", "after", "guarded" }) do
+      ends(name, _G[name](unpack(list)))
+    end
+    ends("deeper", deeper(20, unpack(list)))
+    local own = coroutine.wrap(paused)
+    ends("paused", own(unpack(list)))
+    ends("paused", own(unpack(list)))
+  end
+]])

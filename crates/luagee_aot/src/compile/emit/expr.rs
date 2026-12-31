@@ -1151,7 +1151,7 @@ impl Emit<'_, '_> {
             (_, values) => {
                 let (base, n) = self.on_stack(values);
                 self.text.vm = true;
-                format!("vm.place(fp, {base}, {n})")
+                format!("vm.place(fp, {base}, {n}){}", self.fails())
             }
         };
         self.line(&format!("let r = {result};"));

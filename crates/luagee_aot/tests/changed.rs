@@ -560,7 +560,7 @@ fn what_the_program_asks_for_in_vain_may_be_set_and_all_stays_compiled() {
 /// Whoever calls a function that takes any number of values gives it as many as there are.
 #[test]
 fn functions_that_get_another_number_of_values_than_from_the_program_stay_compiled() {
-    check_that_nothing_is_told("given", 7);
+    check_that_nothing_is_told("given", 8);
 }
 
 /// How often compiled code calls what may be anybody's function.

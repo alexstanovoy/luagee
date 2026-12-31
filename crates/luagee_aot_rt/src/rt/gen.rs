@@ -166,13 +166,18 @@ impl Vm {
         Ok(Args { base: to, n: count })
     }
 
-    /// Moves a function's results to where its caller looks for them.
+    /// Moves a function's results to where its caller looks for them. What it was given lies below that: as much again may
+    /// be more than there is room for.
     #[inline]
-    pub fn place(&mut self, to: usize, base: usize, n: usize) -> usize {
+    pub fn place(&mut self, to: usize, base: usize, n: usize) -> R<usize> {
         if to != base {
+            let end = to + n;
+            if end + MARGIN > self.stack.len() {
+                self.stretch(end)?;
+            }
             self.stack.copy_within(base..base + n, to);
         }
-        n
+        Ok(n)
     }
 
     /// Whether `v.name` can be read at all.
