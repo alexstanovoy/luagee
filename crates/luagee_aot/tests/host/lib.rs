@@ -13,6 +13,8 @@ mod loaders;
 mod objects;
 #[cfg(feature = "open")]
 mod plain;
+#[cfg(feature = "open")]
+mod lone;
 #[cfg(not(feature = "interpreter"))]
 mod program;
 #[cfg(not(feature = "interpreter"))]
@@ -109,6 +111,7 @@ fn interpreter(limits: Limits, keys: Keys, program: &str) -> Lua {
     let mut lua = Lua::new(limits, keys).expect("an interpreter");
     let modules = match program {
         "loaders" => concat!(env!("CARGO_MANIFEST_DIR"), "/src"),
+        "lone" => concat!(env!("CARGO_MANIFEST_DIR"), "/src/lone"),
         _ => concat!(env!("CARGO_MANIFEST_DIR"), "/src/scripts"),
     };
     lua.set_loader(engine::FolderLoader::new(modules.as_ref(), 1 << 20).expect("the modules"));
@@ -123,6 +126,8 @@ fn interpreter(limits: Limits, keys: Keys, program: &str) -> Lua {
         "traces" => &traces::PROGRAM,
         #[cfg(feature = "open")]
         "plain" => &plain::PROGRAM,
+        #[cfg(feature = "open")]
+        "lone" => &lone::PROGRAM,
         _ => &program::PROGRAM,
     };
     Lua::open(program, limits, keys)
@@ -2519,6 +2524,50 @@ fn a_program_that_knows_of_no_host_has_its_objects_finalized_while_a_call_runs()
         let count = *count.lock().expect("the count");
         assert!(count > MANY - ROOM / HELD, "{count} were finalized");
     });
+}
+
+/// Runs `lone/main.lua` under each of some limits on how deep calls nest, and then loaded code that runs the same file twice.
+/// What that gave is given back, and what was told of the first of those runs.
+#[cfg(any(feature = "open", feature = "interpreter"))]
+fn runs_of_a_file(depth: u32) -> (Vec<Value>, Vec<String>) {
+    let limits = Limits::DEFAULT.with_call_depth(depth);
+    let mut runs = (Vec::new(), Vec::new());
+    on_its_stack(limits, || {
+        let world = &mut World::over("lone", limits, HASHES[0]);
+        #[cfg(feature = "open")]
+        let first = world.lua.run(&[]);
+        #[cfg(feature = "interpreter")]
+        let first = world.exec(("main.lua", include_str!("lone/main.lua")), &[]);
+        let first = first.expect("it runs");
+        #[cfg(feature = "open")]
+        world.lua.explain(true);
+        let again = "local made = dofile('counter') return made.add(10), made.add(20)";
+        let second = world.exec(("again", again), &[]).expect("it runs");
+        #[cfg(feature = "open")]
+        runs.1.extend(world.lua.explained());
+        let third = world.exec(("again", again), &[]).expect("it runs");
+        runs.0 = [first, second, third].concat();
+    });
+    runs
+}
+
+/// The one run that a program was compiled for is over also when there was no room for it: any other has variables of its own.
+#[cfg(any(feature = "open", feature = "interpreter"))]
+#[test]
+fn a_file_whose_only_run_found_no_room_is_run_anew_by_others() {
+    let numbers = |numbers: &[f64]| numbers.iter().map(|n| Value::Number(*n)).collect::<Vec<_>>();
+    let again = numbers(&[10.0, 30.0, 10.0, 30.0]);
+    let mut had_room = Vec::new();
+    for depth in 3..=8 {
+        let (given, told) = runs_of_a_file(depth);
+        let has_room = given[0] == Value::Boolean(true);
+        let first = if has_room { numbers(&[1.0, 3.0]) } else { vec![Value::Boolean(false); 2] };
+        assert_eq!(given[1..], [first, again.clone()].concat(), "{depth} calls deep");
+        let is_told = told.len() == 1 && told[0].contains("counter");
+        assert_eq!(is_told, cfg!(feature = "open"), "{depth} calls deep: {told:?}");
+        had_room.push(has_room);
+    }
+    assert!(had_room.contains(&false) && had_room.contains(&true), "{had_room:?}");
 }
 
 /// Loaded code protects calls of the library's functions for coroutines, deeper and deeper until the stack ends, and has a

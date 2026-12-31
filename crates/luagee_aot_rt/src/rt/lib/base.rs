@@ -341,10 +341,11 @@ impl Vm {
                 vm.enter_c()?;
             }
             if vm.is_watching() {
-                // If the program runs the file but once, this is when.
+                // If the program runs the file but once, this is when: also if there is no room for it.
                 vm.vouch_for(f);
             }
             let res = vm.nested(f, Args { base, n: 0 });
+            vm.x.vouched = 0;
             if needs_c {
                 vm.leave_c();
             }

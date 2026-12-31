@@ -513,6 +513,7 @@ impl Vm {
     #[cold]
     pub(super) fn refuse(&mut self) -> Thrown {
         self.x.said = Said::Nothing;
+        self.x.vouched = 0;
         Thrown
     }
 

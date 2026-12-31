@@ -49,7 +49,7 @@ fn scripts() -> PathBuf {
 
 /// The program for each of the project's modules: of the scripts, whose host may load more, of one whose host gives only
 /// what is its own, of one that asks for the calls under way, which all of its code then keeps, and of one whose host has
-/// loaders of its own. Where more is loaded, there is one that was compiled for no host as well.
+/// loaders of its own. Where more is loaded, there are some that were compiled for no host as well.
 fn translate(fuel: bool, loads_more: bool) -> Vec<(&'static str, String)> {
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let more = Host {
@@ -83,7 +83,8 @@ fn translate(fuel: bool, loads_more: bool) -> Vec<(&'static str, String)> {
         ),
     ];
     if loads_more {
-        programs.push(("plain", translate_plain(&host.join("plain"), fuel)));
+        let folders = ["plain", "lone"].into_iter();
+        programs.extend(folders.map(|name| (name, translate_plain(&host.join(name), fuel))));
     }
     programs
 }
@@ -163,7 +164,9 @@ fn run(name: &str, features: &str, programs: &[(&str, String)]) {
         .join("aot")
         .join(name);
     let own = Path::new(env!("CARGO_MANIFEST_DIR"));
-    std::fs::create_dir_all(folder.join("src/scripts/modules")).expect("the project's folder");
+    for scripts in ["src/scripts/modules", "src/lone"] {
+        std::fs::create_dir_all(folder.join(scripts)).expect("the project's folder");
+    }
     let texts = [
         ("scripts", "src/scripts"),
         ("scripts/modules", "src/scripts/modules"),
@@ -171,6 +174,7 @@ fn run(name: &str, features: &str, programs: &[(&str, String)]) {
         ("traces", "src/scripts"),
         ("loaders", "src/scripts"),
         ("loaders/scripts", "src/scripts"),
+        ("lone", "src/lone"),
     ];
     for (from, to) in texts {
         for entry in std::fs::read_dir(own.join("tests/host").join(from)).expect("the scripts") {

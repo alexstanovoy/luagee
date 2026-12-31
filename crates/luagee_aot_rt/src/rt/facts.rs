@@ -2291,7 +2291,7 @@ impl Vm {
         };
         let once = usize::from(facts.flags) & ONCE != 0;
         let is_module = usize::from(facts.flags) & MODULE != 0;
-        let first = once && if is_module { !facts.ran } else { vouched };
+        let first = once && !facts.ran && (is_module || vouched);
         if fresh || once && !first {
             let again = once && !first;
             if again && self.x.explaining.is_on() && facts.flags & TOLD == 0 {
