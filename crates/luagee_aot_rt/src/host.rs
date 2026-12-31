@@ -10,6 +10,11 @@
 //! Lua's calls are calls of Rust functions here, so a program needs the stack for as many of them as its limits allow:
 //! a host runs it on a thread with [`stack_size`] bytes.
 //!
+//! Whoever catches a panic of the host's own code can go on, be it a function of the host around [`Vm::call`]: the calls
+//! that it ended are over. (The interpreter retires after any.) Only where it came in the middle of something that
+//! nobody can put back is the state *retired*, and refuses everything from then on: in a coroutine, in a
+//! [`MissingReadObserver`], or as a collection dropped a value of the host.
+//!
 //! [pins]: Vm::pin
 
 use std::cell::{Cell, OnceCell};
@@ -155,6 +160,7 @@ pub enum GcStress {
 /// Receives the first watched namespace crossed by a lookup and its missing string key.
 /// This trusted callback must do bounded work. It cannot access the VM, return a script value,
 /// or affect fuel. Wall/CPU profiling overhead is outside the script's resource accounting.
+/// A panic of it retires the state: loops that read may have taken the items out of their tables.
 pub type MissingReadObserver = Arc<dyn Fn(TableId, &[u8]) + Send + Sync>;
 
 /// Maximum number of tables that [`Vm::observe_missing_reads`] can watch at once.

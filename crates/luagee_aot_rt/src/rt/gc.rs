@@ -552,6 +552,7 @@ impl Vm {
         if self.x.stress {
             self.check_facts()?;
         }
+        self.x.collecting = true;
         self.x.epoch ^= FREE;
         self.x.round = self.x.round.wrapping_add(1);
         let mut m = Marker {
@@ -576,6 +577,7 @@ impl Vm {
             self.x.observers = Observers::Found;
         }
         let live_bytes = self.sweep(m.epoch);
+        self.x.collecting = false;
         (self.debt, self.x.base) = (0, live_bytes);
         debug_assert_eq!(self.held(), self.measure(), "what is held was counted");
         self.collect_after(live_bytes.max(FLOOR));

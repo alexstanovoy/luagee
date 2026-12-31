@@ -81,7 +81,7 @@ impl Vm {
     #[cold]
     pub(crate) fn abandon(&mut self, since: &Underway) {
         let elsewhere = (self.x.current, self.x.nesting) != (since.current, since.nesting);
-        self.x.retired |= elsewhere;
+        self.x.retired |= elsewhere || self.is_torn();
         self.depth = since.depth;
         self.stack_depth = since.stack_depth;
         self.trace_cut(since.calls);
@@ -95,5 +95,12 @@ impl Vm {
         if x.vouched != since.vouched {
             x.vouched = 0;
         }
+    }
+
+    /// Whether a panic came where nobody can put things back: in a collection, or in the host's observer of reads, which
+    /// loops call that hold the items of their tables in variables.
+    fn is_torn(&self) -> bool {
+        let reads = self.x.table_reads.as_ref();
+        self.x.collecting || reads.is_some_and(|reads| reads.is_reporting())
     }
 }

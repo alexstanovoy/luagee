@@ -52,6 +52,8 @@ pub use text::Text;
 pub(crate) use underway::Underway;
 pub use value::{FALSE, NIL, SHORT_MAX, TRUE, Value};
 
+use std::cell::Cell;
+
 use memory::CELL_SIZE;
 pub(crate) use memory::OBJECT;
 
@@ -443,6 +445,20 @@ pub(crate) struct TableReads {
     pub(crate) tables: Vec<Value>,
     generation: u64,
     observer: crate::host::MissingReadObserver,
+    reporting: Cell<bool>,
+}
+
+impl TableReads {
+    fn report(&self, table: crate::host::TableId, key: &[u8]) {
+        self.reporting.set(true);
+        (self.observer)(table, key);
+        self.reporting.set(false);
+    }
+
+    /// Whether the observer is at work, or a panic has ended that.
+    fn is_reporting(&self) -> bool {
+        self.reporting.get()
+    }
 }
 
 /// Pending missing-read report captured before calling a function `__index` metamethod.
@@ -752,6 +768,8 @@ pub struct Cold {
     pub(crate) hosting: u32,
     /// Set if a host callback unwinds out of a running coroutine, leaving coroutine stacks unswapped.
     pub(crate) retired: bool,
+    /// Whether a collection is under way, in the middle of which the host's values are dropped.
+    collecting: bool,
     /// How many finalizers are under way, one inside the other.
     finalizing: u32,
     pub(crate) loads: dynamic::Loads,
@@ -968,6 +986,7 @@ impl Vm {
             pins: Vec::new(),
             hosting: 0,
             retired: false,
+            collecting: false,
             finalizing: 0,
             loads: dynamic::Loads::default(),
             trace: trace::Trace::default(),
@@ -1549,6 +1568,7 @@ impl Vm {
                 tables: tables.iter().map(|t| t.0).collect(),
                 generation: self.x.table_reads_gen,
                 observer,
+                reporting: Cell::new(false),
             })
         });
     }
@@ -1619,7 +1639,7 @@ impl Vm {
         if should_fire {
             let mut scratch = [0; 8];
             let bytes = self.bytes(miss.key, &mut scratch);
-            (reads.observer)(miss.table, bytes);
+            reads.report(miss.table, bytes);
         }
     }
 
@@ -1635,7 +1655,7 @@ impl Vm {
         {
             let mut scratch = [0; 8];
             let bytes = self.bytes(key, &mut scratch);
-            (reads.observer)(crate::host::TableId(Value::table(watched.0)), bytes);
+            reads.report(crate::host::TableId(Value::table(watched.0)), bytes);
         }
     }
 
@@ -1672,7 +1692,7 @@ impl Vm {
         {
             let mut scratch = [0; 8];
             let bytes = self.bytes(key, &mut scratch);
-            (reads.observer)(crate::host::TableId(table), bytes);
+            reads.report(crate::host::TableId(table), bytes);
         }
     }
 
@@ -1705,7 +1725,7 @@ impl Vm {
             if o.is_table() && reads.tables.contains(&o) {
                 let mut scratch = [0; 8];
                 let bytes = self.bytes(key, &mut scratch);
-                (reads.observer)(crate::host::TableId(o), bytes);
+                reads.report(crate::host::TableId(o), bytes);
                 return;
             }
             let next = self.metamethod(o, Tm::Index);

@@ -67,7 +67,8 @@ scripts!(
     FAILING "failing",
     FLEETING "fleeting",
     GUARDED "guarded",
-    LINES "lines"
+    LINES "lines",
+    LISTS "lists"
 );
 #[cfg(feature = "open")]
 scripts!(SIGNS "signs", STEPS "steps", WALKS "walks");
@@ -2416,6 +2417,7 @@ fn the_host_is_told_of_all_calls_its_error_came_through_and_of_no_others() {
 #[cfg(not(feature = "interpreter"))]
 mod after_a_panic {
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -2442,6 +2444,13 @@ mod after_a_panic {
         let function = world.exec(script, &[]).expect("it runs")[0];
         world.lua.pin(function).expect("pinned");
         function
+    }
+
+    fn retired() -> Error {
+        Error::Runtime {
+            message: "interpreter retired after a host callback panic".to_owned(),
+            traceback: Vec::new(),
+        }
     }
 
     #[test]
@@ -2503,6 +2512,49 @@ mod after_a_panic {
             world.lua.collect().expect("collected");
             assert!(world.lua.memory() < before + LINE, "{} bytes after {before}", world.lua.memory());
         });
+    }
+
+    /// A loop holds the items of its list by itself while the host is told of what it reads: they would be gone.
+    #[test]
+    fn a_state_whose_observer_of_reads_panicked_retires() {
+        with(|world| {
+            let go = set(world, LISTS, "RaiseAll");
+            let told = Arc::new(AtomicUsize::new(0));
+            let count = told.clone();
+            let observer = Arc::new(move |_: TableId, name: &[u8]| {
+                assert!(name != b"Mode" || count.fetch_add(1, Ordering::Relaxed) != 100, "that is too much");
+            });
+            let globals = world.lua.globals();
+            world.lua.vm().observe_missing_reads(&[globals], Some(observer)).expect("observed");
+            assert_eq!(world.lua.call(go, &[]), Ok(vec![Value::Number(64.0)]));
+            assert!(unwinds(|| world.lua.call(go, &[])));
+            assert_eq!(world.lua.call(go, &[]), Err(retired()));
+        });
+    }
+
+    /// A value of the host that panics when it is dropped.
+    struct Fragile(Arc<AtomicBool>);
+
+    impl Drop for Fragile {
+        fn drop(&mut self) {
+            assert!(!self.0.swap(false, Ordering::Relaxed), "it breaks");
+        }
+    }
+
+    #[test]
+    fn a_state_whose_collection_ended_in_the_middle_retires() {
+        let collects: [fn(&mut World) -> Result<(), Error>; 2] =
+            [|world| world.lua.collect(), |world| world.exec(FLEETING, &[Value::Number(1.0)]).map(drop)];
+        for collect in collects {
+            with(|world| {
+                let breaks = Arc::new(AtomicBool::new(true));
+                world.lua.vm().userdata(Fragile(breaks.clone()), None, 0).expect("an object");
+                world.lua.set_gc_stress(GcStress::Full);
+                assert!(unwinds(|| collect(world)));
+                assert_eq!(collect(world), Err(retired()));
+                assert!(!breaks.load(Ordering::Relaxed));
+            });
+        }
     }
 
     #[cfg(feature = "open")]

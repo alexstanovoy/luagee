@@ -970,6 +970,7 @@ fn index_metamethod_roots_key_on_stack_regardless_of_observer() {
                 observer: Arc::new(move |_, key| {
                     observer.lock().expect("no panic").push(key.to_vec());
                 }),
+                reporting: std::cell::Cell::default(),
             }));
         }
         vm.collect(&[]).expect("baseline collect");
