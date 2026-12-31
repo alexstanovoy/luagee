@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, VarId};
+use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, Stat, VarId};
 use super::super::map::{HashMap, HashSet};
 use super::super::set::Set;
 use super::super::ty::{self, BUILTIN, FUNCTION, HOST, NIL, NUM, Obj, STR, Ty};
@@ -25,6 +25,9 @@ use super::order::Order;
 use super::replay::{Deed, Visit, short};
 use super::{Age, ClassId, Flow, GLOBALS, LocId, Many};
 use crate::rt::lib;
+
+/// Places by age, the oldest first, and what strangers are likely to store in each.
+pub(super) type Varying = BTreeMap<(Age, LocId), Ty>;
 
 pub struct Strangers {
     /// All tables whose maker nobody knows.
@@ -50,14 +53,14 @@ pub struct Strangers {
     familiar: HashMap<u32, Ty>,
     /// All they can get at.
     pub known: BTreeSet<Obj>,
-    /// The places whose types are what their values have in common; and which of them are parameters. Strangers give
-    /// these what they like, however often the program gives the same.
+    /// The places whose types are what their values have in common; and which of them take any number of values, however
+    /// often the program gives the same: parameters, what tables have under keys that are not told apart, and variables
+    /// that functions set which only strangers call.
     wide: HashSet<LocId>,
-    params: HashSet<LocId>,
+    plural: HashSet<LocId>,
     /// The places the program's author says anybody may change, and those they are likely to.
     varies: Vec<Name>,
-    /// The oldest first.
-    pub(super) varying: BTreeSet<(Age, LocId)>,
+    pub(super) varying: Varying,
     /// The call being walked asks for something only a run can tell.
     asks: bool,
     /// The call being walked is one of `require` that a protected call makes itself.
@@ -87,7 +90,7 @@ impl Strangers {
     /// A place is no more; its number may be given to another.
     pub(super) fn forget_place(&mut self, loc: LocId) {
         self.wide.remove(&loc);
-        self.params.remove(&loc);
+        self.plural.remove(&loc);
     }
 
     /// The places that are its own.
@@ -117,7 +120,7 @@ impl Strangers {
     /// Whether it knows a place by its number.
     #[cfg(test)]
     pub(super) fn names(&self, loc: LocId) -> bool {
-        self.wide.contains(&loc) || self.varying.iter().any(|(_, varying)| *varying == loc)
+        self.wide.contains(&loc) || self.varying.keys().any(|(_, varying)| *varying == loc)
     }
 }
 
@@ -146,9 +149,9 @@ impl Flow<'_> {
             familiar: HashMap::default(),
             known: BTreeSet::new(),
             wide: HashSet::default(),
-            params: HashSet::default(),
+            plural: HashSet::default(),
             varies: varies.collect(),
-            varying: BTreeSet::new(),
+            varying: Varying::new(),
             asks: false,
             tries: false,
             raises: false,
@@ -170,9 +173,6 @@ impl Flow<'_> {
 
     /// What is there of them before any walk.
     pub(super) fn seed_strangers(&mut self) {
-        let Some(any) = self.anything() else {
-            return;
-        };
         if let Some(strangers) = &mut self.strangers {
             strangers.sites.clear();
             strangers.meetings.clear();
@@ -186,14 +186,14 @@ impl Flow<'_> {
         if let Some(environment) = self.strangers.as_ref().map(|s| s.environment) {
             self.join(environment, &Ty::obj(GLOBALS as Obj));
         }
-        for loc in self.varying_places() {
-            self.join(loc, &any);
+        for (loc, ty) in self.varying_places() {
+            self.join(loc, &ty);
         }
     }
 
-    fn varying_places(&self) -> Vec<LocId> {
+    fn varying_places(&self) -> Vec<(LocId, Ty)> {
         let varying = self.strangers.iter().flat_map(|s| &s.varying);
-        varying.map(|(_, loc)| *loc).collect()
+        varying.map(|((_, loc), ty)| (*loc, ty.clone())).collect()
     }
 
     /// The type of what a stranger gives.
@@ -717,6 +717,40 @@ impl Flow<'_> {
         self.name_callers();
     }
 
+    /// Forgets what earlier passes took the expressions of functions for that the last one never got to. Strangers may
+    /// get there, and what the evaluator makes then is of no class that anything is known of.
+    pub(super) fn forget_unreached(&mut self) {
+        fn expr(e: &Expr, ids: &mut Vec<usize>) {
+            ids.push(e.id);
+            e.children(&mut |child| expr(child, ids));
+        }
+        fn block(body: &Block, ids: &mut Vec<usize>) {
+            for statement in &body.statements {
+                if let Stat::GenericFor { step, .. } = statement {
+                    ids.push(*step);
+                }
+                statement.parts(&mut |part| match part {
+                    Part::Expr(e) => expr(e, ids),
+                    Part::Block(b) => block(b, ids),
+                });
+            }
+        }
+        if self.strangers.is_none() {
+            return;
+        }
+        let mut ids = Vec::new();
+        for (func, _) in (self.hir.funcs.iter().zip(&self.infos)).filter(|(_, info)| !info.reached)
+        {
+            block(&func.body, &mut ids);
+        }
+        for id in ids {
+            self.types[id] = Ty::BOTTOM;
+            self.many.remove(&id);
+            self.callees.remove(&id);
+            self.class_of.remove(&id);
+        }
+    }
+
     /// True if some place has a wider type than before.
     fn widen_known(&mut self) -> bool {
         let Some(strangers) = &self.strangers else {
@@ -732,21 +766,37 @@ impl Flow<'_> {
                     let params = params.iter().map(|param| self.vars[*param]);
                     let places: Vec<LocId> = params.chain([self.infos[f].extra]).collect();
                     if let Some(strangers) = &mut self.strangers {
-                        strangers.params.extend(&places);
+                        strangers.plural.extend(&places);
                     }
                     places
                 }
                 c => {
-                    // The keys are those of the program: a new one is another matter.
+                    // The keys are those of the program: what others may add is found where the program lists them.
                     let keys = self.classes[c as ClassId].keys;
                     let mut places = self.places_of(c as ClassId);
                     places.retain(|loc| *loc != keys);
+                    let class = &self.classes[c as ClassId];
+                    let shared = [class.elem, class.other, class.all];
+                    if let Some(strangers) = &mut self.strangers {
+                        strangers.plural.extend(&shared);
+                    }
                     places
                 }
             };
             for loc in places {
                 self.widen_place(loc);
             }
+        }
+        let set = self
+            .strangers
+            .as_ref()
+            .map(|s| self.set_by_others(&s.known));
+        for var in set.unwrap_or_default() {
+            let loc = self.vars[var];
+            if let Some(strangers) = &mut self.strangers {
+                strangers.plural.insert(loc);
+            }
+            self.widen_place(loc);
         }
         self.join_fields(&known);
         self.find_varying();
@@ -795,7 +845,7 @@ impl Flow<'_> {
             return None;
         }
         let place = &self.locs[loc];
-        let writes = match strangers.params.contains(&loc) {
+        let writes = match strangers.plural.contains(&loc) {
             true => u8::MAX,
             false => place.writes,
         };
@@ -804,12 +854,45 @@ impl Flow<'_> {
 
     // --- places that vary -----------------------------------------------------------------------------------
 
-    /// Finds the places strangers are likely to change: those the program's author names, and globals that the program
-    /// calls and never sets.
+    /// Finds the places strangers are likely to change: those the program's author names, globals that the program calls
+    /// and never sets, and what it asks for in vain.
     fn find_varying(&mut self) {
         let Some(any) = self.anything() else {
             return;
         };
+        let mut found = Varying::new();
+        let named = self.named_by_author().into_iter();
+        for loc in named.chain(self.called_in_vain()) {
+            found.insert((self.locs[loc].age, loc), any.clone());
+        }
+        if let Some(strangers) = &self.strangers {
+            self.find_unset(&strangers.known, &any, &mut found);
+        }
+        for (place, ty) in found {
+            self.vary(place, &ty);
+        }
+    }
+
+    /// Notes that a place may hold what strangers store there.
+    fn vary(&mut self, place: (Age, LocId), ty: &Ty) {
+        let Some(strangers) = &mut self.strangers else {
+            return;
+        };
+        if strangers.varying.entry(place).or_default().join(ty) {
+            self.join(place.1, ty);
+        }
+    }
+
+    /// The same of a place that takes over what another one held.
+    pub(super) fn vary_like(&mut self, from: (Age, LocId), to: LocId) {
+        let varying = self.strangers.as_ref().and_then(|s| s.varying.get(&from));
+        if let Some(ty) = varying.cloned() {
+            self.vary((self.locs[to].age, to), &ty);
+        }
+    }
+
+    /// The places the program's author says strangers change.
+    fn named_by_author(&mut self) -> BTreeSet<LocId> {
         let mut found = BTreeSet::new();
         let names = self.strangers.iter().flat_map(|s| s.varies.clone());
         for path in names.collect::<Vec<_>>() {
@@ -821,43 +904,41 @@ impl Flow<'_> {
                     // The name of a module may have dots of its own. One that turns up may be loaded or preloaded.
                     let rest: Vec<&[u8]> = [part].into_iter().chain(parts.by_ref()).collect();
                     let name = Name::from(rest.join(&b'.'));
-                    for table in [lib::LOADED, lib::PRELOAD] {
-                        let loc = self.field(table.at(), &name);
-                        found.insert((self.locs[loc].age, loc));
-                    }
+                    found.extend(
+                        [lib::LOADED, lib::PRELOAD].map(|table| self.field(table.at(), &name)),
+                    );
                     break;
                 }
                 for c in std::mem::take(&mut classes) {
                     let loc = self.field(c, &Name::from(part));
                     held.join(&self.locs[loc].ty);
                     if parts.peek().is_none() {
-                        found.insert((self.locs[loc].age, loc));
+                        found.insert(loc);
                     }
                 }
                 let known = self.familiar(&held);
                 classes = self.classes_of(&known);
             }
         }
+        found
+    }
+
+    /// The places of the globals that the program calls and nobody sets.
+    fn called_in_vain(&mut self) -> BTreeSet<LocId> {
         let mut called = BTreeSet::new();
         for (f, func) in self.hir.funcs.iter().enumerate() {
             if self.infos[f].reached {
                 called_globals(&func.body, &mut called);
             }
         }
+        let mut found = BTreeSet::new();
         for name in called {
             let loc = self.field(GLOBALS, &name);
             if self.locs[loc].ty.is_bottom() {
-                found.insert((self.locs[loc].age, loc));
+                found.insert(loc);
             }
         }
-        let Some(strangers) = &mut self.strangers else {
-            return;
-        };
-        found.retain(|place| !strangers.varying.contains(place));
-        strangers.varying.extend(&found);
-        for (_, loc) in found {
-            self.join(loc, &any);
-        }
+        found
     }
 
     /// Calls what they are known to call, with anything: a host's chunks and hooks, and the functions in places that
@@ -894,7 +975,7 @@ impl Flow<'_> {
                 }
             }
         }
-        for loc in self.varying_places() {
+        for (loc, _) in self.varying_places() {
             for f in self.read(loc).each_function().take_while(|f| *f < BUILTIN) {
                 self.call_from_outside((f - FUNCTION) as FuncId, &any);
             }

@@ -519,18 +519,17 @@ print(pcall(loop, 1, run('return function(x) return x end')))
     );
 }
 
-/// A function the program calls once itself is no function that runs once if unknown code has its value: its later calls
-/// would all run in the evaluator, which whoever asks is told of.
-#[test]
-fn a_function_that_was_given_away_runs_as_compiled_however_often_it_is_called() {
+/// Runs the cases of a file: each does what it does on the interpreter and spends as much, and nothing in it is told to
+/// go on in the evaluator.
+fn check_that_nothing_is_told(file: &str, least: usize) {
     let cases = cases();
     let batch = counting_fuel(&cases);
-    let given_away: Vec<&Program> = cases
+    let own: Vec<&Program> = cases
         .iter()
-        .filter(|case| case.name.contains("escaping"))
+        .filter(|case| case.name.starts_with(&format!("{file}:")))
         .collect();
-    assert!(given_away.len() > 10, "{} cases", given_away.len());
-    let wrong = support::each(&given_away, |case| {
+    assert!(own.len() >= least, "{} cases", own.len());
+    let wrong = support::each(&own, |case| {
         let (expected, fuel) = case.interpret_counting();
         let settings = [("LUAGEE_AOT_EXPLAIN", "1")];
         let (ended, told) = batch.run_saying(case, &settings);
@@ -543,6 +542,53 @@ fn a_function_that_was_given_away_runs_as_compiled_however_often_it_is_called() 
     });
     let wrong: Vec<String> = wrong.into_iter().flatten().collect();
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// A function the program calls once itself is no function that runs once if unknown code has its value: its later calls
+/// would all run in the evaluator, which whoever asks is told of.
+#[test]
+fn a_function_that_was_given_away_runs_as_compiled_however_often_it_is_called() {
+    check_that_nothing_is_told("escaping", 11);
+}
+
+/// What the program asks for and never sets is there for unknown code to set: that ends nothing that is compiled.
+#[test]
+fn what_the_program_asks_for_in_vain_may_be_set_and_all_stays_compiled() {
+    check_that_nothing_is_told("unset", 13);
+}
+
+/// How often compiled code calls what may be anybody's function.
+fn calls_of_anybody(program: &Program) -> usize {
+    let code = program.translate(&Options::default()).expect("compiles");
+    let calls = [
+        "vm.call_at(",
+        "vm.quick_at(",
+        "vm.call_any(",
+        "vm.quick_any(",
+    ];
+    calls.iter().map(|call| code.matches(call).count()).sum()
+}
+
+/// A table that unknown code never gets is known to lack what the program never puts there, and code that asks for it is
+/// left out. With the same table among the globals there is one more call of whatever others may put there.
+#[test]
+fn what_only_the_program_has_is_still_known_to_lack_a_field() {
+    let program = |shares: &str| {
+        Program {
+        name: "private".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: format!(
+            "local hooks = {{ count = 0 }}\n{shares}\n\
+             function think(n) if hooks.before then hooks.before(n) end hooks.count = hooks.count + n return hooks.count end\n\
+             print(think(1))\n\
+             assert(loadstring('print(think(2)) --' .. tostring(1)))()\n"
+        )
+        .into_bytes(),
+    }
+    };
+    let [private, shared] = ["", "Hooks = hooks"].map(program);
+    assert_eq!(calls_of_anybody(&shared), calls_of_anybody(&private) + 1);
 }
 
 /// Unknown code finds a function in a way nobody reckoned with: among the calls under way.

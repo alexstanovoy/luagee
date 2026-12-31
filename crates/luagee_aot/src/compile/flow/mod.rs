@@ -19,6 +19,7 @@ mod rounds;
 mod strangers;
 #[cfg(test)]
 mod tests;
+mod unset;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Add, Div, Mul, Sub};
@@ -594,6 +595,7 @@ impl<'a> Flow<'a> {
         }
         self.order = order::Order::find(self);
         self.relax_own_globals_meta();
+        self.forget_unreached();
         self.infos[self.anyone].reached = false;
         self.old = Vec::new();
         self.calls = HashSet::default();
@@ -954,7 +956,8 @@ impl<'a> Flow<'a> {
         }
         for loc in std::mem::take(&mut self.spare.retired) {
             assert!(!self.locs[loc].is_free, "a place is freed once");
-            let varies = |s: &strangers::Strangers| s.varying.contains(&(self.locs[loc].age, loc));
+            let varies =
+                |s: &strangers::Strangers| s.varying.contains_key(&(self.locs[loc].age, loc));
             // What was still written there, or may be, is kept as if the class were there: passes go by it.
             if !self.locs[loc].ty.is_bottom() || self.strangers.as_ref().is_some_and(varies) {
                 continue;
@@ -1343,6 +1346,7 @@ impl<'a> Flow<'a> {
         }
         self.locs[to].writes = 2;
         self.join(to, &old.ty);
+        self.vary_like((age, from), to);
         if !old.readers.is_empty() {
             if !self.descending {
                 for &reader in &old.readers {
