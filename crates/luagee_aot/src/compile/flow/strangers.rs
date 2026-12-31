@@ -880,6 +880,8 @@ impl Flow<'_> {
         for (f, globals) in chunks {
             let globals = globals.unwrap_or(GLOBALS);
             self.join(self.infos[*f].env, &Ty::obj(globals as Obj));
+            // The host has the chunk itself, and with it what it returns and its globals.
+            self.hand_over(&Ty::obj(FUNCTION + *f as Obj));
             self.call_from_outside(*f, &any);
         }
         let globals = chunks.iter().filter_map(|(_, globals)| *globals);

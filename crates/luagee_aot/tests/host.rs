@@ -78,7 +78,7 @@ fn translate_folder(folder: &Path, gives_its_own: bool, loads_more: bool, fuel: 
                 name: format!("@{name}").into_bytes(),
                 text: std::fs::read(path).expect("a script"),
             },
-            own_globals: ["alone", "hooks", "sandbox"].contains(&&*name),
+            own_globals: ["alone", "hooks", "sandbox", "walks"].contains(&&*name),
         }
     });
     let entries: Vec<Entry> = entries.collect();

@@ -59,6 +59,8 @@ scripts!(
 scripts!(ENDLESS "endless");
 #[cfg(not(feature = "interpreter"))]
 scripts!(FLEETING "fleeting", GUARDED "guarded");
+#[cfg(feature = "open")]
+scripts!(STEPS "steps", WALKS "walks");
 #[cfg(any(feature = "interpreter", feature = "open"))]
 scripts!(NAMES "names");
 
@@ -1532,6 +1534,25 @@ mod loading {
         });
     }
 
+    /// A function that the program calls once has compiled code for more than that call where the host gets the function.
+    #[cfg(not(feature = "interpreter"))]
+    #[test]
+    fn what_a_chunk_leaves_the_host_is_compiled_for_any_number_of_calls() {
+        with(|world| {
+            world.lua.explain(true);
+            let step = world.exec(STEPS, &[]).expect("the chunk runs")[0];
+            world.lua.pin(step).expect("pinned");
+            let own = world.instance(WALKS);
+            let walk = world.lua.vm().raw_get_field(own, b"Walk").expect("a function");
+            world.lua.pin(walk).expect("pinned");
+            for function in [step, walk] {
+                assert!(runs_as_compiled(world, function, 1.0));
+                assert!(runs_as_compiled(world, function, 2.0));
+            }
+            assert_eq!(world.lua.explained(), [""; 0]);
+        });
+    }
+
     #[test]
     fn what_the_host_loads_counts_against_the_limits_on_sources() {
         on_its_stack(limits(), || {
@@ -2307,4 +2328,16 @@ fn coroutine_host_callback_panic_retires_state_matching_interpreter() {
         assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(wrapped, &[]))).is_err());
         assert_retired(world, ok_fn);
     });
+}
+
+/// The evaluator takes memory for the code of a function when it first runs it, and compiled code takes none.
+#[cfg(feature = "open")]
+fn runs_as_compiled(world: &mut World, function: Value, arg: f64) -> bool {
+    let mut held = |world: &mut World| {
+        world.lua.collect().expect("collected");
+        world.lua.memory()
+    };
+    let before = held(world);
+    assert_eq!(world.lua.call(function, &[Value::Number(arg)]), Ok(vec![Value::Number(arg + 1.0)]));
+    held(world) == before
 }
