@@ -96,6 +96,12 @@ fn anything(class: ClassId) -> Ty {
         .or(&Ty::obj(HOST))
 }
 
+/// Whether a value may be a coroutine that the program made, or the function it resumes one with.
+fn may_be_own_coroutine(ty: &Ty) -> bool {
+    let mut library = ty.each_builtin();
+    ty.own_thread || library.any(|function| function == builtin("", "wrap"))
+}
+
 impl Strangers {
     /// A place is no more; its number may be given to another.
     pub(super) fn forget_place(&mut self, loc: LocId) {
@@ -314,7 +320,7 @@ impl Flow<'_> {
     /// Notes that strangers have some values from here on.
     pub(super) fn hand_over(&mut self, ty: &Ty) {
         if let Some(resumed) = self.strangers.as_ref().map(|s| s.resumed)
-            && self.may_be_own_coroutine(ty)
+            && may_be_own_coroutine(ty)
         {
             self.join(resumed, &Ty::bool(true));
         }
@@ -450,12 +456,12 @@ impl Flow<'_> {
 
     // --- coroutines that they resume --------------------------------------------------------------------------
 
-    /// Whether a value may be a coroutine that the program made, or the function it resumes one with. Of those that may
-    /// be a stranger's nothing is known.
-    fn may_be_own_coroutine(&self, ty: &Ty) -> bool {
-        ty.each_builtin()
-            .any(|function| function == builtin("", "wrap"))
-            || ty.has(ty::THREAD) && !self.may_be_strange(ty)
+    /// The type of a coroutine that the program makes, or runs in. Where there are others it is told from those.
+    pub(super) fn own_coroutine(&self) -> Ty {
+        Ty {
+            own_thread: self.strangers.is_some(),
+            ..Ty::tags(ty::THREAD)
+        }
     }
 
     /// What a coroutine of the program's is given when it begins: anything if strangers can get at it.
@@ -752,7 +758,7 @@ impl Flow<'_> {
         let mut resumes = false;
         for loc in [self.thrown, self.into, self.out, none.meta, none.other] {
             let ty = &self.locs[loc].ty;
-            resumes |= self.may_be_own_coroutine(ty);
+            resumes |= may_be_own_coroutine(ty);
             next.extend(ty.each_object());
         }
         next.extend(known.iter());
@@ -766,7 +772,7 @@ impl Flow<'_> {
             if met.insert(o) {
                 for loc in self.leading_from(o) {
                     let ty = &self.locs[loc].ty;
-                    resumes |= self.may_be_own_coroutine(ty);
+                    resumes |= may_be_own_coroutine(ty);
                     next.extend(ty.each_object());
                 }
             }

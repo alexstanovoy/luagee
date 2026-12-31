@@ -437,6 +437,25 @@ fn a_coroutine_that_loaded_code_cannot_get_at_is_compiled_for_what_the_program_p
     assert_eq!(waits("task"), [false, true]);
 }
 
+/// It may also where a coroutine that the program made is kept among values that loaded code put there.
+#[test]
+fn a_coroutine_of_the_program_among_values_of_loaded_code_is_compiled_for_whatever_that_passes() {
+    let program = |keep: &str| {
+        compiled_beside_loaded_code(&format!(
+            "Kept = {{}}
+             Kept[1] = assert(loadstring('return coroutine.create(print) --' .. tostring(2)))()
+             local own = coroutine.create(function(n) while true do n = n + coroutine.yield(n) end end)
+             {keep}
+             print(coroutine.resume(own, 1), coroutine.resume(own, 2))"
+        ))
+    };
+    let waits = |keep| program(keep).contains("vm.part_for_any(");
+    assert_eq!(
+        ["", "Kept[1] = own", "Kept[2] = own"].map(waits),
+        [false, true, true]
+    );
+}
+
 /// Where it may, what the program itself passes is still known: the functions that this leads to are compiled.
 #[test]
 fn what_the_program_passes_to_a_coroutine_that_loaded_code_can_get_at_is_known() {

@@ -1827,7 +1827,7 @@ impl Flow<'_> {
                         .map(|f| (f - FUNCTION) as FuncId),
                 );
                 Many::one(match name {
-                    "create" => Ty::tags(ty::THREAD),
+                    "create" => self.own_coroutine(),
                     _ => Ty::obj(builtin("", "wrap")),
                 })
             }
@@ -1849,7 +1849,7 @@ impl Flow<'_> {
                 Many::any(self.given_to_waiting())
             }
             "status" => Many::one(Ty::STR),
-            "running" => Many::one(Ty::tags(ty::THREAD | NIL)),
+            "running" => Many::one(self.own_coroutine().or(&Ty::NIL)),
             _ => {
                 self.yields.insert(site);
                 Many::one(Ty::BOOL)

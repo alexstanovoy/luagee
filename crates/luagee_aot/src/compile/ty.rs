@@ -527,6 +527,8 @@ pub struct Ty {
     /// Those are only what some of them begin with, while others may be any: whoever looks for the files that a program may
     /// ask for goes by it, and nobody relies on it.
     pub unsure: bool,
+    /// A coroutine that the program made may be among them, and not only those of code nobody knows.
+    pub own_thread: bool,
 }
 
 const NO_NUM: Num = Num::int(f64::INFINITY, f64::NEG_INFINITY);
@@ -580,6 +582,7 @@ impl Ty {
             strs: None,
             stems: None,
             unsure: false,
+            own_thread: false,
         }
     }
 
@@ -741,7 +744,8 @@ impl Ty {
             return false;
         }
         let before_tags = self.tags;
-        let mut changed = o.tags & !self.tags != 0;
+        let mut changed = o.tags & !self.tags != 0 || o.own_thread && !self.own_thread;
+        self.own_thread |= o.own_thread;
         if o.has(STR) {
             let strs = match (&self.strs, &o.strs) {
                 _ if !self.has(STR) => o.strs.clone(),
@@ -833,6 +837,7 @@ impl Ty {
         if !kept.has(STR) {
             (kept.strs, kept.stems, kept.unsure) = (None, None, false);
         }
+        kept.own_thread &= kept.has(THREAD);
         if let (Some(objs), false) = (&self.objs, kept.has(TABLE) && kept.has(FUNC)) {
             let [tables, functions] = objs.halves();
             kept.objs = if kept.has(TABLE) {
