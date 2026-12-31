@@ -15,9 +15,11 @@ fn folder() -> &'static Path {
 
 fn programs() -> Vec<Program> {
     let mut programs = Program::all(folder());
-    let mut files = Program::read(&folder().join("files/main.lua"));
-    files.name = "files".to_owned();
-    programs.push(files);
+    for name in ["main", "once"] {
+        let mut files = Program::read(&folder().join("files").join(name).with_extension("lua"));
+        files.name = format!("files_{name}");
+        programs.push(files);
+    }
     programs
 }
 

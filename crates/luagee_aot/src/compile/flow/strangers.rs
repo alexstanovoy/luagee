@@ -1035,7 +1035,8 @@ fn in_common(ty: &Ty, writes: u8) -> Ty {
         wide.tags |= ty::BOOL;
     }
     if ty.has(STR) && !(once && ty.one_string().is_some()) {
-        (wide.strs, wide.stems) = (None, None);
+        wide.strs = None;
+        wide.stems = wide.stems.filter(|_| wide.unsure);
     }
     if ty.has(NUM) && !(once && ty.only(NUM) && ty.num.constant().is_some()) {
         wide.num = ty.num.kind();

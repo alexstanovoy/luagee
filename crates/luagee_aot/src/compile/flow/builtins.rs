@@ -341,13 +341,17 @@ impl Flow<'_> {
 
     // --- loading --------------------------------------------------------------------------------------------
 
-    /// The names of the modules or files a path can be: its own constants, or every one that begins as it does.
+    /// The names of the modules or files a path can be: its own constants, or every one that begins as it does. A program
+    /// that may load others is compiled with those that begin as some of its paths do: the run finds them by their names.
     pub(super) fn chunk_names(&mut self, site: usize, path: &Ty, what: &str) -> Vec<Name> {
         if let Some(names) = path.strings() {
             return names.to_vec();
         }
-        let stems = path
-            .stems()
+        let stems = match self.strangers {
+            Some(_) => path.likely_stems(),
+            None => path.stems(),
+        };
+        let stems = stems
             .filter(|stems| stems.iter().all(|stem| !stem.is_empty()))
             .unwrap_or_default()
             .to_vec();
@@ -387,7 +391,11 @@ impl Flow<'_> {
     /// Known module names in `package.loaded`, `package.preload`, and the built-in libraries that begin with `stem`.
     fn known_modules_starting_with(&mut self, stem: &[u8], out: &mut Vec<Name>) {
         let mut collect_table = |flow: &mut Self, c: usize| {
-            flow.read(flow.classes[c].all);
+            if flow.strangers.is_none() {
+                // A field made later brings this function back. Where strangers put modules of their own there, no code is
+                // to go by what all of them are: the last walks find such a field as well.
+                flow.read(flow.classes[c].all);
+            }
             for (name, loc) in flow.classes[c].fields.clone() {
                 if name.starts_with(stem) && flow.ask(Question::Filled(short(loc))) {
                     out.push(name);

@@ -87,6 +87,7 @@ scripts!(NESTED "nested", SIGNS "signs", STEPS "steps", WALKS "walks");
 scripts!(
     DEEPEST "deepest",
     NAMES "names",
+    PARTLY "partly",
     REFUSING "refusing",
     VARIED "varied",
     WAITING "waiting"
@@ -440,8 +441,22 @@ fn open_mirror(lua: &mut Lua, subscribed: &Subscribed) -> Result<(), LuaError> {
     vm.raw_set_field(globals, b"Mirror", object)
 }
 
-/// The files that `require` and `dofile` of a host with loaders of its own know, by their paths.
+/// The files that `require` and `dofile` of a host with loaders of its own know, by their paths: in a closed program those
+/// that it names.
+#[cfg(not(any(feature = "interpreter", feature = "open")))]
 const PARTS: [Script; 1] = [("scripts/part", include_str!("scripts/part.lua"))];
+#[cfg(any(feature = "interpreter", feature = "open"))]
+const PARTS: [Script; 4] = [
+    ("scripts/part", include_str!("scripts/part.lua")),
+    ("scripts/sub_alpha", include_str!("scripts/sub_alpha.lua")),
+    ("scripts/sub_beta", include_str!("scripts/sub_beta.lua")),
+    // No program was compiled with this one, which is the same under a name as long.
+    ("scripts/cub_alpha", include_str!("scripts/sub_alpha.lua")),
+];
+/// Those that only a loader has when the program runs.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+const LATER: [Script; 2] =
+    [("scripts/sub_new", "return { name = 'new' }"), ("scripts/apart", "return { name = 'apart' }")];
 
 /// The host's own `require` and `dofile`. `prepares`: it loads all files at once, makes a new function of one each time it is
 /// to run and keeps what modules give; else the library does all that.
@@ -2793,13 +2808,16 @@ fn coroutine_host_callback_panic_retires_state_matching_interpreter() {
     });
 }
 
+/// The memory of all that is still in use.
+#[cfg(any(feature = "open", feature = "interpreter"))]
+fn held(world: &mut World) -> usize {
+    world.lua.collect().expect("collected");
+    world.lua.memory()
+}
+
 /// The evaluator takes memory for the code of a function when it first runs it, and compiled code takes none.
 #[cfg(feature = "open")]
 fn runs_as_compiled(world: &mut World, function: Value, arg: f64) -> bool {
-    let mut held = |world: &mut World| {
-        world.lua.collect().expect("collected");
-        world.lua.memory()
-    };
     let before = held(world);
     assert_eq!(world.lua.call(function, &[Value::Number(arg)]), Ok(vec![Value::Number(arg + 1.0)]));
     held(world) == before
@@ -3043,6 +3061,134 @@ fn what_calls_the_hosts_own_functions_stays_compiled() {
         }
         #[cfg(feature = "open")]
         assert_eq!(world.lua.explained(), [""; 0]);
+    });
+}
+
+/// Runs a test with a program that asks its host for files whose names only a run knows, and with what the host's loader was
+/// asked for so far.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+fn with_names_known_in_part(test: impl Fn(&mut World, TableId, &Mutex<Vec<String>>) + Send + Sync) {
+    with_loaders(|world| {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let noted = asked.clone();
+        world.lua.set_loader(move |name: &engine::ModuleName| {
+            let name = name.to_string();
+            let mut files = PARTS.iter().chain(&LATER);
+            let found = files.find(|(path, _)| *path == name).map(|(_, text)| text.as_bytes().to_vec());
+            noted.lock().expect("the names").push(name);
+            found
+        });
+        #[cfg(feature = "open")]
+        world.lua.explain(true);
+        let first = world.lua.string(b"alpha").expect("a string");
+        let ways = world.exec(PARTLY, &[first]).expect("the chunk runs")[0];
+        world.lua.pin(ways).expect("pinned");
+        let Value::Table(ways) = ways else { panic!("a table") };
+        test(world, ways, &asked);
+        #[cfg(feature = "open")]
+        assert_eq!(world.lua.explained(), [""; 0]);
+    });
+}
+
+/// Files are part of the program where it knows how their names begin: they run as compiled, and nobody else is asked for
+/// them.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn files_whose_names_the_program_knows_in_part_run_as_compiled() {
+    with_names_known_in_part(|world, ways, asked| {
+        for way in ["runs", "asks", "keeps", "tries"] {
+            let function = world.lua.vm().raw_get_field(ways, way.as_bytes()).expect("a way");
+            let name = world.lua.string(b"beta").expect("a string");
+            world.lua.pin(name).expect("pinned");
+            let load = |world: &mut World| {
+                let Value::Table(made) = world.lua.call(function, &[name]).expect("it runs")[0] else { panic!("a table") };
+                let [name, step, count] = ["name", "step", "count"].map(|field| {
+                    world.lua.vm().raw_get_field(made, field.as_bytes()).expect("a field")
+                });
+                assert_eq!(world.text(name), "beta");
+                (step, count)
+            };
+            let before = held(world);
+            load(world);
+            if way != "asks" {
+                assert_eq!(held(world), before, "{way}: the code of the file runs in the evaluator");
+            }
+            let (step, count) = load(world);
+            for function in [step, count] {
+                world.lua.pin(function).expect("pinned");
+            }
+            for n in [1.0, 2.0] {
+                assert_eq!(world.lua.call(step, &[Value::Number(n)]), Ok(vec![Value::Number(n + 1.0)]));
+                assert_eq!(world.lua.call(count, &[]), Ok(vec![Value::Number(n)]), "{way}");
+            }
+            #[cfg(feature = "open")]
+            assert!(runs_as_compiled(world, step, 5.0), "{way}");
+            let (_, count) = load(world);
+            let expected = if way == "asks" { if cfg!(feature = "open") { 3.0 } else { 2.0 } } else { 0.0 };
+            assert_eq!(world.lua.call(count, &[]), Ok(vec![Value::Number(expected)]), "{way}");
+        }
+        #[cfg(feature = "open")]
+        assert_eq!(*asked.lock().expect("the names"), [""; 0]);
+        #[cfg(not(feature = "open"))]
+        let _ = asked;
+    });
+}
+
+/// The code of a file spends as much where it was compiled as where the evaluator runs it, and takes no memory for good.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_file_costs_the_same_compiled_and_loaded() {
+    with_names_known_in_part(|world, _, _| {
+        let text = "local name = ... local made = dofile(name) made.step(1) made.step(2) return made.count()";
+        let call = world.lua.load("call", text.as_bytes()).expect("a chunk");
+        world.lua.pin(call).expect("pinned");
+        let [compiled, loaded] = ["scripts/sub_alpha", "scripts/cub_alpha"].map(|path| {
+            let path = world.lua.string(path.as_bytes()).expect("a string");
+            world.lua.pin(path).expect("pinned");
+            [(); 2].map(|()| {
+                world.lua.begin_tick();
+                let fuel = world.lua.tick_fuel_left();
+                assert_eq!(world.lua.call(call, &[path]), Ok(vec![Value::Number(2.0)]));
+                let spent = fuel - world.lua.tick_fuel_left();
+                world.lua.collect().expect("collected");
+                (spent, world.lua.memory())
+            })
+        });
+        assert_eq!(compiled[0], compiled[1], "it runs in the evaluator");
+        assert_eq!(compiled[0].0, loaded[0].0);
+    });
+}
+
+/// Whatever becomes of a name, the file by just that name is run: one that nobody compiled though it begins so, and any that
+/// a metamethod names instead.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn the_file_that_is_run_is_the_one_that_was_named_whatever_was_expected() {
+    let other = |path: &str| {
+        // Handles the first `..` with an object that handles the second one, so that nothing is left of what was known.
+        format!("setmetatable({{}}, {{ __concat = function() return setmetatable({{}}, {{ __concat = function() return '{path}' end }}) end }})")
+    };
+    let part = |path: &str| format!("setmetatable({{}}, {{ __concat = function(before) return '{path}' end }})");
+    let cases = [
+        ("'new'".to_owned(), "new"),
+        ("'alpha'".to_owned(), "alpha"),
+        (other("scripts/apart"), "apart"),
+        (other("scripts/part"), "part"),
+        (other("scripts/sub_beta"), "beta"),
+        (part("/apart"), "apart"),
+        (part("/part"), "part"),
+        (part("/sub_beta"), "beta"),
+    ];
+    with_names_known_in_part(|world, ways, _| {
+        for way in ["runs", "keeps", "tries", "asks"] {
+            for (name, expected) in &cases {
+                // Both forms of a path name the same file.
+                let text = format!("local ways = ... return ways.{way}({name}).name");
+                let text = if way == "asks" { text.replace("'/", "'.").replace("scripts/", "scripts.") } else { text };
+                let given = world.exec(("new", &text), &[Value::Table(ways)]).expect("it runs");
+                assert_eq!(world.text(given[0]), *expected, "{text}");
+            }
+        }
     });
 }
 

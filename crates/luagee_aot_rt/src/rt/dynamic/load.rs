@@ -163,8 +163,6 @@ fn find(vm: &mut Vm, name: &[u8], as_module: bool) -> Result<Found, String> {
     if let Some(file) = compiled {
         let mut f = Func::new(file.entry, file.quick, file.proto);
         f.env = vm.environment().at() as u32;
-        // The compiled code of a file that is watched is for where the program itself runs it.
-        f.fresh = vm.is_watching();
         return Ok(Found::Compiled(vm.new_func(f), file.compile_fuel));
     }
     let module = module_name(name)?;

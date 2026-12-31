@@ -340,6 +340,10 @@ impl Vm {
             if needs_c {
                 vm.enter_c()?;
             }
+            if vm.is_watching() {
+                // If the program runs the file but once, this is when.
+                vm.vouch_for(f);
+            }
             let res = vm.nested(f, Args { base, n: 0 });
             if needs_c {
                 vm.leave_c();

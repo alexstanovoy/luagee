@@ -194,7 +194,8 @@ fn digest(ty: &Ty) -> u64 {
     let num = ty.num;
     (ty.tags, num.lo.to_bits(), num.hi.to_bits()).hash(&mut state);
     (num.frac, num.neg_zero, num.nan, num.far).hash(&mut state);
-    (ty.objs.as_ref().map(Set::id), &ty.strs, &ty.stems).hash(&mut state);
+    (ty.objs.as_ref().map(Set::id), &ty.strs).hash(&mut state);
+    (&ty.stems, ty.unsure).hash(&mut state);
     state.finish()
 }
 

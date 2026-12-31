@@ -1774,11 +1774,11 @@ impl<'a> Flow<'a> {
             values.join(&self.read(self.classes[c].all));
             keys.join(&self.read(self.classes[c].keys));
             // A field made later must bring this function back: reading `all` does.
-            if !(keys.has(STR) && keys.strs.is_none() && keys.stems.is_none()) {
+            if !(keys.has(STR) && keys.stems().is_none()) {
                 for at in 0..self.classes[c].fields.len() {
                     if self.is_ever_filled(self.classes[c].fields[at].1) {
                         keys.join(&Ty::string(&self.classes[c].fields[at].0));
-                        if keys.strs.is_none() && keys.stems.is_none() {
+                        if keys.stems().is_none() {
                             break;
                         }
                     }
@@ -3026,17 +3026,18 @@ impl<'a> Flow<'a> {
                 None => beginning(parts),
             };
         }
-        let mut result = Ty::STR;
         let mut right = parts[parts.len() - 1].clone();
         for left in parts[..parts.len() - 1].iter().rev() {
-            let tables = left.has(TABLE | ty::USER) || right.has(TABLE | ty::USER);
-            if tables {
+            let mut text = prefixed(left, &right);
+            if left.has(TABLE | ty::USER) || right.has(TABLE | ty::USER) {
                 let given = self.meta_call(&[left, &right], "__concat", &[left, &right], site);
-                right = given.or(&Ty::STR);
-            } else {
-                right = Ty::STR;
+                if given.has(STR) && given.stems().is_none() {
+                    // A metamethod may give any string. What the others begin with is still worth to know.
+                    text = text.among_others();
+                }
+                text.join(&given);
             }
-            result.join(&right);
+            right = text;
         }
         right
     }
@@ -3241,16 +3242,40 @@ fn beginning(parts: &[Ty]) -> Ty {
         .count();
     match joined(&parts[..constant]) {
         Some(stem) if constant > 0 => Ty::starting_with(stem.into()),
+        // A number's text begins like none of the strings it might be instead.
+        _ if !parts[0].only(STR) => Ty::STR,
         _ => Ty {
             strs: None,
-            // A number's text begins like none of the strings it might be instead.
-            stems: parts[0]
-                .stems()
-                .filter(|_| parts[0].only(STR))
-                .map(Into::into),
-            ..Ty::STR
+            stems: parts[0].likely_stems().map(Into::into),
+            ..parts[0].clone()
         },
     }
+}
+
+/// The strings that `..` makes of two values without a metamethod, by what they begin with.
+fn prefixed(left: &Ty, right: &Ty) -> Ty {
+    let (left, right) = (left.keep(STR | NUM), right.keep(STR | NUM));
+    let Some(starts) = left.likely_stems().filter(|_| left.only(STR)) else {
+        // A number's text begins like none of the strings it might be instead.
+        return Ty::STR;
+    };
+    let ends = right
+        .likely_stems()
+        .filter(|_| right.unsure || right.only(STR));
+    let (ends, unsure) = match (left.strings(), ends) {
+        // All of the left one is known, so what comes after it is the beginning of the right one.
+        (Some(_), Some(ends)) => (ends, right.unsure),
+        _ => (&[Name::from(&b""[..])][..], left.unsure),
+    };
+    let mut all = Ty::BOTTOM;
+    for (start, end) in starts
+        .iter()
+        .flat_map(|start| ends.iter().map(move |end| (start, end)))
+    {
+        let text = Ty::starting_with([&start[..], &end[..]].concat().into());
+        all.join(&if unsure { text.among_others() } else { text });
+    }
+    all
 }
 
 /// The kinds `type` names so.

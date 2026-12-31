@@ -524,6 +524,9 @@ pub struct Ty {
     pub strs: Option<Rc<[Name]>>,
     /// When they are not: what each begins with, if that is known.
     pub stems: Option<Rc<[Name]>>,
+    /// Those are only what some of them begin with, while others may be any: whoever looks for the files that a program may
+    /// ask for goes by it, and nobody relies on it.
+    pub unsure: bool,
 }
 
 const NO_NUM: Num = Num::int(f64::INFINITY, f64::NEG_INFINITY);
@@ -532,6 +535,16 @@ impl Default for Ty {
     fn default() -> Ty {
         Ty::BOTTOM
     }
+}
+
+/// Some of the beginnings in either of two sorted lists: the shortest ones, so that it comes to an end when a loop puts
+/// more and more before a string.
+fn shortest(a: &[Name], b: &[Name]) -> Rc<[Name]> {
+    let mut all = merge(a, b).to_vec();
+    all.sort_by_key(|stem| stem.len());
+    all.truncate(STEMS);
+    all.sort_unstable();
+    all.into()
 }
 
 /// What is in either of two sorted lists.
@@ -566,6 +579,7 @@ impl Ty {
             objs: None,
             strs: None,
             stems: None,
+            unsure: false,
         }
     }
 
@@ -602,6 +616,15 @@ impl Ty {
             stems: (!stem.is_empty()).then(|| Rc::from([stem])),
             ..Ty::STR
         }
+    }
+
+    /// It among strings that may begin in any other way.
+    pub fn among_others(mut self) -> Ty {
+        if self.has(STR) {
+            self.stems = self.strs.take().or(self.stems);
+            self.unsure = self.stems.is_some();
+        }
+        self
     }
 
     pub fn bool(b: bool) -> Ty {
@@ -691,6 +714,12 @@ impl Ty {
 
     /// What every string it can be begins with, when that is known.
     pub fn stems(&self) -> Option<&[Name]> {
+        let known = self.stems.as_deref().filter(|_| !self.unsure);
+        self.strs.as_deref().or(known)
+    }
+
+    /// What strings it can be begin with, as far as any is known: there may be others.
+    pub fn likely_stems(&self) -> Option<&[Name]> {
         self.strs.as_deref().or(self.stems.as_deref())
     }
 
@@ -720,14 +749,27 @@ impl Ty {
                 (Some(a), Some(b)) => Some(merge(a, b)).filter(|all| all.len() <= STRINGS),
                 _ => None,
             };
-            let stems = match (self.stems(), o.stems()) {
-                _ if strs.is_some() => None,
-                _ if !self.has(STR) => o.stems.clone(),
-                (Some(a), Some(b)) => Some(merge(a, b)).filter(|all| all.len() <= STEMS),
-                _ => None,
+            let (stems, unsure) = match (self.stems(), o.stems()) {
+                _ if strs.is_some() => (None, false),
+                _ if !self.has(STR) => (o.stems.clone(), o.unsure),
+                (Some(a), Some(b)) => {
+                    let all = Some(merge(a, b)).filter(|all| all.len() <= STEMS);
+                    (all, false)
+                }
+                // What was sure of the strings on one side is nothing to go by with any others.
+                _ => {
+                    let some = |ty: &Ty| ty.stems.clone().filter(|_| ty.unsure);
+                    let both = match (some(self), some(o)) {
+                        (Some(a), Some(b)) => Some(shortest(&a, &b)),
+                        (a, b) => a.or(b),
+                    };
+                    let unsure = both.is_some();
+                    (both, unsure)
+                }
             };
-            changed |= before_tags & STR != 0 && (strs != self.strs || stems != self.stems);
-            (self.strs, self.stems) = (strs, stems);
+            changed |= before_tags & STR != 0
+                && (strs != self.strs || stems != self.stems || unsure != self.unsure);
+            (self.strs, self.stems, self.unsure) = (strs, stems, unsure);
         }
         if o.has(NUM) {
             let num = if self.has(NUM) {
@@ -789,7 +831,7 @@ impl Ty {
             kept.num = NO_NUM;
         }
         if !kept.has(STR) {
-            (kept.strs, kept.stems) = (None, None);
+            (kept.strs, kept.stems, kept.unsure) = (None, None, false);
         }
         if let (Some(objs), false) = (&self.objs, kept.has(TABLE) && kept.has(FUNC)) {
             let [tables, functions] = objs.halves();
@@ -937,6 +979,46 @@ mod tests {
         assert!((-some).neg_zero);
         assert!(!(Num::int(0.0, 3.0) * Num::int(-2.0, 5.0)).is_int());
         assert!((Num::int(1.0, 3.0) * Num::int(-2.0, 5.0)).is_int());
+    }
+
+    #[test]
+    fn beginnings_that_are_unsure_outlast_any_other_string_in_whatever_order_they_are_joined() {
+        let name = |text: &str| Name::from(text.as_bytes());
+        let begins = |text: &str| Ty::starting_with(name(text));
+        let types = [
+            begins("a/").among_others(),
+            begins("b/").among_others(),
+            begins("sure/"),
+            Ty::string(&name("one")),
+            Ty::STR,
+            Ty::NIL,
+        ];
+        let expected = Ty::NIL.or(&begins("a/").or(&begins("b/")).among_others());
+        assert_eq!(expected.likely_stems().map(<[Name]>::len), Some(2));
+        assert_eq!(expected.stems(), None);
+        for from in 0..types.len() {
+            for step in [1, 5] {
+                let order = (0..types.len()).map(|i| &types[(from + i * step) % types.len()]);
+                let joined = order.fold(Ty::BOTTOM, |all, ty| all.or(ty));
+                assert_eq!(joined, expected, "from {from} by {step}");
+                assert!(!joined.clone().join(&expected));
+            }
+        }
+        assert_eq!(begins("sure/").or(&Ty::STR), Ty::STR);
+    }
+
+    #[test]
+    fn a_loop_that_puts_ever_more_before_a_string_comes_to_an_end() {
+        let mut path = Ty::starting_with(Name::from(&b"z"[..])).among_others();
+        let grows = |path: &mut Ty| {
+            let longer = path.likely_stems().expect("some").iter();
+            let longer = longer.map(|stem| Name::from([b"a", &stem[..]].concat()));
+            let longer: Vec<Ty> = longer
+                .map(|stem| Ty::starting_with(stem).among_others())
+                .collect();
+            longer.iter().fold(false, |grew, ty| path.join(ty) | grew)
+        };
+        assert_eq!((0..100).take_while(|_| grows(&mut path)).count(), STEMS - 1);
     }
 
     #[test]

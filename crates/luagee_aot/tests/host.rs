@@ -117,7 +117,9 @@ fn translate_folder(folder: &Path, mut host: Host, fuel: bool) -> String {
         .expect("the scripts")
         .map(|entry| entry.expect("an entry").path())
         .collect();
-    paths.retain(|path| path.is_file());
+    // Only a program that may load more asks for files whose names it does not know.
+    let is_partly = |path: &PathBuf| path.file_stem().is_some_and(|stem| stem == "partly");
+    paths.retain(|path| path.is_file() && (host.loads_more || !is_partly(path)));
     paths.sort();
     let entries = paths.iter().map(|path| {
         let name = path.file_stem().expect("a file").to_string_lossy();
@@ -230,6 +232,20 @@ fn a_host_drives_a_compiled_program_that_counts_fuel_and_changes_threads() {
 #[test]
 fn a_host_loads_sources_nobody_compiled_into_a_compiled_program() {
     run("host_open", "open,fuel,send", &translate(true, true));
+}
+
+/// Where a program knows how the names of some files begin, all that begin so are part of it.
+#[test]
+fn files_whose_names_are_known_in_part_are_compiled_with_the_program() {
+    let programs = translate(true, true);
+    let mut programs = programs.iter();
+    let (_, text) = programs
+        .find(|(name, _)| *name == "loaders")
+        .expect("the program");
+    for name in ["sub_alpha", "sub_alpha.lua", "sub_beta", "sub_beta.lua"] {
+        let chunk = format!("Chunk {{ name: \"scripts/{name}\", ");
+        assert!(text.contains(&chunk), "{name}");
+    }
 }
 
 #[test]
