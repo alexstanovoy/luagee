@@ -2190,7 +2190,8 @@ impl Vm {
         let is_module = usize::from(facts.flags) & MODULE != 0;
         let first = once && if is_module { !facts.ran } else { vouched };
         if fresh || once && !first {
-            if self.x.explaining.is_on() && once && facts.flags & TOLD == 0 {
+            let again = once && !first;
+            if again && self.x.explaining.is_on() && facts.flags & TOLD == 0 {
                 facts.flags |= TOLD;
                 self.explain_another_run(proto as u32);
             }

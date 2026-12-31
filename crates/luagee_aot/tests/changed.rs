@@ -575,6 +575,35 @@ print(first, (again(2)), (again(3)), run('return 4'))
     );
 }
 
+/// The code of a module is compiled for the one time it runs. Where that has globals of its own the evaluator runs it,
+/// but nothing runs again.
+#[test]
+fn a_module_that_runs_for_the_first_time_is_not_told_of_as_one_that_runs_again() {
+    let first = "run('setfenv(0, setmetatable({}, { __index = _G }))')\nprint(area())";
+    let again = "print(area())\nrun('package.loaded[\"modules.shapes\"] = nil')\nprint(area())";
+    let programs = [("first", first), ("again", again)].map(|(name, text)| Program {
+        name: name.to_owned(),
+        folder: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host/scripts"),
+        chunk: "main.lua".to_owned(),
+        text: format!(
+            "local function area() return require('modules.shapes').area(3, 4) end\n\
+             local function run(text) return assert(loadstring(text .. ' --' .. tostring(1)))() end\n\
+             {text}\n"
+        )
+        .into_bytes(),
+    });
+    let batch = Batch::build("changed_first", &programs, &Options::default());
+    let told = programs.each_ref().map(|program| {
+        let (ended, told) = batch.run_saying(program, &[("LUAGEE_AOT_EXPLAIN", "1")]);
+        assert_eq!(program.interpret().difference(&ended), None);
+        let lines = told.lines();
+        lines
+            .filter(|line| line.contains("compiled to run once"))
+            .count()
+    });
+    assert_eq!(told, [0, 1]);
+}
+
 const ADVERSARIAL_TOLERANT_LUA: &str = "\
 Cfg = { level = 1 }
 Other = { tag = 10 }
