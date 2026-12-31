@@ -49,7 +49,10 @@ pub fn sha256(text: &[u8]) -> Digest {
         true => BLOCK,
         false => 2 * BLOCK,
     };
-    let bits = (text.len() as u64).wrapping_mul(8);
+    let bits = u64::try_from(text.len())
+        .ok()
+        .and_then(|n| n.checked_mul(8));
+    let bits = bits.expect("the length of a text in bits fits in 64 of them");
     tail[end - LENGTH..end].copy_from_slice(&bits.to_be_bytes());
     for block in &last[..end / BLOCK] {
         compress(&mut state, block);
