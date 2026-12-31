@@ -448,6 +448,17 @@ pub(super) enum Observers {
     Expected,
 }
 
+/// Where finalizers are to run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Chance {
+    /// In the middle of compiled code: only those do that it reckons with.
+    Compiled,
+    /// Where anybody's code may run.
+    Open,
+    /// Before a function of the host. That has room to run where others have none, and must not fail for them.
+    Host,
+}
+
 /// Restores [`Vm::run_finalizers`] state on every exit path, including host-panic unwinds.
 struct FinalizerScope<'a> {
     vm: &'a mut Vm,
@@ -486,7 +497,7 @@ impl Vm {
         if self.x.condemned.is_empty() {
             Ok(())
         } else {
-            self.run_waiting(live)
+            self.run_waiting(live, Chance::Open)
         }
     }
 
@@ -503,22 +514,26 @@ impl Vm {
         }
     }
 
+    /// What the host's function fails with is said to be where that is called, and it is not called once the fuel ended.
     #[inline(never)]
     #[cold]
     fn finalize_before_host(&mut self, live: &[Value]) -> R<()> {
         if self.x.observers == Observers::Found {
             self.notice_observers()?;
         }
-        self.run_waiting(live)
+        let here = self.save_here();
+        self.run_waiting(live, Chance::Host)?;
+        self.restore_here(here);
+        self.burn(0)
     }
 
     #[inline(never)]
     #[cold]
-    fn run_waiting(&mut self, live: &[Value]) -> R<()> {
+    fn run_waiting(&mut self, live: &[Value], chance: Chance) -> R<()> {
         if self.x.hosting > 0 || self.x.finalizing > 0 {
             return Ok(());
         }
-        self.run_finalizers(live, true)
+        self.run_finalizers(live, chance)
     }
 
     /// [`Vm::poll`] in a program without finalizers and weak tables: nothing it can see happens.
@@ -541,7 +556,12 @@ impl Vm {
         if self.x.finalizing > 0 || self.x.condemned.is_empty() {
             return Ok(());
         }
-        self.run_finalizers(live, openly || !self.is_watching())
+        let chance = if openly || !self.is_watching() {
+            Chance::Open
+        } else {
+            Chance::Compiled
+        };
+        self.run_finalizers(live, chance)
     }
 
     /// Frees what is dead without running queued finalizers.
@@ -564,7 +584,7 @@ impl Vm {
     #[inline(never)]
     #[cold]
     pub(crate) fn run_pending_finalizers(&mut self, live: &[Value]) -> R<()> {
-        self.run_finalizers(live, true)
+        self.run_finalizers(live, Chance::Open)
     }
 
     /// Frees what is dead, and runs the finalizers.
@@ -575,7 +595,7 @@ impl Vm {
         if self.x.condemned.is_empty() {
             Ok(())
         } else {
-            self.run_finalizers(live, true)
+            self.run_finalizers(live, Chance::Open)
         }
     }
 
@@ -947,11 +967,10 @@ impl Vm {
     }
 
     /// Runs the queued finalizers. One that collects runs those after it before it ends itself; one that fails leaves
-    /// them to the next collection, and its error to the code that asked for this one. Unless anybody's code may run
-    /// here (`openly`), only those do that compiled code reckons with. The first of the others waits, and so do all behind
-    /// it: they run in their order.
+    /// them to the next collection, and its error to the code that asked for this one. The first that has no chance to run
+    /// here waits, and so do all behind it: they run in their order.
     #[cold]
-    fn run_finalizers(&mut self, live: &[Value], openly: bool) -> R<()> {
+    fn run_finalizers(&mut self, live: &[Value], chance: Chance) -> R<()> {
         let base = self.top;
         self.reserve(live.len())?;
         self.stack[base..base + live.len()].copy_from_slice(live);
@@ -966,7 +985,7 @@ impl Vm {
         loop {
             match scope.vm.x.condemned.front().copied() {
                 None => break Ok(()),
-                Some(user) => match scope.vm.finalize(user, openly) {
+                Some(user) => match scope.vm.finalize(user, chance) {
                     Ok(true) => {}
                     Ok(false) => break Ok(()),
                     Err(thrown) => break Err(thrown),
@@ -976,14 +995,19 @@ impl Vm {
     }
 
     /// Runs the finalizer of the first in the queue; false if it has to wait.
-    fn finalize(&mut self, user: Value, openly: bool) -> R<bool> {
+    fn finalize(&mut self, user: Value, chance: Chance) -> R<bool> {
         let finalizer = self.metamethod_of(self.x.users[user.at()].meta, Tm::Gc);
         // It may be gone since the userdata died.
         let gone = finalizer == NIL;
-        if !gone && !openly && !self.is_expected(finalizer, user)? {
-            return Ok(false);
-        }
         if !gone {
+            let runs = match chance {
+                Chance::Compiled => self.is_expected(finalizer, user)?,
+                Chance::Open => true,
+                Chance::Host => self.has_room_for(finalizer),
+            };
+            if !runs {
+                return Ok(false);
+            }
             self.pay(4_u64)?;
         }
         self.x.condemned.pop_front();

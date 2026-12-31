@@ -436,6 +436,14 @@ impl Vm {
         res
     }
 
+    /// Whether the runtime can call a function from here and have it run. The library's and the host's take no level.
+    pub(super) fn has_room_for(&self, f: Value) -> bool {
+        let level = if self.resolves_to_lua(f) { CALL } else { 0 };
+        (level == 0 || self.depth + level <= CALL_DEPTH)
+            && self.stack_depth + level <= STACK_LIMIT
+            && self.x.c_depth + 2 <= super::MAX_C_DEPTH
+    }
+
     #[inline(always)]
     fn run_nested<T>(
         &mut self,

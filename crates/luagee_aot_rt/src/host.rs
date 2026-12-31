@@ -292,13 +292,10 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     if stack_depth >= STACK_LIMIT || vm.stack_below_floor() {
         return Err(rt::Thrown);
     }
+    // Nothing the host can see happens once the fuel has ended (caller AST Call already paid 1).
+    vm.burn(0)?;
     vm.finalize_waiting(&[me])?;
     vm.enter_c()?;
-    // Nothing the host can see happens once the fuel has ended (caller AST Call already paid 1).
-    if let Err(thrown) = vm.burn(0) {
-        vm.leave_c();
-        return Err(thrown);
-    }
     let prev_here = vm.save_here();
     vm.x.hosting += 1;
     let n = {

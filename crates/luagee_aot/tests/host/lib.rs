@@ -78,9 +78,15 @@ scripts!(
     MAKING "making"
 );
 #[cfg(feature = "open")]
-scripts!(SIGNS "signs", STEPS "steps", WALKS "walks");
+scripts!(NESTED "nested", SIGNS "signs", STEPS "steps", WALKS "walks");
 #[cfg(any(feature = "interpreter", feature = "open"))]
-scripts!(NAMES "names", VARIED "varied", WAITING "waiting");
+scripts!(
+    DEEPEST "deepest",
+    NAMES "names",
+    REFUSING "refusing",
+    VARIED "varied",
+    WAITING "waiting"
+);
 
 const HASHES: [[u64; 2]; 2] = [[0, 0], [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]];
 
@@ -2444,6 +2450,83 @@ fn a_program_that_knows_of_no_host_has_its_objects_finalized_while_a_call_runs()
         assert_eq!(world.exec(("new", text), &[many, event]), Ok(vec![many]));
         let count = *count.lock().expect("the count");
         assert!(count > MANY - ROOM / HELD, "{count} were finalized");
+    });
+}
+
+/// A model for `newproxy` whose finalizer is loaded code. It counts in the global `ran`.
+#[cfg(any(feature = "open", feature = "interpreter"))]
+fn model(world: &mut World) -> Value {
+    let text = "ran = 0
+        local model = newproxy(true)
+        getmetatable(model).__gc = function() ran = ran + 1 end
+        return model";
+    let model = world.exec(("model", text), &[]).expect("it runs")[0];
+    world.lua.pin(model).expect("pinned");
+    model
+}
+
+/// Where calls are nested too deep for another one, `xpcall` still calls a function of the host. A finalizer that waits
+/// there has no room to run: it waits on, whichever level left it.
+#[cfg(any(feature = "open", feature = "interpreter"))]
+#[test]
+fn a_handler_of_the_host_is_called_where_a_finalizer_has_no_room() {
+    let limits = limits().with_fuel_per_call(1 << 40).with_fuel_per_tick(1 << 40);
+    on_its_stack(limits, || {
+        let world = &mut World::open(limits, HASHES[0]);
+        let (model, handler) = (model(world), world.lua.global("Shout").expect("a function"));
+        let levels = 180..=200;
+        let count = levels.clone().count();
+        for level in levels {
+            world.lua.set_gc_stress(GcStress::Full);
+            let given = world.exec(DEEPEST, &[model, handler, Value::Number(level.into())]).expect("it runs");
+            assert_eq!(given[0], Value::Boolean(false));
+            let said = world.text(given[1]);
+            assert!(said.contains("STACK OVERFLOW"), "level {level}: {said}");
+            world.lua.set_gc_stress(GcStress::Off);
+            world.lua.collect().expect("collected");
+        }
+        let Ok(Value::Number(ran)) = world.lua.global("ran") else { panic!("a count") };
+        assert!(ran > 0.0 && ran <= count as f64, "{ran} of {count} ran");
+    });
+}
+
+/// The same where native calls are nested as deep as they may be, or any calls: whether there is room for the host's
+/// function has nothing to do with a finalizer that waits.
+#[cfg(feature = "open")]
+#[test]
+fn a_finalizer_that_waits_takes_no_function_of_the_host_its_room() {
+    for (limits, handles) in [(limits().with_call_depth(100), false), (Limits::DEFAULT, false), (Limits::DEFAULT, true)] {
+        on_its_stack(limits, || {
+            let world = &mut World::open(limits, HASHES[0]);
+            let model = model(world);
+            world.lua.set_gc_stress(GcStress::Full);
+            let mut nest = |model: Value, levels: u32| {
+                let given = world.exec(NESTED, &[model, Value::Number(levels.into()), Value::Boolean(handles)]);
+                world.text(given.expect("errors are caught")[1])
+            };
+            let last = (20..=200).find(|levels| nest(Value::Nil, *levels) != "scripts").expect("an end");
+            for levels in last - 10..=last + 10 {
+                assert_eq!(nest(model, levels), nest(Value::Nil, levels), "{levels} levels");
+            }
+        });
+    }
+}
+
+/// The host refuses something in a call before which finalizers ran: what it says is placed where it was called.
+#[cfg(any(feature = "open", feature = "interpreter"))]
+#[test]
+fn what_the_host_refuses_after_finalizers_ran_is_placed_where_it_was_called() {
+    let limits = limits().with_fuel_per_call(1 << 40).with_fuel_per_tick(1 << 40);
+    on_its_stack(limits, || {
+        let world = &mut World::open(limits, HASHES[0]);
+        let model = model(world);
+        world.lua.set_gc_stress(GcStress::Full);
+        let count = Value::Number(50.0);
+        let said = world.exec(REFUSING, &[model, count]).expect("it runs")[0];
+        assert_eq!(world.text(said), "refusing:3: refused: text");
+        world.lua.set_gc_stress(GcStress::Off);
+        world.lua.collect().expect("collected");
+        assert_eq!(world.lua.global("ran"), Ok(count));
     });
 }
 
