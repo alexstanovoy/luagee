@@ -50,8 +50,10 @@ pub struct Strangers {
     familiar: HashMap<u32, Ty>,
     /// All they can get at.
     pub known: BTreeSet<Obj>,
-    /// The places whose types are what their values have in common.
+    /// The places whose types are what their values have in common; and which of them are parameters. Strangers give
+    /// these what they like, however often the program gives the same.
     wide: HashSet<LocId>,
+    params: HashSet<LocId>,
     /// The places the program's author says anybody may change, and those they are likely to.
     varies: Vec<Name>,
     /// The oldest first.
@@ -85,6 +87,7 @@ impl Strangers {
     /// A place is no more; its number may be given to another.
     pub(super) fn forget_place(&mut self, loc: LocId) {
         self.wide.remove(&loc);
+        self.params.remove(&loc);
     }
 
     /// The places that are its own.
@@ -143,6 +146,7 @@ impl Flow<'_> {
             familiar: HashMap::default(),
             known: BTreeSet::new(),
             wide: HashSet::default(),
+            params: HashSet::default(),
             varies: varies.collect(),
             varying: BTreeSet::new(),
             asks: false,
@@ -588,8 +592,8 @@ impl Flow<'_> {
     // --- what they can get at -------------------------------------------------------------------------------
 
     /// Follows everything strangers can get at from what they have: the globals and all the library, what the program
-    /// hands them, what it raises, what goes in and out of coroutines, and what leads from there to more. True if that
-    /// is more than before.
+    /// hands them, what it raises, what goes in and out of coroutines, the metatables of userdata and of what buffers
+    /// decode, and what leads from there to more. True if that is more than before.
     fn find_known(&mut self) -> bool {
         let Some(strangers) = &self.strangers else {
             return false;
@@ -597,7 +601,8 @@ impl Flow<'_> {
         let mut known = strangers.known.clone();
         let mut next: Vec<Obj> = strangers.handed.iter().flat_map(Set::iter).collect();
         next.extend((GLOBALS..lib::TABLES).map(|c| c as Obj));
-        for loc in [self.thrown, self.into, self.out] {
+        let none = &self.classes[0];
+        for loc in [self.thrown, self.into, self.out, none.meta, none.other] {
             next.extend(self.locs[loc].ty.each_object());
         }
         next.extend(known.iter());
@@ -725,7 +730,11 @@ impl Flow<'_> {
                     let f = (o - FUNCTION) as FuncId;
                     let params = &self.hir.funcs[f].params;
                     let params = params.iter().map(|param| self.vars[*param]);
-                    params.chain([self.infos[f].extra]).collect()
+                    let places: Vec<LocId> = params.chain([self.infos[f].extra]).collect();
+                    if let Some(strangers) = &mut self.strangers {
+                        strangers.params.extend(&places);
+                    }
+                    places
                 }
                 c => {
                     // The keys are those of the program: a new one is another matter.
@@ -786,7 +795,11 @@ impl Flow<'_> {
             return None;
         }
         let place = &self.locs[loc];
-        Some(in_common(&place.ty.clone().or(ty), place.writes))
+        let writes = match strangers.params.contains(&loc) {
+            true => u8::MAX,
+            false => place.writes,
+        };
+        Some(in_common(&place.ty.clone().or(ty), writes))
     }
 
     // --- places that vary -----------------------------------------------------------------------------------
@@ -857,6 +870,13 @@ impl Flow<'_> {
         let Some(any) = self.anything() else {
             return;
         };
+        if self.is_hosted() {
+            // The host is given what the main chunk returns.
+            let given = self.results(self.main).unwrap_or_default();
+            for ty in given.vals.iter().chain(&given.rest) {
+                self.hand_over(ty);
+            }
+        }
         for (f, globals) in chunks {
             let globals = globals.unwrap_or(GLOBALS);
             self.join(self.infos[*f].env, &Ty::obj(globals as Obj));

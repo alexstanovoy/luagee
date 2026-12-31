@@ -519,6 +519,62 @@ print(pcall(loop, 1, run('return function(x) return x end')))
     );
 }
 
+/// A function the program calls once itself is no function that runs once if unknown code has its value: its later calls
+/// would all run in the evaluator, which whoever asks is told of.
+#[test]
+fn a_function_that_was_given_away_runs_as_compiled_however_often_it_is_called() {
+    let cases = cases();
+    let batch = counting_fuel(&cases);
+    let given_away: Vec<&Program> = cases
+        .iter()
+        .filter(|case| case.name.contains("escaping"))
+        .collect();
+    assert!(given_away.len() > 10, "{} cases", given_away.len());
+    let wrong = support::each(&given_away, |case| {
+        let (expected, fuel) = case.interpret_counting();
+        let settings = [("LUAGEE_AOT_EXPLAIN", "1")];
+        let (ended, told) = batch.run_saying(case, &settings);
+        let spent = batch.run_counting(case, PLAIN).1;
+        let differs = expected.difference(&ended);
+        let differs = differs.or_else(|| (!told.is_empty()).then_some(told));
+        let differs =
+            differs.or_else(|| (fuel != spent).then(|| format!("{spent} units, not {fuel}")));
+        differs.map(|what| format!("{}: {what}", case.name))
+    });
+    let wrong: Vec<String> = wrong.into_iter().flatten().collect();
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Unknown code finds a function in a way nobody reckoned with: among the calls under way.
+#[test]
+fn a_function_that_was_to_run_once_and_is_called_again_is_told_of() {
+    let text = "\
+local function run(text, ...) return assert(loadstring(text .. ' --' .. tostring(1), '@mod.lua'))(...) end
+local function setup(n)
+  local made = { n }
+  local again = run('return debug.getinfo(2, \"f\").func')
+  return made[1], again
+end
+local first, again = setup(1)
+print(first, (again(2)), (again(3)), run('return 4'))
+";
+    let programs = [Program {
+        name: "again".to_owned(),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "main.lua".to_owned(),
+        text: text.as_bytes().to_vec(),
+    }];
+    let batch = Batch::build("changed_again", &programs, &Options::default());
+    let (ended, told) = batch.run_saying(&programs[0], &[("LUAGEE_AOT_EXPLAIN", "1")]);
+    assert_eq!(programs[0].interpret().difference(&ended), None);
+    assert_eq!(
+        told.lines().collect::<Vec<_>>(),
+        [
+            "luagee: a function of main.lua:2 was compiled to run once and is called again; from now on it runs in the evaluator"
+        ]
+    );
+}
+
 const ADVERSARIAL_TOLERANT_LUA: &str = "\
 Cfg = { level = 1 }
 Other = { tag = 10 }

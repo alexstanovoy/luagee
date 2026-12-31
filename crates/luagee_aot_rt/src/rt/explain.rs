@@ -63,10 +63,22 @@ impl Vm {
         } else {
             "functions now run"
         };
-        let text = format!(
+        self.tell(format!(
             "{place} was {was}, set to {}{at}; {functions} {run} in the evaluator",
             self.shown_value(what.value),
-        );
+        ));
+    }
+
+    /// A function that was compiled to run once is called again.
+    #[cold]
+    pub(super) fn explain_another_run(&mut self, proto: u32) {
+        let function = self.known(&Known::Function(proto));
+        self.tell(format!(
+            "{function} was compiled to run once and is called again; from now on it runs in the evaluator"
+        ));
+    }
+
+    fn tell(&mut self, text: String) {
         match &mut self.x.explaining {
             Explaining::Off => {}
             Explaining::Printing => eprintln!("luagee: {text}"),

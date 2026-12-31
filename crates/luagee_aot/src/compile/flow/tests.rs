@@ -423,3 +423,51 @@ fn a_pass_repeats_the_walks_of_functions_that_nothing_changed_for() {
         );
     }
 }
+
+/// The lines of the functions that are found to run once in a program that may load any code.
+fn lines_run_once(text: &str, prepare: impl FnOnce(&mut Flow<'_>)) -> Vec<u32> {
+    let program = (Path::new(""), text.as_bytes());
+    analysed(program, false, prepare, |flow| {
+        assert!(flow.loads_more() && flow.failures.is_empty());
+        let functions = flow.hir.funcs.iter().zip(&flow.infos);
+        let once = functions.filter(|(_, info)| info.reached && info.once);
+        once.map(|(func, _)| func.line).collect()
+    })
+}
+
+#[test]
+fn a_function_with_one_call_runs_once_unless_strangers_can_get_at_it() {
+    let text = "local function setup(n) local t = {} for i = 1, n do t[i] = i end return t end
+        local function fill(t) t.filled = true return #t end
+        local function handed(n) return n + 1 end
+        function named(n) return n + 1 end
+        local shared = { method = function(n) return n + 1 end }
+        local function under_handed(n) return n + 1 end
+        local function hands(n) return under_handed(n) end
+        local own = setup(3)
+        print(fill(own), handed(1), named(2), shared.method(3), hands(4))
+        loadstring('return ' .. tostring(os.time()))(handed, shared, hands)";
+    let found = lines_run_once(text, |flow| flow.meet_strangers(&[], false));
+    // The main chunk, and the two that only prepare what it goes by.
+    assert_eq!(found, [0, 1, 2]);
+}
+
+#[test]
+fn a_function_that_the_main_chunk_gives_its_host_does_not_run_once() {
+    let text = "local function setup(n) return { n } end
+        local function step(n) return n + 1 end
+        local own = setup(1)
+        print(step(own[1]))
+        return step";
+    let meet = |hosted: bool| {
+        move |flow: &mut Flow<'_>| {
+            if hosted {
+                flow.open_host(&Host::default(), &[]);
+            }
+            flow.meet_strangers(&[], false);
+        }
+    };
+    assert_eq!(lines_run_once(text, meet(true)), [0, 1]);
+    // What a program that runs by itself returns goes nowhere.
+    assert_eq!(lines_run_once(text, meet(false)), [0, 1, 2]);
+}

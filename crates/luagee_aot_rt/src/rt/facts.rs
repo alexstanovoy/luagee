@@ -93,6 +93,8 @@ pub const CAPTURES: usize = 128;
 pub const FINALIZES: usize = 256;
 /// Syntactically pure as an `xpcall` error handler (zero calls, globals, metamethods, loops, or allocations).
 pub const FRAME_BLIND: usize = 512;
+/// Somebody who asked was told that it runs again though it was to run once. The runtime's own: no program says so.
+const TOLD: u16 = 1 << 15;
 
 // Lists of functions others refer to: none, those that call what may be any function, and those that read by it.
 pub const NOBODY: usize = 0;
@@ -2188,6 +2190,10 @@ impl Vm {
         let is_module = usize::from(facts.flags) & MODULE != 0;
         let first = once && if is_module { !facts.ran } else { vouched };
         if fresh || once && !first {
+            if self.x.explaining.is_on() && once && facts.flags & TOLD == 0 {
+                facts.flags |= TOLD;
+                self.explain_another_run(proto as u32);
+            }
             self.lose_order(watch);
             return Way::Afresh;
         }

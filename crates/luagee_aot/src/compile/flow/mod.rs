@@ -750,8 +750,9 @@ impl<'a> Flow<'a> {
         false
     }
 
-    /// A function with one call, in code that runs once and outside its loops, runs once itself; a required module
-    /// whose `package.loaded` entry cannot become falsy also runs at most once.
+    /// A function with one call, in code that runs once and outside its loops, runs once itself, unless strangers can get
+    /// at it: they may call it any number of times. A required module whose `package.loaded` entry cannot become falsy
+    /// also runs at most once.
     fn find_once(&mut self) {
         for f in 0..self.infos.len() {
             self.infos[f].once = f == self.main;
@@ -778,6 +779,7 @@ impl<'a> Flow<'a> {
                     (&info.callers[..], info.once, info.escapes, info.repeats)
                     && !caller.in_loop
                     && self.infos[caller.func].once
+                    && !self.is_function_known(f)
                 {
                     self.infos[f].once = true;
                     changed = true;
