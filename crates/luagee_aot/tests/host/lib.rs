@@ -57,6 +57,8 @@ scripts!(
 );
 #[cfg(feature = "counts")]
 scripts!(ENDLESS "endless");
+#[cfg(not(feature = "interpreter"))]
+scripts!(FLEETING "fleeting", GUARDED "guarded");
 #[cfg(any(feature = "interpreter", feature = "open"))]
 scripts!(NAMES "names");
 
@@ -164,7 +166,7 @@ fn message(result: Result<Vec<Value>, Error>) -> String {
     }
 }
 
-fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static str, HostFunction); 8] {
+fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static str, HostFunction); 11] {
     let (kept, called, given_nan) = (subscribed.clone(), subscribed.clone(), nan_bits.clone());
     [
         ("Double", Arc::new(|vm, args| {
@@ -194,6 +196,14 @@ fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static 
             let refused = [b"refused: ", what].concat();
             Err(vm.error(refused))
         })),
+        ("Attempt", Arc::new(|vm, args| {
+            let function = vm.arg(args, 0);
+            let call = std::panic::AssertUnwindSafe(|| vm.call(function, &[]));
+            let failed = std::panic::catch_unwind(call).is_err();
+            vm.results(&[Value::Boolean(failed)])
+        })),
+        ("Fail", Arc::new(|_, _| panic!("it fails"))),
+        ("Make", Arc::new(|_, _| Ok(0))),
         ("Charge", Arc::new(|vm, args| {
             let fuel = vm.check_integer(args, 0)?;
             vm.charge_fuel(fuel.unsigned_abs())?;
@@ -2156,6 +2166,60 @@ fn caught_host_callback_panic_restores_hosting_and_vm_fuel() {
             assert!(catch_unwind(AssertUnwindSafe(|| world.lua.call(nested_boom, &[]))).is_err());
         }
         assert_recovered(&mut world.lua);
+    });
+}
+
+/// A finalizer of the host panics, and the host goes on: objects made later are finalized and freed when that is due, many
+/// more than there is room for. (The interpreter does not go on after a panic.)
+#[cfg(not(feature = "interpreter"))]
+#[test]
+fn a_caught_panic_of_a_finalizer_keeps_no_later_finalizer_from_running() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const HELD: usize = 64 << 10;
+    const ROOM: usize = 8 << 20;
+    const CALLS: usize = 256;
+    const OBJECTS: usize = 16;
+    let limits = limits().with_memory(ROOM);
+    on_its_stack(limits, || {
+        let world = &mut World::open(limits, HASHES[0]);
+        let finalized = Arc::new(AtomicUsize::new(0));
+        let count = finalized.clone();
+        let finalizer: HostFunction = Arc::new(move |_, _| {
+            assert!(count.fetch_add(1, Ordering::Relaxed) > 0, "the first one panics");
+            Ok(0)
+        });
+        let finalizer = world.lua.function("finalizer", finalizer).expect("a function");
+        let vm = &mut world.lua.vm();
+        let meta = vm.new_table().expect("a table");
+        vm.raw_set_field(meta, b"__gc", finalizer).expect("set");
+        vm.pin(Value::Table(meta)).expect("pinned");
+        let make: HostFunction = Arc::new(move |vm, _| {
+            vm.userdata((), Some(meta), HELD)?;
+            Ok(0)
+        });
+        let make = world.lua.function("Make", make).expect("a function");
+        world.lua.set_global("Make", make).expect("a global");
+        let made = Value::Number(OBJECTS as f64);
+        let mut fleeting = || world.exec(FLEETING, &[made]);
+        let mut panics = || catch_unwind(AssertUnwindSafe(&mut fleeting)).is_err();
+        assert!((0..CALLS).any(|_| panics()), "a finalizer runs");
+        for call in 0..CALLS {
+            assert_eq!(fleeting(), Ok(vec![made]), "call {call}");
+        }
+        let finalized = finalized.load(Ordering::Relaxed);
+        assert!(finalized > CALLS * OBJECTS - ROOM / HELD, "{finalized} were finalized");
+    });
+}
+
+/// A function of the host catches panics of what it calls, more in one call of the program than native calls may nest.
+#[cfg(not(feature = "interpreter"))]
+#[test]
+fn panics_that_a_function_of_the_host_catches_leave_no_native_call_behind() {
+    with(|world| {
+        let times = Value::Number(500.0);
+        assert_eq!(world.exec(GUARDED, &[times]), Ok(vec![times]));
     });
 }
 

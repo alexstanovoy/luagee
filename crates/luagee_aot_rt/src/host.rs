@@ -192,10 +192,13 @@ struct NestedCallScope<'a> {
     prev_floor: rt::StackGuard,
     prev_here: rt::Site,
     top: usize,
+    c_depth: u32,
 }
 
 impl Drop for NestedCallScope<'_> {
     fn drop(&mut self) {
+        // A panic leaves native calls without counting them off, and the function of the host may go on after it.
+        self.vm.x.c_depth = self.c_depth;
         self.vm.restore_stack_floor(self.prev_floor);
         self.vm.restore_here(self.prev_here);
         self.vm.top = self.top;
@@ -738,11 +741,13 @@ impl Vm<'_> {
         let prev_here = self.vm.save_here();
         let prev_floor = self.vm.ensure_host_stack_floor();
         let called = {
+            let c_depth = self.vm.x.c_depth;
             let scope = NestedCallScope {
                 vm: self.vm,
                 prev_floor,
                 prev_here,
                 top,
+                c_depth,
             };
             scope.vm.native_nested(f, a)
         };
