@@ -68,7 +68,8 @@ scripts!(
     FLEETING "fleeting",
     GUARDED "guarded",
     LINES "lines",
-    LISTS "lists"
+    LISTS "lists",
+    MAKING "making"
 );
 #[cfg(feature = "open")]
 scripts!(SIGNS "signs", STEPS "steps", WALKS "walks");
@@ -2511,6 +2512,24 @@ mod after_a_panic {
             }
             world.lua.collect().expect("collected");
             assert!(world.lua.memory() < before + LINE, "{} bytes after {before}", world.lua.memory());
+        });
+    }
+
+    #[test]
+    fn a_module_can_be_asked_for_again() {
+        with(|world| {
+            let fails = Arc::new(AtomicBool::new(true));
+            let first = fails.clone();
+            let make: HostFunction = Arc::new(move |_, _| {
+                assert!(!first.swap(false, Ordering::Relaxed), "the first time it fails");
+                Ok(0)
+            });
+            let make = world.lua.function("Make", make).expect("a function");
+            world.lua.set_global("Make", make).expect("a global");
+            let load = set(world, MAKING, "Load");
+            assert!(unwinds(|| world.lua.call(load, &[])));
+            let given = world.lua.call(load, &[]).expect("the module runs");
+            assert_eq!(world.text(given[0]), "made");
         });
     }
 

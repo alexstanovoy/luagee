@@ -197,6 +197,21 @@ fn require(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     Err(vm.error(full))
 }
 
+/// A module whose code runs. If that ends with an error, or in a panic, the module can be asked for again.
+struct LoadingScope<'a> {
+    vm: &'a mut Vm,
+    name: Value,
+    loaded: bool,
+}
+
+impl Drop for LoadingScope<'_> {
+    fn drop(&mut self) {
+        if !self.loaded {
+            _ = self.vm.put_any(LOADED, self.name, NIL);
+        }
+    }
+}
+
 impl Vm {
     /// Runs the code of a module that is not loaded, for `require`: what that gave or left in `package.loaded`, or
     /// true. While it runs nobody else can ask for the module.
@@ -210,6 +225,12 @@ impl Vm {
         }
         self.holding(&[name, loader, NIL], |vm, held| {
             vm.put_any(LOADED, name, super::LOADING)?;
+            let mut scope = LoadingScope {
+                vm,
+                name,
+                loaded: false,
+            };
+            let vm = &mut *scope.vm;
             let req = super::function("_G", "require").unwrap_or(NIL);
             let pushed_req = vm.is_traced() && vm.top_traced_function() != Some(req);
             if pushed_req {
@@ -218,18 +239,10 @@ impl Vm {
             if maker != 0 && Some(loader) == super::function("preload", "string.buffer") {
                 vm.x.told = maker;
             }
-            let result = match vm.native_invoke(loader, &[name]) {
-                Ok(result) => {
-                    if pushed_req {
-                        vm.trace_return();
-                    }
-                    result
-                }
-                Err(thrown) => {
-                    let _ = vm.put_any(LOADED, name, NIL);
-                    return Err(thrown);
-                }
-            };
+            let result = vm.native_invoke(loader, &[name])?;
+            if pushed_req {
+                vm.trace_return();
+            }
             let current = vm.get(LOADED, name);
             let value = if result != NIL {
                 result
@@ -239,12 +252,10 @@ impl Vm {
                 TRUE
             };
             vm.stack[held + 2] = value;
-            if value != current
-                && let Err(thrown) = vm.put_any(LOADED, name, value)
-            {
-                let _ = vm.put_any(LOADED, name, NIL);
-                return Err(thrown);
+            if value != current {
+                vm.put_any(LOADED, name, value)?;
             }
+            scope.loaded = true;
             Ok(value)
         })
     }
