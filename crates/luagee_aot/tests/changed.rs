@@ -557,6 +557,12 @@ fn what_the_program_asks_for_in_vain_may_be_set_and_all_stays_compiled() {
     check_that_nothing_is_told("unset", 13);
 }
 
+/// Whoever calls a function that takes any number of values gives it as many as there are.
+#[test]
+fn functions_that_get_another_number_of_values_than_from_the_program_stay_compiled() {
+    check_that_nothing_is_told("given", 7);
+}
+
 /// How often compiled code calls what may be anybody's function.
 fn calls_of_anybody(program: &Program) -> usize {
     let code = program.translate(&Options::default()).expect("compiles");

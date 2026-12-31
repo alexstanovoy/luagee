@@ -758,10 +758,12 @@ impl Flow<'_> {
         };
         let known: Vec<Obj> = strangers.known.iter().copied().collect();
         let before = self.grown;
+        let mut counts_grew = false;
         for o in &known {
             let places = match *o {
                 FUNCTION.. => {
                     let f = (o - FUNCTION) as FuncId;
+                    counts_grew |= self.hir.funcs[f].vararg && self.take_any_number(f);
                     let params = &self.hir.funcs[f].params;
                     let params = params.iter().map(|param| self.vars[*param]);
                     let places: Vec<LocId> = params.chain([self.infos[f].extra]).collect();
@@ -800,7 +802,27 @@ impl Flow<'_> {
         }
         self.join_fields(&known);
         self.find_varying();
-        self.grown > before
+        counts_grew || self.grown > before
+    }
+
+    /// Whoever calls a function may give it fewer values than the program ever does, or more. And anything if the program
+    /// gives it none. True if that is new.
+    fn take_any_number(&mut self, f: FuncId) -> bool {
+        let info = &mut self.infos[f];
+        let (extra, before) = (info.extra, (info.extra_min, info.extra_max));
+        (info.extra_min, info.extra_max) = (0, usize::MAX);
+        if info.reached
+            && !self.locs[extra].ty.has(!NIL)
+            && let Some(any) = self.anything()
+        {
+            self.vary((self.locs[extra].age, extra), &any);
+        }
+        let is_new = before != (0, usize::MAX);
+        if is_new {
+            self.turn();
+            self.enqueue(f);
+        }
+        is_new
     }
 
     fn widen_place(&mut self, loc: LocId) {

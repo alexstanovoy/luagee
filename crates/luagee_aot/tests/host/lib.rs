@@ -77,7 +77,7 @@ scripts!(
 #[cfg(feature = "open")]
 scripts!(SIGNS "signs", STEPS "steps", WALKS "walks");
 #[cfg(any(feature = "interpreter", feature = "open"))]
-scripts!(NAMES "names", WAITING "waiting");
+scripts!(NAMES "names", VARIED "varied", WAITING "waiting");
 
 const HASHES: [[u64; 2]; 2] = [[0, 0], [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]];
 
@@ -2566,6 +2566,48 @@ fn runs_as_compiled(world: &mut World, function: Value, arg: f64) -> bool {
     let before = held(world);
     assert_eq!(world.lua.call(function, &[Value::Number(arg)]), Ok(vec![Value::Number(arg + 1.0)]));
     held(world) == before
+}
+
+/// Loaded code gives functions of the program fewer values than the program does itself, and more: they run as compiled, and
+/// cost what they do in the interpreter.
+#[cfg(any(feature = "open", feature = "interpreter"))]
+#[test]
+fn functions_that_get_fewer_or_more_values_than_from_the_program_stay_compiled() {
+    let given = [
+        ("count", ["0", "1", "3", "9"]),
+        ("sum", ["0", "1", "6", "45"]),
+        ("listed", ["", "11", "112233", "112233445566778899"]),
+        ("bound", ["none none", "1 none", "1 3", "1 3"]),
+        ("tagged", ["tag", "tag 1", "tag 1 2 3", "tag 1 2 3 4 5 6 7 8 9"]),
+        ("passed", ["0 none none", "1 1 none", "3 1 3", "9 1 3"]),
+        ("empty", ["0", "1 1", "3 1 2 3", "9 1 2 3 4 5 6 7 8 9"]),
+    ];
+    let call = "local ways, name, count = ...
+        local texts = { ways[name](unpack({ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, 1, count)) }
+        for i, value in ipairs(texts) do texts[i] = tostring(value) end
+        return table.concat(texts, ' ')";
+    with(|world| {
+        // The evaluator has the code of the copy, and what the calls need besides.
+        let [ways, copy] = [VARIED, ("copy", VARIED.1)].map(|script| world.exec(script, &[]).expect("it runs")[0]);
+        let call = world.lua.load("call", call.as_bytes()).expect("a chunk");
+        [ways, copy, call].map(|value| world.lua.pin(value).expect("pinned"));
+        for (name, expected) in given {
+            let way = world.lua.string(name.as_bytes()).expect("a string");
+            world.lua.pin(way).expect("pinned");
+            let [_, before, after] = [copy, copy, ways].map(|ways| {
+                world.lua.begin_tick();
+                let fuel = world.lua.tick_fuel_left();
+                for (count, expected) in [0.0, 1.0, 3.0, 9.0].into_iter().zip(expected) {
+                    let text = world.lua.call(call, &[ways, way, Value::Number(count)]).expect("it runs")[0];
+                    assert_eq!(world.text(text), expected, "{name} of {count}");
+                }
+                let spent = fuel - world.lua.tick_fuel_left();
+                world.lua.collect().expect("collected");
+                (world.lua.memory(), spent)
+            });
+            assert_eq!(before, after, "{name} runs in the evaluator");
+        }
+    });
 }
 
 /// A program runs out of memory and leaves an object whose finalizer calls a function of the host. Then the host loads
