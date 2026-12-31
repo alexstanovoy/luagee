@@ -59,15 +59,26 @@ pub struct Distinct<T> {
 
 impl<T: Eq + Hash> Distinct<T> {
     pub fn add(&mut self, value: T) {
-        let value = Rc::new(value);
-        if self.known.insert(value.clone()) {
+        if !self.contains(&value) {
+            let value = Rc::new(value);
+            self.known.insert(value.clone());
             self.list.push(value);
         }
     }
 
-    pub fn retain(&mut self, keep: impl Fn(&T) -> bool) {
-        self.list.retain(|value| keep(value));
-        self.known.retain(|value| keep(value));
+    pub fn contains(&self, value: &T) -> bool {
+        self.known.contains(value)
+    }
+
+    /// Asks of each value once, in their order.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.list.retain(|value| {
+            let kept = keep(value);
+            if !kept {
+                self.known.remove(value);
+            }
+            kept
+        });
     }
 
     pub fn clear(&mut self) {
@@ -146,6 +157,24 @@ mod tests {
         values.add(9);
         assert_eq!(listed(&values), [9]);
         assert_eq!(listed(&before), [5, 3, 9]);
+    }
+
+    #[test]
+    fn each_value_is_asked_of_once_and_in_order_whether_to_keep_it() {
+        let mut values = Distinct::default();
+        for value in 0..100 {
+            values.add(value);
+        }
+        let mut asked = Vec::new();
+        values.retain(|value| {
+            asked.push(*value);
+            asked.len() % 2 == 1
+        });
+        assert!(asked.into_iter().eq(0..100));
+        assert!(values.iter().copied().eq((0..100).step_by(2)));
+        for value in 0..100 {
+            assert_eq!(values.contains(&value), value % 2 == 0, "{value}");
+        }
     }
 
     #[test]

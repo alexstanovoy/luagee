@@ -418,6 +418,7 @@ impl Flow<'_> {
             Deed::Bear(c, born) => self.classes[long(*c)].bear(born),
             Deed::Visit(site, visit) => self.add_visit(*visit, long(*site)),
             Deed::HandOver(set) => self.add_handed(set),
+            Deed::Fail(failure) if self.failures.contains(failure) => {}
             Deed::Fail(failure) => self.failures.add(Failure::clone(failure)),
         }
     }
