@@ -716,25 +716,7 @@ impl Plan {
         self.spread(&edges, |f| &mut f.allocates);
         self.spread(&edges, |f| &mut f.writes);
         self.spread(&edges, |f| &mut f.yields);
-        // A loop that may allocate collects where it goes back, a recursive function where it starts.
-        for (f, loops) in looped.iter().enumerate() {
-            for (id, inside) in loops {
-                let allocates = inside.iter().any(|site| {
-                    self.polls.contains(site)
-                        || self
-                            .calls
-                            .get(site)
-                            .is_some_and(|fs| fs.iter().any(|g| self.funcs[*g].allocates))
-                });
-                if allocates {
-                    self.polls.insert(*id);
-                    self.funcs[f].collects = true;
-                }
-            }
-            if self.funcs[f].recursive && self.funcs[f].allocates {
-                self.funcs[f].collects = true;
-            }
-        }
+        self.find_polling_loops(flow, &looped);
         self.spread(&edges, |f| &mut f.collects);
         let sites: Vec<usize> = self.calls.keys().copied().collect();
         for site in sites {
@@ -766,6 +748,29 @@ impl Plan {
         while let Some(f) = next.pop() {
             if !std::mem::replace(&mut self.funcs[f].twin, true) {
                 next.extend(edges[f].iter().filter(|g| self.funcs[**g].yields));
+            }
+        }
+    }
+
+    /// A loop that may allocate collects where it goes back, a recursive function where it starts. What strangers do in a
+    /// metamethod may leave as much behind as a call.
+    fn find_polling_loops(&mut self, flow: &Flow<'_>, looped: &[Vec<(usize, Vec<usize>)>]) {
+        let strange = flow.strangers.as_ref().map(|strangers| &strangers.sites);
+        for (f, loops) in looped.iter().enumerate() {
+            for (id, inside) in loops {
+                let allocates = inside.iter().any(|site| {
+                    let mut called = self.calls.get(site).into_iter().flatten();
+                    self.polls.contains(site)
+                        || strange.is_some_and(|sites| sites.contains(site))
+                        || called.any(|g| self.funcs[*g].allocates)
+                });
+                if allocates {
+                    self.polls.insert(*id);
+                    self.funcs[f].collects = true;
+                }
+            }
+            if self.funcs[f].recursive && self.funcs[f].allocates {
+                self.funcs[f].collects = true;
             }
         }
     }

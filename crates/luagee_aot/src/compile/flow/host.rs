@@ -338,6 +338,9 @@ impl Flow<'_> {
     }
 
     pub(super) fn call_host(&mut self, function: Obj, args: &Many, site: usize) -> Many {
+        // Whatever it does itself, finalizers may run before that, and those may be anybody's.
+        self.touch(site);
+        self.raise();
         match self.host_function(function) {
             Some(Given::Text(text)) => return Many::one(Ty::string(text)),
             Some(Given::Require) => {

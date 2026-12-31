@@ -36,8 +36,11 @@ scripts!(
     ALONE "alone",
     ARGUMENTS "arguments",
     CALLBACKS "callbacks",
+    CHANGING "changing",
     DEEP "deep",
+    DROPPING "dropping",
     ENDS "ends",
+    FLEETING "fleeting",
     GREETING "greeting",
     HOARDING "hoarding",
     HOOKS "hooks",
@@ -66,7 +69,6 @@ scripts!(ENDLESS "endless");
 #[cfg(not(feature = "interpreter"))]
 scripts!(
     FAILING "failing",
-    FLEETING "fleeting",
     GUARDED "guarded",
     LINES "lines",
     LISTS "lists",
@@ -75,7 +77,7 @@ scripts!(
 #[cfg(feature = "open")]
 scripts!(SIGNS "signs", STEPS "steps", WALKS "walks");
 #[cfg(any(feature = "interpreter", feature = "open"))]
-scripts!(NAMES "names");
+scripts!(NAMES "names", WAITING "waiting");
 
 const HASHES: [[u64; 2]; 2] = [[0, 0], [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]];
 
@@ -189,7 +191,7 @@ fn panics(vm: &mut Vm, function: Value) -> bool {
     std::panic::catch_unwind(call).is_err()
 }
 
-fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static str, HostFunction); 13] {
+fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static str, HostFunction); 14] {
     let (kept, called, given_nan) = (subscribed.clone(), subscribed.clone(), nan_bits.clone());
     [
         ("Double", Arc::new(|vm, args| {
@@ -234,6 +236,7 @@ fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static 
         })),
         ("Fail", Arc::new(|_, _| panic!("it fails"))),
         ("Make", Arc::new(|_, _| Ok(0))),
+        ("Folder", Arc::new(|vm, _| vm.new_string(b"scripts").and_then(|folder| vm.results(&[folder])))),
         ("Charge", Arc::new(|vm, args| {
             let fuel = vm.check_integer(args, 0)?;
             vm.charge_fuel(fuel.unsigned_abs())?;
@@ -2218,47 +2221,242 @@ fn caught_host_callback_panic_restores_hosting_and_vm_fuel() {
     });
 }
 
-/// A finalizer of the host panics, and the host goes on: objects made later are finalized and freed when that is due, many
-/// more than there is room for. (The interpreter does not go on after a panic.)
-#[cfg(not(feature = "interpreter"))]
-#[test]
-fn a_caught_panic_of_a_finalizer_keeps_no_later_finalizer_from_running() {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// How much each object of the host holds in the tests of finalizers, and how much the program may.
+const HELD: usize = 64 << 10;
+const ROOM: usize = 8 << 20;
+/// More objects than there is room for, by far.
+const MANY: usize = 4096;
 
-    const HELD: usize = 64 << 10;
-    const ROOM: usize = 8 << 20;
-    const CALLS: usize = 256;
-    const OBJECTS: usize = 16;
-    let limits = limits().with_memory(ROOM);
-    on_its_stack(limits, || {
+/// Runs a test in which `Make` gives an object of the host that holds much, as do `object + object` and `object.part`. All
+/// of them have a finalizer: it is given how many ran before it, and the first table that `Make` was given. `Make(true)`
+/// tells whether any ran.
+fn with_objects(
+    finalizer: impl Fn(&mut Vm, usize, Option<TableId>) -> Result<(), LuaError> + Send + Sync + 'static,
+    test: impl FnOnce(&mut World, &dyn Fn() -> usize) + Send,
+) {
+    let limits = limits().with_memory(ROOM).with_fuel_per_call(1 << 30).with_fuel_per_tick(1 << 32);
+    on_its_stack(limits, move || {
         let world = &mut World::open(limits, HASHES[0]);
-        let finalized = Arc::new(AtomicUsize::new(0));
-        let count = finalized.clone();
-        let finalizer: HostFunction = Arc::new(move |_, _| {
-            assert!(count.fetch_add(1, Ordering::Relaxed) > 0, "the first one panics");
+        let (finalized, given) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(None)));
+        let (count, table) = (finalized.clone(), given.clone());
+        let finalizer: HostFunction = Arc::new(move |vm, _| {
+            let before = {
+                let mut count = count.lock().expect("the count");
+                *count += 1;
+                *count - 1
+            };
+            let table = *table.lock().expect("the table");
+            finalizer(vm, before, table)?;
             Ok(0)
         });
         let finalizer = world.lua.function("finalizer", finalizer).expect("a function");
         let vm = &mut world.lua.vm();
         let meta = vm.new_table().expect("a table");
-        vm.raw_set_field(meta, b"__gc", finalizer).expect("set");
         vm.pin(Value::Table(meta)).expect("pinned");
-        let make: HostFunction = Arc::new(move |vm, _| {
-            vm.userdata((), Some(meta), HELD)?;
-            Ok(0)
+        let ran = finalized.clone();
+        let make: HostFunction = Arc::new(move |vm, args| {
+            match vm.arg(args, 0) {
+                Value::Table(table) => _ = given.lock().expect("the table").get_or_insert(table),
+                Value::Boolean(true) => {
+                    let any = *ran.lock().expect("the count") > 0;
+                    return vm.results(&[Value::Boolean(any)]);
+                }
+                _ => {}
+            }
+            let object = vm.userdata((), Some(meta), HELD)?;
+            vm.results(&[object])
         });
         let make = world.lua.function("Make", make).expect("a function");
         world.lua.set_global("Make", make).expect("a global");
-        let made = Value::Number(OBJECTS as f64);
+        let vm = &mut world.lua.vm();
+        for (event, function) in [("__gc", finalizer), ("__add", make), ("__index", make)] {
+            vm.raw_set_field(meta, event.as_bytes(), function).expect("set");
+        }
+        test(world, &|| *finalized.lock().expect("the count"));
+    });
+}
+
+/// One call of the program that has the host make many objects and keeps none does not run out of memory: they are
+/// finalized as it goes, however it has them made. (One call of the library that calls back is no place where a closed
+/// program collects.)
+#[test]
+fn objects_that_one_long_call_drops_are_finalized_while_it_runs() {
+    let mut ways = vec!["called", "protected", "added", "indexed", "resumed"];
+    if cfg!(any(feature = "open", feature = "interpreter")) {
+        ways.push("replaced");
+    }
+    for how in ways {
+        with_objects(|_, _, _| Ok(()), |world, finalized| {
+            let name = world.lua.string(how.as_bytes()).expect("a string");
+            let count = Value::Number(MANY as f64);
+            assert_eq!(world.exec(DROPPING, &[name, count]), Ok(vec![count]), "{how}");
+            assert!(finalized() > MANY - ROOM / HELD, "{how}: {} were finalized", finalized());
+        });
+    }
+}
+
+/// Every finalizer costs the same wherever it runs. When that is each engine finds for itself, so all have run at the end.
+#[cfg(feature = "counts")]
+#[test]
+fn finalizers_that_run_during_a_call_cost_what_they_do_after_it() {
+    with_objects(|vm, _, _| vm.charge_fuel(10), |world, finalized| {
+        world.lua.begin_tick();
+        let before = world.lua.tick_fuel_left();
+        let count = Value::Number(MANY as f64);
+        assert_eq!(world.exec(FLEETING, &[count]), Ok(vec![count]));
+        world.lua.collect().expect("collected");
+        assert_eq!(finalized(), MANY);
+        assert_eq!(before - world.lua.tick_fuel_left(), 81_924, "units");
+    });
+}
+
+/// A finalizer of the host stores something else where compiled code under way goes by what was there: what comes after
+/// goes by the new value, in the function that made the object and in those it calls. So does one that only asks the host
+/// for what the compiler knows.
+#[test]
+fn a_loop_notices_what_a_finalizer_of_the_host_changes_while_it_runs() {
+    let change = |vm: &mut Vm, before: usize, table: Option<TableId>| {
+        let (0, Some(table)) = (before, table) else { return Ok(()) };
+        let [text, more] = [b"21", b"on"].map(|text| vm.new_string(text));
+        vm.raw_set_field(table, b"value", text?)?;
+        vm.raw_set_field(table, b"more", more?)
+    };
+    for (place, line) in [("made", 12), ("asked", 21)] {
+        with_objects(change, |world, _| {
+            #[cfg(feature = "open")]
+            world.lua.explain(true);
+            let name = world.lua.string(place.as_bytes()).expect("a string");
+            let given = world.exec(CHANGING, &[name, Value::Number(MANY as f64)]).expect("it runs");
+            assert_eq!(given[..3], [4.0, 42.0, 42.0].map(Value::Number), "{place}");
+            let texts: Vec<String> = given[3..].iter().take(3).map(|text| world.text(*text)).collect();
+            let asked = place == "asked";
+            assert_eq!(texts.join(" "), ["slow on", "slow on scripts"][usize::from(asked)]);
+            // The interpreter collects between any two instructions.
+            if asked && !cfg!(feature = "interpreter") {
+                assert_eq!(given[6], Value::Boolean(false), "it is noticed late");
+            }
+            #[cfg(feature = "open")]
+            {
+                let told = world.lua.explained();
+                let expected = format!("field `value` was 2, set to \"21\" at changing:{line}; ");
+                assert!(told[0].starts_with(&expected), "{told:?}");
+            }
+            let _ = line;
+        });
+    }
+}
+
+/// The same objects with a collection at every chance: each is finalized once, and nothing else goes with them.
+#[test]
+fn each_object_is_finalized_once_when_everything_dead_goes_at_once() {
+    const FEW: usize = 100;
+    for how in ["called", "protected", "added", "indexed", "resumed"] {
+        with_objects(|_, _, _| Ok(()), |world, finalized| {
+            world.lua.set_gc_stress(GcStress::Full);
+            let name = world.lua.string(how.as_bytes()).expect("a string");
+            world.lua.pin(name).expect("pinned");
+            let count = Value::Number(FEW as f64);
+            assert_eq!(world.exec(DROPPING, &[name, count]), Ok(vec![count]), "{how}");
+            // The last of them wait for the next call.
+            assert!(finalized() + 2 >= FEW, "{how}: {} were finalized", finalized());
+            world.lua.collect().expect("collected");
+            // One more was there for `added` and `indexed`.
+            assert_eq!(finalized(), FEW + 1, "{how}");
+        });
+    }
+}
+
+/// Finalizers that wait may be loaded code, which collects while it runs: what the host is about to be given stays.
+#[cfg(any(feature = "open", feature = "interpreter"))]
+#[test]
+fn a_finalizer_that_collects_takes_nothing_the_host_is_given() {
+    let model = "ran = 0
+        local model = newproxy(true)
+        getmetatable(model).__gc = function()
+          local held = {}
+          for i = 1, 20 do held[i] = ('other text ' .. i):rep(3) end
+          ran = ran + 1
+        end
+        return model";
+    // The interpreter has every collection of the kind paid for.
+    let limits = limits().with_fuel_per_call(1 << 40).with_fuel_per_tick(1 << 40);
+    for stress in [GcStress::Off, GcStress::Full] {
+        on_its_stack(limits, || {
+            let world = &mut World::open(limits, HASHES[0]);
+            let model = world.exec(("model", model), &[]).expect("it runs")[0];
+            world.lua.pin(model).expect("pinned");
+            world.lua.set_gc_stress(stress);
+            let count = Value::Number(200.0);
+            assert_eq!(world.exec(WAITING, &[model, count]), Ok(vec![count]), "{stress:?}");
+            world.lua.set_gc_stress(GcStress::Off);
+            world.lua.collect().expect("collected");
+            assert_eq!(world.lua.global("ran"), Ok(count), "{stress:?}");
+        });
+    }
+}
+
+/// A finalizer that fails ends the call it runs in, and the others wait for the next. Which line it is said to fail at is
+/// each engine's own, as is where it runs.
+#[test]
+fn an_error_of_a_finalizer_ends_the_call_that_is_under_way_and_no_later_one() {
+    let fail = |vm: &mut Vm, before: usize, _: Option<TableId>| match before {
+        0 => Err(vm.error("it fails")),
+        _ => Ok(()),
+    };
+    with_objects(fail, |world, finalized| {
+        let count = Value::Number(MANY as f64);
+        let said = message(world.exec(FLEETING, &[count]));
+        assert!(["it fails", "fleeting:3: it fails"].contains(&&*said), "{said}");
+        assert!(finalized() < ROOM / HELD, "{} were finalized", finalized());
+        assert_eq!(world.exec(FLEETING, &[count]), Ok(vec![count]));
+        assert!(finalized() > MANY - ROOM / HELD, "{} were finalized", finalized());
+    });
+}
+
+/// A finalizer of the host panics in the middle of a call, and the host goes on. (The interpreter does not.)
+#[test]
+fn a_caught_panic_of_a_finalizer_in_a_long_call_leaves_nothing_behind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let panics = |_: &mut Vm, before: usize, _: Option<TableId>| {
+        assert!(before > 0, "the first one panics");
+        Ok(())
+    };
+    with_objects(panics, |world, finalized| {
+        let count = Value::Number(MANY as f64);
+        let mut fleeting = || world.exec(FLEETING, &[count]);
+        assert!(catch_unwind(AssertUnwindSafe(&mut fleeting)).is_err());
+        let after = fleeting();
+        if cfg!(feature = "interpreter") {
+            assert_eq!(message(after), "interpreter retired after a host callback panic");
+        } else {
+            assert_eq!(after, Ok(vec![count]));
+            assert!(finalized() > MANY - ROOM / HELD, "{} were finalized", finalized());
+        }
+    });
+}
+
+/// The same over many short calls: objects made later are finalized and freed when that is due, many more than there is
+/// room for. (The interpreter does not go on after a panic.)
+#[cfg(not(feature = "interpreter"))]
+#[test]
+fn a_caught_panic_of_a_finalizer_keeps_no_later_finalizer_from_running() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    const CALLS: usize = 256;
+    let panics = |_: &mut Vm, before: usize, _: Option<TableId>| {
+        assert!(before > 0, "the first one panics");
+        Ok(())
+    };
+    with_objects(panics, |world, finalized| {
+        let made = Value::Number((MANY / CALLS) as f64);
         let mut fleeting = || world.exec(FLEETING, &[made]);
         let mut panics = || catch_unwind(AssertUnwindSafe(&mut fleeting)).is_err();
         assert!((0..CALLS).any(|_| panics()), "a finalizer runs");
         for call in 0..CALLS {
             assert_eq!(fleeting(), Ok(vec![made]), "call {call}");
         }
-        let finalized = finalized.load(Ordering::Relaxed);
-        assert!(finalized > CALLS * OBJECTS - ROOM / HELD, "{finalized} were finalized");
+        assert!(finalized() > MANY - ROOM / HELD, "{} were finalized", finalized());
     });
 }
 

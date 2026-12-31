@@ -483,11 +483,32 @@ impl Vm {
         if self.debt > 0 {
             self.collect_unless_hosting(live, true)?;
         }
-        let waits = !self.x.condemned.is_empty();
-        if waits && self.x.hosting == 0 && self.x.finalizing == 0 {
-            self.run_finalizers(live, true)?;
+        if self.x.condemned.is_empty() {
+            Ok(())
+        } else {
+            self.run_waiting(live)
         }
-        Ok(())
+    }
+
+    /// Runs the finalizers that had to wait, where a function of the host is called: that may call anybody's code itself, so
+    /// whoever calls it reckons with all that they may do. A compiled loop that has the host make objects may be the only
+    /// code that runs, and they would pile up until it ends.
+    #[inline(always)]
+    pub(crate) fn finalize_waiting(&mut self, live: &[Value]) -> R<()> {
+        if self.x.condemned.is_empty() || !self.is_watching() {
+            Ok(())
+        } else {
+            self.run_waiting(live)
+        }
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn run_waiting(&mut self, live: &[Value]) -> R<()> {
+        if self.x.hosting > 0 || self.x.finalizing > 0 {
+            return Ok(());
+        }
+        self.run_finalizers(live, true)
     }
 
     /// [`Vm::poll`] in a program without finalizers and weak tables: nothing it can see happens.
@@ -499,7 +520,7 @@ impl Vm {
     /// What a host's function holds nobody told the collector: it waits until that function is over. Nor does a finalizer
     /// make way for others, unless it asks for a collection itself. And where code is loaded, one may be of that code:
     /// then it must not run in the middle of a compiled function, which would not notice what it changes, but only where
-    /// anybody's code may run (`openly`).
+    /// anybody's code may run (`openly`), or a function of the host does ([`Vm::finalize_waiting`]).
     #[inline(never)]
     #[cold]
     fn collect_unless_hosting(&mut self, live: &[Value], openly: bool) -> R<()> {

@@ -68,6 +68,10 @@ fn translate_folder(folder: &Path, gives_its_own: bool, loads_more: bool, fuel: 
             .map(|name| (name.to_owned(), Given::Function))
             .into_iter()
             .chain(["Mode", "Mirror"].map(|name| (name.to_owned(), Given::Anything)))
+            .chain([(
+                "Folder".to_owned(),
+                Given::Text(b"scripts".as_slice().into()),
+            )])
             .collect(),
         takes: TAKES.map(str::to_owned).to_vec(),
         ..Host::default()
