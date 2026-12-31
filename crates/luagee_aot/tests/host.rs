@@ -9,13 +9,15 @@ use luagee_aot::compile::emit::Options;
 use luagee_aot::compile::{Entry, Folders, Given, Host, Source, compile_hosted};
 
 /// What the host sets before the program runs, and what it takes from it by name.
-const FUNCTIONS: [&str; 12] = [
+const FUNCTIONS: [&str; 14] = [
+    "After",
     "Attempt",
     "Call",
     "Charge",
     "Double",
     "Fail",
     "GiveNan",
+    "Instead",
     "List",
     "Make",
     "Point",
@@ -40,16 +42,18 @@ fn scripts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host/scripts")
 }
 
-/// The program for each of the project's modules: of the scripts, whose host may load more, and of one whose host gives
-/// only what is its own.
-fn translate(fuel: bool, loads_more: bool) -> [(&'static str, String); 2] {
-    let objects = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host/objects");
+/// The program for each of the project's modules: of the scripts, whose host may load more, of one whose host gives only
+/// what is its own, and of one that asks for the calls under way, which all of its code then keeps.
+fn translate(fuel: bool, loads_more: bool) -> [(&'static str, String); 3] {
+    let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
+    let (objects, traces) = (host.join("objects"), host.join("traces"));
     [
         (
             "program",
             translate_folder(&scripts(), false, loads_more, fuel),
         ),
         ("objects", translate_folder(&objects, true, false, fuel)),
+        ("traces", translate_folder(&traces, false, loads_more, fuel)),
     ]
 }
 
@@ -116,6 +120,7 @@ fn run(name: &str, features: &str, programs: &[(&str, String)]) {
         ("scripts", "src/scripts"),
         ("scripts/modules", "src/scripts/modules"),
         ("objects", "src/scripts"),
+        ("traces", "src/scripts"),
     ];
     for (from, to) in texts {
         for entry in std::fs::read_dir(own.join("tests/host").join(from)).expect("the scripts") {

@@ -676,6 +676,8 @@ pub struct Cold {
     /// Logical call depth (`depth`) at the point where the active error was originally raised
     /// (`u32::MAX` when unset), so `xpcall` handlers run at the error-raise depth matching the interpreter.
     err_depth: u32,
+    /// Where the calls of a host's function were that the active error came through: they are over, but the host is told.
+    route: Vec<String>,
     pub string_meta: Value,
     /// The function that calls one which asks for its caller.
     pub caller: Value,
@@ -920,6 +922,7 @@ impl Vm {
             thrown: error::Kind::Overflow,
             deep: false,
             err_depth: u32::MAX,
+            route: Vec::new(),
             string_meta: NIL,
             caller: NIL,
             roots: Vec::new(),

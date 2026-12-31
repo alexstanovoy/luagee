@@ -56,6 +56,7 @@ pub(crate) struct Fault {
     pending: Pending,
     deep: bool,
     err_depth: u32,
+    route: Vec<String>,
 }
 
 /// Where an operation that can fail is, and how its operands are written. A program has tens of thousands of these, so
@@ -192,6 +193,7 @@ impl Vm {
         self.x.err = self.str(message);
         self.x.pending = Pending::None;
         self.x.deep = false;
+        self.x.route.clear();
         self.thrown(Kind::Pending(1))
     }
 
@@ -228,6 +230,7 @@ impl Vm {
     pub fn arg_error(&mut self, i: usize, message: impl Into<String>) -> Thrown {
         self.x.pending = Pending::Argument(i, message.into());
         self.x.deep = false;
+        self.x.route.clear();
         self.thrown(Kind::Pending(1))
     }
 
@@ -510,6 +513,7 @@ impl Vm {
         // The next error may be one that says nothing.
         self.x.thrown = Kind::Overflow;
         self.x.err_depth = u32::MAX;
+        self.x.route.clear();
         Ok(std::mem::replace(&mut self.x.err, NIL))
     }
 
@@ -522,6 +526,7 @@ impl Vm {
             pending: std::mem::replace(&mut self.x.pending, Pending::None),
             deep: std::mem::take(&mut self.x.deep),
             err_depth: std::mem::replace(&mut self.x.err_depth, u32::MAX),
+            route: std::mem::take(&mut self.x.route),
         }
     }
 
@@ -544,6 +549,7 @@ impl Vm {
         self.x.pending = fault.pending;
         self.x.deep = fault.deep;
         self.x.err_depth = fault.err_depth;
+        self.x.route = fault.route;
     }
 
     /// What an error that ends the program says: its text, or what it is when it is none.

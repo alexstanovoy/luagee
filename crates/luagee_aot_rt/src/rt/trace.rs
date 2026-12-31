@@ -245,16 +245,34 @@ impl Vm {
         self.x.trace.here = *Site::NONE;
     }
 
-    /// The calls an error came through to the host, innermost first, as `chunk:line`. They have ended.
-    pub(crate) fn trace_taken(&mut self) -> Vec<String> {
-        let calls = self.active(&self.x.trace).take(TAKEN);
-        let lines = calls.filter_map(|call| {
+    /// The calls an error came through to the host, innermost first, as `chunk:line`: those of its `route`, and those that
+    /// are still in the record. They have ended.
+    pub(crate) fn trace_taken(&mut self, route: Vec<String>) -> Vec<String> {
+        self.x.route = route;
+        self.note_route(0);
+        self.trace_end();
+        self.take_route()
+    }
+
+    /// Notes for the host the calls an error came through, but for so many outer ones: these are about to be cut.
+    #[cold]
+    pub(crate) fn note_route(&mut self, calls: usize) {
+        let mut route = self.take_route();
+        let trace = &self.x.trace;
+        let inner = trace.lua_calls.iter().rev();
+        let inner = inner.take_while(|call| **call as usize >= calls).count();
+        let room = inner.min(TAKEN - route.len());
+        let lines = self.active(trace).take(room).filter_map(|call| {
             let chunk = self.about(call.function)?.chunk;
             Some(format!("{chunk}:{}", call.line))
         });
-        let lines = lines.collect();
-        self.trace_end();
-        lines
+        route.extend(lines);
+        self.x.route = route;
+    }
+
+    /// The calls the error under way came through in the host's functions.
+    pub(crate) fn take_route(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.x.route)
     }
 
     /// The runtime itself calls a function: a metamethod by its event's name.

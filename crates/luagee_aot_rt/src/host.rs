@@ -193,12 +193,15 @@ struct NestedCallScope<'a> {
     prev_here: rt::Site,
     top: usize,
     c_depth: u32,
+    calls: usize,
 }
 
 impl Drop for NestedCallScope<'_> {
     fn drop(&mut self) {
         // A panic leaves native calls without counting them off, and the function of the host may go on after it.
         self.vm.x.c_depth = self.c_depth;
+        // The calls are over, also those that an error came through.
+        self.vm.trace_cut(self.calls);
         self.vm.restore_stack_floor(self.prev_floor);
         self.vm.restore_here(self.prev_here);
         self.vm.top = self.top;
@@ -259,7 +262,6 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     }
     let prev_here = vm.save_here();
     vm.x.hosting += 1;
-    let calls = vm.trace_depth();
     let n = {
         let scope = HostScope {
             vm,
@@ -279,11 +281,8 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
         return Err(vm.end(Limit::FuelPerCall));
     }
     match n {
-        Ok(_) => {
-            // An error in what it called may have ended with it.
-            vm.trace_cut(calls);
-            vm.forget_error();
-        }
+        // An error in what it called may have ended with it.
+        Ok(_) => vm.forget_error(),
         // Whatever it called since it was told so.
         Err(LuaError::Limit(limit)) => return Err(vm.end(limit)),
         Err(LuaError::Runtime) => {}
@@ -742,14 +741,20 @@ impl Vm<'_> {
         let prev_floor = self.vm.ensure_host_stack_floor();
         let called = {
             let c_depth = self.vm.x.c_depth;
+            let calls = self.vm.trace_depth();
             let scope = NestedCallScope {
                 vm: self.vm,
                 prev_floor,
                 prev_here,
                 top,
                 c_depth,
+                calls,
             };
-            scope.vm.native_nested(f, a)
+            let called = scope.vm.native_nested(f, a);
+            if called.is_err() {
+                scope.vm.note_route(calls);
+            }
+            called
         };
         self.check_active()?;
         let called = called.map_err(|e| {
@@ -1460,6 +1465,7 @@ impl Lua {
         if self.vm.x.retired {
             return runtime(luagee_core::RETIRED_MESSAGE);
         }
+        let route = self.vm.take_route();
         let caught = match error {
             LuaError::Limit(end) => Err(end),
             // To place it may take more memory or fuel than there is.
@@ -1487,7 +1493,7 @@ impl Lua {
         let out = match caught {
             Ok(error) => Error::Runtime {
                 message: self.vm.uncaught(error),
-                traceback: self.vm.trace_taken(),
+                traceback: self.vm.trace_taken(route),
             },
             Err(Limit::FuelPerCall | Limit::FuelPerTick) => Error::Limit(limit),
             Err(end) => Error::Limit(end),
@@ -1502,6 +1508,7 @@ impl Lua {
             return runtime(luagee_core::RETIRED_MESSAGE);
         }
         self.vm.fuel.fill(rt::ENDLESS);
+        let route = self.vm.take_route();
         let caught = match error {
             LuaError::Limit(end) => Err(end),
             // To place it may take more memory than there is.
@@ -1511,7 +1518,7 @@ impl Lua {
         match caught {
             Ok(error) => Error::Runtime {
                 message: self.vm.uncaught(error),
-                traceback: self.vm.trace_taken(),
+                traceback: self.vm.trace_taken(route),
             },
             Err(Limit::FuelPerCall | Limit::FuelPerTick) => Error::Limit(limit),
             Err(end) => Error::Limit(end),

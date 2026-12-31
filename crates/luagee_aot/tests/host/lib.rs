@@ -11,6 +11,8 @@ use luagee_aot_rt::host as engine;
 mod objects;
 #[cfg(not(feature = "interpreter"))]
 mod program;
+#[cfg(not(feature = "interpreter"))]
+mod traces;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,7 @@ scripts!(
     ARGUMENTS "arguments",
     CALLBACKS "callbacks",
     DEEP "deep",
+    ENDS "ends",
     GREETING "greeting",
     HOOKS "hooks",
     LISTED "listed",
@@ -46,12 +49,14 @@ scripts!(
     NAN "nan",
     OBJECTS "objects",
     OUTPUT "output",
+    PASSED "passed",
     POWERS "powers",
     RANDOM "random",
     SANDBOX "sandbox",
     SETTINGS "settings",
     TABLES "tables",
     TEXTS "texts",
+    TRACES "traces",
     USERDATA "userdata",
     WORK "work"
 );
@@ -87,6 +92,7 @@ fn interpreter(limits: Limits, keys: Keys, _: &str) -> Lua {
 fn interpreter(limits: Limits, keys: Keys, program: &str) -> Lua {
     let program = match program {
         "objects" => &objects::PROGRAM,
+        "traces" => &traces::PROGRAM,
         _ => &program::PROGRAM,
     };
     Lua::open(program, limits, keys)
@@ -168,7 +174,14 @@ fn message(result: Result<Vec<Value>, Error>) -> String {
     }
 }
 
-fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static str, HostFunction); 11] {
+/// Calls a function, and keeps its error to itself or catches its panic: that is told. (The interpreter does not go on
+/// after one.)
+fn panics(vm: &mut Vm, function: Value) -> bool {
+    let call = std::panic::AssertUnwindSafe(|| vm.call(function, &[]).is_ok());
+    std::panic::catch_unwind(call).is_err()
+}
+
+fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static str, HostFunction); 13] {
     let (kept, called, given_nan) = (subscribed.clone(), subscribed.clone(), nan_bits.clone());
     [
         ("Double", Arc::new(|vm, args| {
@@ -199,10 +212,17 @@ fn functions(subscribed: &Subscribed, nan_bits: &Arc<Mutex<u64>>) -> [(&'static 
             Err(vm.error(refused))
         })),
         ("Attempt", Arc::new(|vm, args| {
-            let function = vm.arg(args, 0);
-            let call = std::panic::AssertUnwindSafe(|| vm.call(function, &[]));
-            let failed = std::panic::catch_unwind(call).is_err();
+            let failed = panics(vm, vm.arg(args, 0));
             vm.results(&[Value::Boolean(failed)])
+        })),
+        ("After", Arc::new(|vm, args| {
+            panics(vm, vm.arg(args, 0));
+            let given = vm.call(vm.arg(args, 1), &[])?;
+            vm.results(&given)
+        })),
+        ("Instead", Arc::new(|vm, args| {
+            panics(vm, vm.arg(args, 0));
+            Err(vm.error("its own"))
         })),
         ("Fail", Arc::new(|_, _| panic!("it fails"))),
         ("Make", Arc::new(|_, _| Ok(0))),
@@ -2340,4 +2360,48 @@ fn runs_as_compiled(world: &mut World, function: Value, arg: f64) -> bool {
     let before = held(world);
     assert_eq!(world.lua.call(function, &[Value::Number(arg)]), Ok(vec![Value::Number(arg + 1.0)]));
     held(world) == before
+}
+
+/// Runs a test with the program that asks for the calls under way.
+fn with_traces(test: impl FnOnce(&mut World) + Send) {
+    on_its_stack(limits(), || test(&mut World::over("traces", limits(), HASHES[0])));
+}
+
+/// What the program sees after calls the host kept to itself, whose error or panic is named by `how`: nothing of them.
+fn sees_only_calls_under_way(world: &mut World, how: &str) {
+    let how = world.lua.string(how.as_bytes()).expect("a string");
+    let given = world.exec(TRACES, &[how]).expect("it runs");
+    let seen: Vec<String> = given.iter().map(|text| world.text(*text)).collect();
+    let calls = "stack traceback:\n\ttraces:";
+    let main = "\n\ttraces:20: in main chunk";
+    assert_eq!(seen[0], format!("2 calls\n{calls}12: in function <traces:9>{}", main.replace("20", "17")));
+    assert_eq!(seen[1], format!("traces:18: its own\n{calls}18: in function <traces:18>{}", main.replace("20", "18")));
+    assert_eq!(seen[2], format!("2 calls\n{calls}12: in function 'seen'{main}"));
+}
+
+#[test]
+fn nobody_sees_the_calls_of_an_error_that_the_host_kept() {
+    with_traces(|world| sees_only_calls_under_way(world, "raises"));
+}
+
+#[test]
+fn a_handler_sees_no_calls_the_host_made_that_the_error_ended() {
+    with_traces(|world| {
+        let given = world.exec(PASSED, &[]).expect("it runs");
+        let expected = "passed:2: inner\nstack traceback:\n\tpassed:3: in function <passed:3>\n\tpassed:4: in main chunk";
+        assert_eq!(world.text(given[0]), expected);
+    });
+}
+
+#[test]
+fn the_host_is_told_of_all_calls_its_error_came_through_and_of_no_others() {
+    with_traces(|world| {
+        for (how, said, lines) in [("passed", "ends:5: inner", &["ends:5", "ends:11", "ends:16"][..]), ("own", "ends:13: its own", &["ends:13", "ends:16"])] {
+            let how = world.lua.string(how.as_bytes()).expect("a string");
+            for _ in 0..2 {
+                let Err(Error::Runtime { message, traceback }) = world.exec(ENDS, &[how]) else { panic!("an error") };
+                assert_eq!((&*message, &*traceback), (said, &lines.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>()[..]));
+            }
+        }
+    });
 }
