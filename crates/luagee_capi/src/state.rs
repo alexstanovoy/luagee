@@ -165,7 +165,9 @@ const EXTRA_STACK: usize = 16;
 const KEPT_SLOTS: usize = 16;
 const KEPT_FRAMES: usize = 4;
 
-/// The most that the host holds for a coroutine whose stack is empty.
+/// What a coroutine with a `lua_State` counts against `Limits::memory` besides the values on its stack: the state, the
+/// stack, and the most storage that the stack keeps while it is idle. The nodes of the maps that hold them are not
+/// counted.
 pub(crate) const THREAD_BYTES: usize = size_of::<lua_State>()
     + size_of::<ThreadCStack>()
     + KEPT_SLOTS * size_of::<StackSlot>()
@@ -521,12 +523,14 @@ impl ThreadCStack {
 #[must_use]
 pub(crate) struct InUse<'a> {
     shared: &'a SharedState,
+    tid: ThreadId,
 }
 
 impl Drop for InUse<'_> {
     fn drop(&mut self) {
         // Each is a local of a function that runs inside those which hold the others, so the last one goes first.
-        self.shared.at_work.borrow_mut().pop();
+        let innermost = self.shared.at_work.borrow_mut().pop();
+        debug_assert_eq!(innermost, Some(self.tid), "guards are dropped in order");
     }
 }
 
@@ -1089,7 +1093,7 @@ impl SharedState {
     /// Keeps the `lua_State` of `tid` until the guard is dropped.
     pub(crate) fn in_use(&self, tid: ThreadId) -> InUse<'_> {
         self.at_work.borrow_mut().push(tid);
-        InUse { shared: self }
+        InUse { shared: self, tid }
     }
 
     /// Sets whether the innermost C function on `tid` may yield, and returns whether it might before.
