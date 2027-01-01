@@ -271,7 +271,7 @@ fn read(vm: &mut Vm, reader: Value, source: &mut Text, prepaid: &mut u64) -> R<R
         let piece = match called {
             Ok(piece) => piece,
             Err(thrown) => {
-                let message = vm.caught(thrown)?;
+                let message = vm.caught_for(thrown, calls)?;
                 vm.trace_cut(calls);
                 return Ok(Err(message));
             }

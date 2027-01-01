@@ -1072,6 +1072,7 @@ impl Flow<'_> {
                 given
             }
             "error" => {
+                self.blames_callers |= is_level_from(&args.get(1), 2);
                 // The caller of its caller may be past a protected call, where only a record of all calls finds it.
                 self.traced |= is_level_from(&args.get(1), 3);
                 self.throw(&first);
@@ -1256,6 +1257,7 @@ impl Flow<'_> {
                 Many::any(ty)
             }
             "pcall" => {
+                // The protected call is the first level, and the record of all calls knows the others.
                 self.traced |= is_error_from_afar(&first, &args.get(2));
                 let (mut given, theirs) = self.raising(|flow| {
                     flow.trying(&first, |flow| flow.call(&first, &args.skip(1), site, false))
@@ -2064,9 +2066,8 @@ fn is_level_of_a_call(name: &str, given: &Ty) -> bool {
     is_level_from(given, if name == "setfenv" { 0 } else { 1 })
 }
 
-/// Whether a protected call of a function may fail with an error about one further up, which a record of all calls tells:
-/// `pcall(error, message, 2)`.
-fn is_error_from_afar(function: &Ty, level: &Ty) -> bool {
+/// Whether a call of a function may be one of `error` about a caller of whoever makes it: `error(message, 2)`.
+pub(super) fn is_error_from_afar(function: &Ty, level: &Ty) -> bool {
     function.has_function(builtin("_G", "error")) && is_level_from(level, 2)
 }
 

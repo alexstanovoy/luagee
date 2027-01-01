@@ -26,7 +26,7 @@ pub(super) enum Kind {
     Raised,
     /// An error still this many call sites away from the one that locates it.
     Pending(u64),
-    /// An explicit `error(val, level)` / `coroutine.wrap` error still `level` Lua call sites away.
+    /// An explicit `error(val, level)` / `coroutine.wrap` error still `level` calls away, the library's counted.
     /// `from_host` is true when escaping a host callback's `Vm::call` so its immediate tail-caller
     /// (which remains on the interpreter's frame stack) consumes one level.
     ErrorLevel(u64, bool),
@@ -547,7 +547,8 @@ impl Vm {
     /// call at depth `calls` is still on the record, and so are those that led to it.
     #[cold]
     pub(super) fn place_by_record(&mut self, thrown: Thrown, calls: usize) -> Thrown {
-        let Kind::ErrorLevel(level, _) = self.x.thrown else {
+        // The first level is the protected call itself, which a record with gaps may lack.
+        let Kind::ErrorLevel(level @ 2.., _) = self.x.thrown else {
             return thrown;
         };
         let Some(site) = self.trace_site_for_pcall_error(calls, level) else {

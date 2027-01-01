@@ -302,6 +302,35 @@ fn real_corpus_entries() -> Vec<Entry> {
             OpenOnly,
             Measured,
         ),
+        // Errors about callers, with calls that only the run knows.
+        repo_program(
+            "corpus/loaded/levels_of_a_reader",
+            "crates/luagee_aot/tests/loaded/levels_of_a_reader.lua",
+            InContract,
+            OpenOnly,
+            Measured,
+        ),
+        repo_program(
+            "corpus/loaded/level_two_in_a_tail_call_of_a_reader",
+            "crates/luagee_aot/tests/loaded/level_two_in_a_tail_call_of_a_reader.lua",
+            InContract,
+            OpenOnly,
+            Measured,
+        ),
+        repo_program(
+            "corpus/loaded/level_two_of_a_tostring_under_loaded_code",
+            "crates/luagee_aot/tests/loaded/level_two_of_a_tostring_under_loaded_code.lua",
+            InContract,
+            OpenOnly,
+            Measured,
+        ),
+        repo_program(
+            "corpus/loaded/level_two_under_loaded_code",
+            "crates/luagee_aot/tests/loaded/level_two_under_loaded_code.lua",
+            InContract,
+            OpenOnly,
+            Measured,
+        ),
         repo_program(
             "corpus/conformance/base_gc_calls",
             "crates/luagee/tests/conformance/base_gc_calls.lua",

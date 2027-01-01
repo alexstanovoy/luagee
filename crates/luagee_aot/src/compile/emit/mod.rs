@@ -2118,10 +2118,10 @@ impl Emit<'_, '_> {
     // --- the module -----------------------------------------------------------------------------------------
 
     fn finish(mut self, reached: &[FuncId], mut texts: HashMap<(FuncId, bool), Text>) -> Printed {
-        // An error about a far caller passes any function on its way, and only the run knows which those are.
-        let far = self.flow.strangers.is_some() || self.traced();
+        // An error about a caller may pass any function on its way there, and only the run knows which those are.
+        let passes = self.flow.strangers.is_some() || self.flow.blames_callers;
         for text in texts.values_mut() {
-            text.pending |= far && text.vm;
+            text.pending |= passes && text.vm;
         }
         // An effect of a function is one of its callers'.
         let mut changed = true;

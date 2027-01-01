@@ -408,6 +408,8 @@ pub struct Flow<'a> {
     pub by_value: bool,
     /// The program asks for the calls it is in: for a traceback, or by level.
     pub traced: bool,
+    /// An error may be about a caller of the function that raises it.
+    pub blames_callers: bool,
     /// Where the library itself may suspend a coroutine; and where it may collect, or run code that no call leads to.
     pub yields: HashSet<usize>,
     pub collects: HashSet<usize>,
@@ -504,6 +506,7 @@ impl<'a> Flow<'a> {
             packages: HashMap::default(),
             by_value: false,
             traced: false,
+            blames_callers: false,
             yields: HashSet::default(),
             collects: HashSet::default(),
             failures: Distinct::default(),
@@ -1895,6 +1898,8 @@ impl<'a> Flow<'a> {
         escapes: bool,
         tail: bool,
     ) -> Many {
+        // In tail position `error` takes its caller's place, and whom level 2 is about may be past a protected call.
+        self.traced |= tail && builtins::is_error_from_afar(callee, &args.get(1));
         if let Some(given) = self.call_strange(callee, args, site, escapes) {
             return given;
         }

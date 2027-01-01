@@ -1,6 +1,7 @@
 //! The calls under way, for `debug.traceback` and `debug.getinfo` of a level.
 //!
-//! Only a program that uses those keeps them: the compiler prints `trace_call` and `trace_return` around its calls.
+//! Only a program that uses those keeps them, or one whose errors may be about a function past a protected call: the
+//! compiler prints `trace_call` and `trace_return` around its calls.
 //! Nothing is taken off when a call fails, so that a message handler finds the calls an error came through.
 
 use std::mem::swap;
