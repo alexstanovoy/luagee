@@ -314,7 +314,10 @@ impl Vm {
             let cont_depth = vm.conts.len();
             let top = vm.top;
             let call_site = vm.call_site;
-            let result = f(vm).map_err(|error| vm.locate(error, None));
+            let handling = vm.handling.take();
+            let result = f(vm);
+            vm.handling = handling;
+            let result = result.map_err(|error| vm.locate(error, None));
             vm.yielding = false;
             vm.call_site = call_site;
             vm.frames.truncate(depth);
@@ -381,6 +384,8 @@ impl Vm {
         let depth = self.frames.len();
         let cont_depth = self.conts.len();
         let top = self.top;
+        // The host may catch an error, and sees its text, as a protected call does.
+        let handling = self.handling.take();
         let result = (|| {
             let count = self.invoke_host_args(slot, function, args)?;
             if self.yielding {
@@ -394,6 +399,7 @@ impl Vm {
                 .map(|&v| self.heap.to_value(v, owner))
                 .collect())
         })();
+        self.handling = handling;
         let result = result.map_err(|error| self.locate(error, None));
         self.yielding = false;
         self.frames.truncate(depth);
