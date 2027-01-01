@@ -2856,6 +2856,63 @@ fn suspended_coroutines_hold_nothing_of_what_they_yielded_once_it_is_popped() {
 }
 
 #[test]
+fn suspended_coroutines_hold_nothing_of_what_was_taken_off_one_by_one() {
+    unsafe fn store(co: *mut lua_State) {
+        unsafe {
+            lua_createtable(co, 1000, 0);
+            lua_insert(co, 1);
+            for index in (1..=1000).rev() {
+                lua_rawseti(co, 1, index);
+            }
+        }
+    }
+    unsafe fn remove(co: *mut lua_State) {
+        unsafe {
+            while lua_gettop(co) > 1 {
+                lua_remove(co, -1);
+            }
+        }
+    }
+    unsafe fn replace(co: *mut lua_State) {
+        unsafe {
+            while lua_gettop(co) > 1 {
+                lua_replace(co, 1);
+            }
+        }
+    }
+
+    let grown = [store as unsafe fn(*mut lua_State), remove, replace].map(|take_off| unsafe {
+        let L = state_with_memory(16 * 1024 * 1024);
+        let _guard = StateGuard(L);
+        assert_eq!(
+            run(
+                L,
+                c"values = {}
+                for i = 1, 1000 do values[i] = i end
+                function yield_all() coroutine.yield(unpack(values)) end"
+            ),
+            Ok(())
+        );
+        let uncounted = || HELD.get() - luagee_memory_used(L) as isize;
+        let before = uncounted();
+        for _ in 0..300 {
+            luagee_reset_tick_fuel(L);
+            let co = lua_newthread(L);
+            lua_getfield(co, LUA_GLOBALSINDEX, c"yield_all".as_ptr());
+            assert_eq!(lua_resume(co, 0), LUA_YIELD);
+            assert_eq!(lua_gettop(co), 1000);
+            take_off(co);
+            assert_eq!(lua_gettop(co), 1);
+        }
+        uncounted() - before
+    });
+    assert!(
+        grown.iter().all(|&bytes| bytes < 1024 * 1024),
+        "300 suspended coroutines hold {grown:?} bytes beside the interpreter's"
+    );
+}
+
+#[test]
 fn a_call_from_lua_collects_garbage_for_its_arguments_and_keeps_them() {
     unsafe extern "C-unwind" fn give_back(L: *mut lua_State) -> c_int {
         unsafe { lua_gettop(L) }

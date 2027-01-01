@@ -473,6 +473,23 @@ impl ThreadCStack {
         (frame, slots)
     }
 
+    /// Takes the slot at absolute index `pos` off the stack.
+    pub(crate) fn take_slot(&mut self, pos: usize) -> StackSlot {
+        let slot = self.slots.remove(pos);
+        shrink_idle(&mut self.slots, KEPT_SLOTS);
+        slot
+    }
+
+    /// Takes the innermost C frame's top slot off the stack, if the frame has any.
+    pub(crate) fn pop_slot(&mut self) -> Option<StackSlot> {
+        if self.slots.len() <= self.base() {
+            return None;
+        }
+        let slot = self.slots.pop();
+        shrink_idle(&mut self.slots, KEPT_SLOTS);
+        slot
+    }
+
     /// Takes the slots from absolute index `start` up off the stack.
     pub(crate) fn take_slots(&mut self, start: usize) -> Vec<StackSlot> {
         let slots = self.slots.drain(start..).collect();
@@ -1332,15 +1349,7 @@ impl SharedState {
 
     /// Pops top value from thread `tid`'s current frame, freeing its root slot.
     pub(crate) fn pop_value(&self, tid: ThreadId) -> Option<Value> {
-        let popped = {
-            let mut stacks = self.stacks.borrow_mut();
-            let stack = stacks.get_mut(&tid)?;
-            if stack.slots.len() > stack.base() {
-                stack.slots.pop()
-            } else {
-                None
-            }
-        }?;
+        let popped = self.stacks.borrow_mut().get_mut(&tid)?.pop_slot()?;
         let val = popped.value;
         self.sub_cstack_slots(1);
         self.unroot_slot(popped.root);
@@ -1925,21 +1934,10 @@ impl SharedState {
                         let top_val = drained.last().map_or(Value::Nil, |s| s.value);
                         let err_val = match raise_info {
                             Some((_, err_tid)) if err_tid != tid => {
-                                if let Some(other) = stacks.get_mut(&err_tid) {
-                                    if other.slots.len() > other.base() {
-                                        if let Some(slot) = other.slots.pop() {
-                                            let v = slot.value;
-                                            drained.push(slot);
-                                            v
-                                        } else {
-                                            top_val
-                                        }
-                                    } else {
-                                        top_val
-                                    }
-                                } else {
-                                    top_val
-                                }
+                                let raised = stacks.get_mut(&err_tid).and_then(|st| st.pop_slot());
+                                let value = raised.as_ref().map_or(top_val, |slot| slot.value);
+                                drained.extend(raised);
+                                value
                             }
                             _ => top_val,
                         };

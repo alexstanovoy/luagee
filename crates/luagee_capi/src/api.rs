@@ -188,7 +188,7 @@ pub unsafe extern "C" fn lua_remove(L: *mut lua_State, idx: c_int) {
         let Some(pos) = stack.resolve_slot(idx) else {
             return;
         };
-        Some(stack.slots.remove(pos))
+        Some(stack.take_slot(pos))
     };
     if let Some(slot) = removed {
         shared.sub_cstack_slots(1);
@@ -301,10 +301,9 @@ pub unsafe extern "C-unwind" fn lua_replace(L: *mut lua_State, idx: c_int) {
         let Some(pos) = stack.resolve_slot(idx) else {
             return;
         };
-        if stack.slots.len() <= stack.base() {
+        let Some(top_slot) = stack.pop_slot() else {
             return;
-        }
-        let top_slot = stack.slots.pop().expect("non-empty frame");
+        };
         if pos < stack.slots.len() {
             Some(core::mem::replace(&mut stack.slots[pos], top_slot))
         } else {
