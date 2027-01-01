@@ -161,6 +161,16 @@ impl LimitStrings {
 /// (matching Lua 5.1's `EXTRA_STACK`).
 const EXTRA_STACK: usize = 16;
 
+/// The slots and the C frames that a stack may keep allocated while it needs none.
+const KEPT_SLOTS: usize = 16;
+const KEPT_FRAMES: usize = 4;
+
+/// The most that the host holds for a coroutine whose stack is empty.
+pub(crate) const THREAD_BYTES: usize = size_of::<lua_State>()
+    + size_of::<ThreadCStack>()
+    + KEPT_SLOTS * size_of::<StackSlot>()
+    + KEPT_FRAMES * size_of::<CFrame>();
+
 /// Default deterministic keys used when `lua_newstate` / `luaL_newstate` is called without explicit keys.
 pub(crate) const DEFAULT_KEYS: Keys = Keys {
     hash: [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344],
@@ -419,14 +429,19 @@ impl CFrame {
     }
 }
 
+/// Gives back what `items` has allocated beyond `kept`. A script decides how much a coroutine's stack once held, and
+/// for how long the coroutine stays. Only a half empty `kept` counts as idle, so few values that come and go do not
+/// allocate each time.
+fn shrink_idle<T>(items: &mut Vec<T>, kept: usize) {
+    if items.capacity() > kept && items.len() <= kept / 2 {
+        items.shrink_to(kept);
+    }
+}
+
 /// Virtual C-API stack for one Lua thread (main thread or coroutine).
 pub(crate) struct ThreadCStack {
     pub(crate) slots: Vec<StackSlot>,
     pub(crate) frames: Vec<CFrame>,
-    /// Number of active `lua_load` `lua_Reader` invocations on this thread (forbids `lua_yield`).
-    pub(crate) reader_depth: u32,
-    /// Number of active `lua_resume` calls targeting this thread (forbids pruning its `lua_State`).
-    pub(crate) active_resumes: u32,
     /// Last status code for `lua_status` (`LUA_OK`, `LUA_YIELD`, `LUA_ERRRUN`, `LUA_ERRMEM`).
     pub(crate) status: c_int,
 }
@@ -436,8 +451,6 @@ impl ThreadCStack {
         Self {
             slots: Vec::new(),
             frames: vec![CFrame::new(0, None, false)],
-            reader_depth: 0,
-            active_resumes: 0,
             status: LUA_OK,
         }
     }
@@ -450,6 +463,21 @@ impl ThreadCStack {
     #[inline]
     pub(crate) fn top(&self) -> usize {
         self.slots.len().saturating_sub(self.base())
+    }
+
+    /// Ends the innermost C frame and returns it with the slots it held.
+    pub(crate) fn pop_frame(&mut self) -> (CFrame, Vec<StackSlot>) {
+        let frame = self.frames.pop().expect("active C frame exists");
+        shrink_idle(&mut self.frames, KEPT_FRAMES);
+        let slots = self.take_slots(frame.base);
+        (frame, slots)
+    }
+
+    /// Takes the slots from absolute index `start` up off the stack.
+    pub(crate) fn take_slots(&mut self, start: usize) -> Vec<StackSlot> {
+        let slots = self.slots.drain(start..).collect();
+        shrink_idle(&mut self.slots, KEPT_SLOTS);
+        slots
     }
 
     /// Resolves a positive or negative stack index into an absolute index in `self.slots`.
@@ -467,6 +495,21 @@ impl ThreadCStack {
         } else {
             None
         }
+    }
+}
+
+/// Held while a C API function that may run code is at work on a thread. That code may drop the last reference to the
+/// thread, whose `lua_State` the function still uses: no state is given back while one of these names its thread, or
+/// while a C function has a frame on it.
+#[must_use]
+pub(crate) struct InUse<'a> {
+    shared: &'a SharedState,
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        // Each is a local of a function that runs inside those which hold the others, so the last one goes first.
+        self.shared.at_work.borrow_mut().pop();
     }
 }
 
@@ -506,6 +549,9 @@ pub(crate) struct SharedState {
     pub(crate) stacks: RefCell<BTreeMap<ThreadId, ThreadCStack>>,
     /// Companion `lua_State` wrappers for coroutines (`OwnedStatePtr` gives each a stable raw address).
     pub(crate) thread_states: RefCell<BTreeMap<ThreadId, OwnedStatePtr>>,
+    thread_states_prune_at: Cell<usize>,
+    /// The threads that C API functions are at work on, the innermost last (see [`InUse`]).
+    at_work: RefCell<Vec<ThreadId>>,
     /// Weak-via-generation-check intern map for light userdata pointer equality (`addr -> Value::Userdata`).
     pub(crate) light_ud: RefCell<BTreeMap<usize, Value>>,
     light_ud_prune_at: Cell<usize>,
@@ -561,6 +607,19 @@ pub struct lua_State {
 struct CallbackGuard<'a> {
     shared: &'a SharedState,
     prev_vm: *mut Vm,
+}
+
+impl<'a> CallbackGuard<'a> {
+    /// Until the guard goes, `vm` may only be reached through `shared`.
+    fn enter(shared: &'a SharedState, vm: &mut Vm) -> Self {
+        shared
+            .protected_depth
+            .set(shared.protected_depth.get().saturating_add(1));
+        Self {
+            shared,
+            prev_vm: shared.active_vm.replace(core::ptr::from_mut(vm)),
+        }
+    }
 }
 
 impl Drop for CallbackGuard<'_> {
@@ -701,6 +760,8 @@ pub(crate) fn create_state(
         alloc_ud: Cell::new(alloc_ud),
         stacks: RefCell::new(stacks),
         thread_states: RefCell::new(BTreeMap::new()),
+        thread_states_prune_at: Cell::new(64),
+        at_work: RefCell::new(Vec::new()),
         light_ud: RefCell::new(BTreeMap::new()),
         light_ud_prune_at: Cell::new(256),
         c_funcs: RefCell::new(BTreeMap::new()),
@@ -810,36 +871,57 @@ impl SharedState {
         self.cstr_bytes.set(self.cstr_bytes.get().saturating_sub(n));
     }
 
-    /// Total C-API host-side accounted bytes (virtual stack slots + cached C strings).
+    /// Total C-API host-side accounted bytes (virtual stack slots + cached C strings + coroutines' states).
     #[inline]
     pub(crate) fn capi_memory_used(&self) -> usize {
+        let states = self.thread_states.borrow().len();
         self.cstack_slots
             .get()
             .saturating_mul(core::mem::size_of::<StackSlot>())
             .saturating_add(self.cstr_bytes.get())
+            .saturating_add(states.saturating_mul(THREAD_BYTES))
     }
 
     /// Remaining C-API host-memory headroom (`ceiling - vm_memory - capi_bytes`).
     pub(crate) fn capi_memory_headroom(&self) -> usize {
-        let (vm_mem, cap) = self.with_vm_ref(|vm| (vm.memory(), vm.limits().memory));
+        self.with_vm_ref(|vm| self.headroom_beside(vm))
+    }
+
+    #[inline]
+    fn headroom_beside(&self, vm: &Vm) -> usize {
+        let cap = vm.limits().memory;
         let ceiling = cap.saturating_add(cap / 4);
-        ceiling.saturating_sub(vm_mem.saturating_add(self.capi_memory_used()))
+        ceiling.saturating_sub(vm.memory().saturating_add(self.capi_memory_used()))
+    }
+
+    /// Whether `bytes` more of C-API host storage fit, once what collected strings and coroutines left is given back.
+    /// Asked for a function at work on `tid`.
+    #[inline]
+    pub(crate) fn has_room(&self, tid: ThreadId, bytes: usize) -> bool {
+        bytes == 0 || bytes <= self.capi_memory_headroom() || self.has_room_once_pruned(tid, bytes)
+    }
+
+    #[cold]
+    fn has_room_once_pruned(&self, tid: ThreadId, bytes: usize) -> bool {
+        let _in_use = self.in_use(tid);
+        self.prune_str_cstrs();
+        self.prune_dead_threads();
+        bytes <= self.capi_memory_headroom()
     }
 
     /// Checks whether `extra_bytes` of C-API host storage fits within `Limits::memory` ceiling,
-    /// pruning dead string caches and running one non-finalizer GC cycle on first failure before
-    /// returning `Limit::Memory`.
-    pub(crate) fn check_capi_memory(&self, extra_bytes: usize) -> Result<(), LuaError> {
-        if extra_bytes == 0 || extra_bytes <= self.capi_memory_headroom() {
-            return Ok(());
-        }
-        self.prune_str_cstrs();
-        if extra_bytes <= self.capi_memory_headroom() {
+    /// running one non-finalizer GC cycle on first failure before returning `Limit::Memory`.
+    #[inline]
+    pub(crate) fn check_capi_memory(
+        &self,
+        tid: ThreadId,
+        extra_bytes: usize,
+    ) -> Result<(), LuaError> {
+        if self.has_room(tid, extra_bytes) {
             return Ok(());
         }
         self.with_vm_host(Vm::gc_collect_without_finalizers)?;
-        self.prune_str_cstrs();
-        if extra_bytes <= self.capi_memory_headroom() {
+        if self.has_room(tid, extra_bytes) {
             Ok(())
         } else {
             Err(LuaError::Limit(Limit::Memory))
@@ -862,7 +944,7 @@ impl SharedState {
         let extra_bytes = extra
             .checked_mul(core::mem::size_of::<StackSlot>())
             .ok_or(LuaError::Limit(Limit::Memory))?;
-        self.check_capi_memory(extra_bytes)
+        self.check_capi_memory(tid, extra_bytes)
     }
 
     /// Runs a read-only closure against `&Vm` without violating aliasing rules at any reentrancy depth.
@@ -965,12 +1047,27 @@ impl SharedState {
         }
     }
 
-    /// Runs a potentially Lua-executing operation (metamethods, `lua_call`, etc.) under call+tick fuel at top level,
-    /// or under the active call's budget inside a callback.
+    /// Keeps the `lua_State` of `tid` until the guard is dropped.
+    pub(crate) fn in_use(&self, tid: ThreadId) -> InUse<'_> {
+        self.at_work.borrow_mut().push(tid);
+        InUse { shared: self }
+    }
+
+    /// Sets whether the innermost C function on `tid` may yield, and returns whether it might before.
+    pub(crate) fn set_allow_yield(&self, tid: ThreadId, allowed: bool) -> bool {
+        let mut stacks = self.stacks.borrow_mut();
+        let frame = stacks.get_mut(&tid).and_then(|s| s.frames.last_mut());
+        frame.is_some_and(|f| core::mem::replace(&mut f.allow_yield, allowed))
+    }
+
+    /// Runs a potentially Lua-executing operation (metamethods, `lua_call`, etc.) for a function at work on `tid`,
+    /// under call+tick fuel at top level, or under the active call's budget inside a callback.
     pub(crate) fn with_vm_call<T>(
         &self,
+        tid: ThreadId,
         f: impl FnOnce(&mut Vm) -> Result<T, LuaError>,
     ) -> Result<T, LuaError> {
+        let _in_use = self.in_use(tid);
         let active = self.active_vm.get();
         if !active.is_null() {
             // SAFETY: Derived exclusively from the active `HostFn`'s `&mut Vm`.
@@ -1013,13 +1110,16 @@ impl SharedState {
         }
     }
 
-    /// Executes a protected call with optional error handler at top level or inside a callback.
+    /// Executes a protected call with optional error handler for a function at work on `tid`, at top level or inside
+    /// a callback.
     pub(crate) fn do_pcall(
         &self,
+        tid: ThreadId,
         func: Value,
         args: &[Value],
         handler: Value,
     ) -> Result<luagee::PcallOutcome, Limit> {
+        let _in_use = self.in_use(tid);
         self.run_protected_op(
             |vm| vm.pcall_with_handler(func, args, handler),
             |lua| lua.pcall_with_handler(func, args, handler),
@@ -1034,6 +1134,7 @@ impl SharedState {
         func: Option<Value>,
         args: &[Value],
     ) -> Result<luagee::ResumeOutcome, Limit> {
+        let _in_use = self.in_use(thread);
         self.run_protected_op(
             |vm| vm.resume_thread(thread, func, args),
             |lua| lua.resume_thread(thread, func, args),
@@ -1100,7 +1201,7 @@ impl SharedState {
             return Err(LuaError::Limit(Limit::Memory));
         }
         let root = self.root_value(value)?;
-        if let Err(err) = self.check_capi_memory(core::mem::size_of::<StackSlot>()) {
+        if let Err(err) = self.check_capi_memory(tid, core::mem::size_of::<StackSlot>()) {
             self.unroot_slot(root);
             return Err(err);
         }
@@ -1134,7 +1235,7 @@ impl SharedState {
             }
         };
         let extra_bytes = core::mem::size_of::<StackSlot>().saturating_mul(2);
-        if let Err(err) = self.check_capi_memory(extra_bytes) {
+        if let Err(err) = self.check_capi_memory(tid, extra_bytes) {
             self.unroot_slot(root1);
             self.unroot_slot(root2);
             return Err(err);
@@ -1244,8 +1345,7 @@ impl SharedState {
             let base = stack.base();
             let avail = stack.slots.len().saturating_sub(base);
             let take = n.min(avail);
-            let start = stack.slots.len() - take;
-            stack.slots.drain(start..).collect()
+            stack.take_slots(stack.slots.len() - take)
         };
         self.sub_cstack_slots(drained.len());
         let values: Vec<Value> = drained.iter().map(|slot| slot.value).collect();
@@ -1301,14 +1401,20 @@ impl SharedState {
         self.c_funcs.borrow().contains_key(&fid)
     }
 
-    /// Returns (or lazily allocates) the stable `*mut lua_State` wrapper for `tid`.
-    pub(crate) fn thread_state_ptr(&self, tid: ThreadId) -> *mut lua_State {
+    /// The `*mut lua_State` wrapper for `tid`, if it has one yet.
+    fn known_thread_state(&self, tid: ThreadId) -> Option<*mut lua_State> {
         if tid == self.main_thread {
-            return self.main_state.get();
+            return Some(self.main_state.get());
         }
-        let mut map = self.thread_states.borrow_mut();
-        if let Some(owned) = map.get(&tid) {
-            return owned.as_ptr();
+        let states = self.thread_states.borrow();
+        states.get(&tid).map(OwnedStatePtr::as_ptr)
+    }
+
+    /// Returns (or lazily allocates) the stable `*mut lua_State` wrapper for `tid`, lazily pruning those of collected
+    /// coroutines.
+    pub(crate) fn thread_state_ptr(&self, tid: ThreadId) -> *mut lua_State {
+        if let Some(known) = self.known_thread_state(tid) {
+            return known;
         }
         let owned = OwnedStatePtr::new(lua_State {
             shared: core::ptr::from_ref(self),
@@ -1316,12 +1422,19 @@ impl SharedState {
             is_main: false,
         });
         let ptr = owned.as_ptr();
-        map.insert(tid, owned);
-        drop(map);
         self.stacks
             .borrow_mut()
             .entry(tid)
             .or_insert_with(ThreadCStack::new);
+        let need_prune = {
+            let mut map = self.thread_states.borrow_mut();
+            map.insert(tid, owned);
+            map.len() >= self.thread_states_prune_at.get()
+        };
+        if need_prune {
+            let _in_use = self.in_use(tid);
+            self.prune_dead_threads();
+        }
         ptr
     }
 
@@ -1408,56 +1521,34 @@ impl SharedState {
             .set(new_bytes.saturating_mul(2).max(64 * 1024));
     }
 
-    /// Lazily prunes coroutine wrappers whose `ThreadId`s have been garbage-collected and that have no
-    /// active C call frames or in-progress `lua_resume`. Never prunes when the VM is retired or for the
-    /// currently executing / caller thread.
-    pub(crate) fn prune_dead_threads(&self, exclude_tid: ThreadId) {
+    /// Prunes the states of collected coroutines that nothing is at work on (see [`InUse`]).
+    fn prune_dead_threads(&self) {
         if self.with_vm_ref(Vm::is_retired) {
-            return;
-        }
-        let current_tid = self.with_vm_ref(Vm::current_thread);
-        let dead: Vec<ThreadId> = {
-            let map = self.thread_states.borrow();
-            if map.len() < 64 {
-                return;
-            }
-            let stacks = self.stacks.borrow();
-            self.with_vm_ref(|vm| {
-                map.keys()
-                    .copied()
-                    .filter(|&tid| {
-                        if tid == self.main_thread || tid == exclude_tid || tid == current_tid {
-                            return false;
-                        }
-                        if vm.is_thread_live(tid) {
-                            return false;
-                        }
-                        match stacks.get(&tid) {
-                            Some(st) => st.frames.len() <= 1 && st.active_resumes == 0,
-                            None => true,
-                        }
-                    })
-                    .collect()
-            })
-        };
-        if dead.is_empty() {
             return;
         }
         let mut removed_slots = Vec::new();
         let mut freed_cstr_bytes = 0usize;
-        {
-            let mut tmap = self.thread_states.borrow_mut();
-            let mut smap = self.stacks.borrow_mut();
-            for tid in dead {
-                tmap.remove(&tid);
-                if let Some(st) = smap.remove(&tid) {
-                    for f in &st.frames {
-                        freed_cstr_bytes = freed_cstr_bytes.saturating_add(f.temp_cstrs_bytes);
+        let mut states = self.thread_states.borrow_mut();
+        let mut stacks = self.stacks.borrow_mut();
+        let at_work = self.at_work.borrow();
+        self.with_vm_ref(|vm| {
+            states.retain(|tid, _| {
+                let in_c_function = || stacks.get(tid).is_some_and(|st| st.frames.len() > 1);
+                if vm.is_thread_live(*tid) || at_work.contains(tid) || in_c_function() {
+                    return true;
+                }
+                if let Some(st) = stacks.remove(tid) {
+                    for frame in &st.frames {
+                        freed_cstr_bytes = freed_cstr_bytes.saturating_add(frame.temp_cstrs_bytes);
                     }
                     removed_slots.extend(st.slots);
                 }
-            }
-        }
+                false
+            });
+        });
+        self.thread_states_prune_at
+            .set(states.len().saturating_mul(2).max(64));
+        drop((states, stacks, at_work));
         self.sub_cstack_slots(removed_slots.len());
         self.sub_cstr_bytes(freed_cstr_bytes);
         self.unroot_slots(removed_slots);
@@ -1582,7 +1673,7 @@ impl SharedState {
 
         let alloc_bytes = raw_bytes.len().saturating_add(1);
         // `sid` is rooted on the stack/upvalue/Lua heap, so GC + pruning dead entries is safe.
-        self.check_capi_memory(alloc_bytes)?;
+        self.check_capi_memory(tid, alloc_bytes)?;
 
         let owned = OwnedCStr::from_bytes(&raw_bytes);
         let ptr = owned.as_c_ptr();
@@ -1615,7 +1706,7 @@ impl SharedState {
             }
         }
         let added = bytes.len().saturating_add(1);
-        if added > self.capi_memory_headroom() {
+        if !self.has_room(tid, added) {
             return c"".as_ptr();
         }
         let owned = OwnedCStr::from_bytes(bytes);
@@ -1632,7 +1723,7 @@ impl SharedState {
     }
 
     /// Stores a deduplicated NUL-terminated debug string for the lifetime of the state (for `lua_getinfo` `ar->source`).
-    pub(crate) fn cache_debug_cstr(&self, bytes: &[u8]) -> *const c_char {
+    pub(crate) fn cache_debug_cstr(&self, tid: ThreadId, bytes: &[u8]) -> *const c_char {
         {
             let set = self.debug_cstrs.borrow();
             if let Some(existing) = set.get(bytes) {
@@ -1640,7 +1731,7 @@ impl SharedState {
             }
         }
         let added = bytes.len().saturating_add(1);
-        if added > self.capi_memory_headroom() {
+        if !self.has_room(tid, added) {
             return c"".as_ptr();
         }
         let owned = OwnedCStr::from_bytes(bytes);
@@ -1677,8 +1768,6 @@ impl SharedState {
 
             let tid = vm.current_thread();
             let func_id = vm.active_function(args);
-            let thread_L = shared.thread_state_ptr(tid);
-
             if shared.in_c_call_depth.get() >= MAX_C_CALL_DEPTH {
                 return Err(vm.error("C stack overflow"));
             }
@@ -1697,24 +1786,18 @@ impl SharedState {
                 {
                     return Err(vm.error("stack overflow"));
                 }
-                let extra_bytes = argc
-                    .checked_mul(core::mem::size_of::<StackSlot>())
-                    .ok_or(LuaError::Limit(Limit::Memory))?;
-                let ceiling = vm.limits().memory.saturating_add(vm.limits().memory / 4);
-                let cur_capi = shared
-                    .cstack_slots
-                    .get()
-                    .saturating_mul(core::mem::size_of::<StackSlot>())
-                    .saturating_add(shared.cstr_bytes.get());
-                if vm
-                    .memory()
-                    .saturating_add(cur_capi)
-                    .saturating_add(extra_bytes)
-                    > ceiling
-                {
-                    return Err(LuaError::Limit(Limit::Memory));
-                }
             }
+            let arg_bytes = argc.saturating_mul(core::mem::size_of::<StackSlot>());
+            let thread_L = match shared.known_thread_state(tid) {
+                Some(known) if argc == 0 || arg_bytes <= shared.headroom_beside(vm) => known,
+                known => {
+                    let state_bytes = if known.is_some() { 0 } else { THREAD_BYTES };
+                    let _callback = CallbackGuard::enter(shared, vm);
+                    // The arguments and the coroutine are the running call's, so a collection leaves them.
+                    shared.check_capi_memory(tid, arg_bytes.saturating_add(state_bytes))?;
+                    shared.thread_state_ptr(tid)
+                }
+            };
             let mut arg_slots: Vec<StackSlot> = Vec::with_capacity(argc);
             for i in 0..argc {
                 let v = vm.arg(args, i);
@@ -1732,22 +1815,15 @@ impl SharedState {
                 arg_slots.push(StackSlot { value: v, root });
             }
 
-            let frame_base = {
+            {
                 let mut stacks = shared.stacks.borrow_mut();
                 let st = stacks.entry(tid).or_insert_with(ThreadCStack::new);
-                let base = st.slots.len();
-                st.frames.push(CFrame::new(base, func_id, true));
+                st.frames.push(CFrame::new(st.slots.len(), func_id, true));
                 st.slots.extend(arg_slots);
-                base
-            };
+            }
             shared.add_cstack_slots(argc);
 
-            let vm_ptr = core::ptr::from_mut(vm);
-            let prev_vm = shared.active_vm.replace(vm_ptr);
-            shared
-                .protected_depth
-                .set(shared.protected_depth.get().saturating_add(1));
-            let guard = CallbackGuard { shared, prev_vm };
+            let guard = CallbackGuard::enter(shared, vm);
             let c_call_guard = CCallGuard::enter(shared);
 
             // Call the C function inside `catch_unwind` so `lua_error` unwinds stop strictly here
@@ -1763,25 +1839,17 @@ impl SharedState {
 
             match call_res {
                 Ok(nret) => {
-                    let (yielded, yield_n, drained_slots, freed_cstr_bytes) = {
-                        let mut stacks = shared.stacks.borrow_mut();
-                        let st = stacks
-                            .get_mut(&tid)
-                            .expect("thread C-stack exists for active frame");
-                        let frame = st.frames.pop().expect("active C frame exists");
-                        let drained: Vec<StackSlot> = st.slots.drain(frame_base..).collect();
-                        (
-                            frame.yielded,
-                            frame.yield_nresults,
-                            drained,
-                            frame.temp_cstrs_bytes,
-                        )
-                    };
+                    let (frame, drained_slots) = shared
+                        .stacks
+                        .borrow_mut()
+                        .get_mut(&tid)
+                        .expect("thread C-stack exists for active frame")
+                        .pop_frame();
                     shared.sub_cstack_slots(drained_slots.len());
-                    shared.sub_cstr_bytes(freed_cstr_bytes);
+                    shared.sub_cstr_bytes(frame.temp_cstrs_bytes);
 
-                    let want = if yielded {
-                        yield_n
+                    let want = if frame.yielded {
+                        frame.yield_nresults
                     } else if nret > 0 {
                         nret as usize
                     } else {
@@ -1792,7 +1860,7 @@ impl SharedState {
                         drained_slots[start..].iter().map(|s| s.value).collect();
 
                     // Push results to `vm` BEFORE freeing root slots so results stay GC-rooted continuously.
-                    let vm_res = if yielded {
+                    let vm_res = if frame.yielded {
                         vm.yield_results(&results)
                     } else {
                         vm.results(&results)
@@ -1809,13 +1877,8 @@ impl SharedState {
                         let st = stacks
                             .get_mut(&tid)
                             .expect("thread C-stack exists for active frame");
-                        let freed_cstr = st.frames.pop().map_or(0, |f| f.temp_cstrs_bytes);
-                        let top_val = if st.slots.len() > frame_base {
-                            st.slots.last().map_or(Value::Nil, |s| s.value)
-                        } else {
-                            Value::Nil
-                        };
-                        let mut drained: Vec<StackSlot> = st.slots.drain(frame_base..).collect();
+                        let (frame, mut drained) = st.pop_frame();
+                        let top_val = drained.last().map_or(Value::Nil, |s| s.value);
                         let err_val = match raise_info {
                             Some((_, err_tid)) if err_tid != tid => {
                                 if let Some(other) = stacks.get_mut(&err_tid) {
@@ -1836,7 +1899,7 @@ impl SharedState {
                             }
                             _ => top_val,
                         };
-                        (err_val, drained, freed_cstr)
+                        (err_val, drained, frame.temp_cstrs_bytes)
                     };
                     shared.sub_cstack_slots(drained_slots.len());
                     shared.sub_cstr_bytes(freed_cstr_bytes);
@@ -1914,11 +1977,12 @@ fn unprotected_panic(L: *mut lua_State, st: &lua_State, shared: &SharedState) ->
         std::process::abort();
     }
     let _c_call_guard = CCallGuard::enter(shared);
+    let tid = thread_id_of(st, shared);
+    let _in_use = shared.in_use(tid);
     if let Some(panicf) = shared.panicf.get() {
         // SAFETY: User-registered panic handler invoked with valid `L` and error message on top of stack.
         let _ = unsafe { panicf(L) };
     }
-    let tid = thread_id_of(st, shared);
     let msg = shared
         .tolstring(tid, -1)
         .ok()
@@ -1967,7 +2031,7 @@ pub(crate) fn check_stack_capacity(st: &lua_State, shared: &SharedState, extra: 
     let Some(extra_bytes) = extra.checked_mul(core::mem::size_of::<StackSlot>()) else {
         return false;
     };
-    extra_bytes <= shared.capi_memory_headroom()
+    shared.has_room(tid, extra_bytes)
 }
 
 /// Maps `Limit` to Lua 5.1 status code (`LUA_ERRMEM` for memory limit, `LUA_ERRRUN` for fuel/other limits).
@@ -2019,8 +2083,9 @@ pub(crate) fn compute_thread_status(st: &lua_State, shared: &SharedState) -> c_i
 mod tests {
     use super::*;
     use crate::{
-        LUA_OK, LUA_TTABLE, lua_close, lua_getfield, lua_next, lua_pcall, lua_settop,
-        lua_tointeger, lua_type, luaL_loadstring, luaL_newstate, luaL_openlibs,
+        LUA_GCCOLLECT, LUA_OK, LUA_TTABLE, lua_close, lua_gc, lua_getfield, lua_newthread,
+        lua_next, lua_pcall, lua_settop, lua_tointeger, lua_type, luaL_loadstring, luaL_newstate,
+        luaL_openlibs,
     };
 
     #[test]
@@ -2063,6 +2128,35 @@ mod tests {
                 fuel_msg.as_deref().is_some_and(|s| s.contains("fuel")),
                 "unexpected fuel limit message: {fuel_msg:?}"
             );
+        }
+    }
+
+    #[test]
+    fn live_coroutines_are_looked_through_again_only_when_twice_as_many() {
+        unsafe {
+            let state = luaL_newstate();
+            let (_, shared) = state_ref(state).unwrap();
+            let mut prune_at = Vec::new();
+            for _ in 0..1000 {
+                lua_newthread(state);
+                if prune_at.last() != Some(&shared.thread_states_prune_at.get()) {
+                    prune_at.push(shared.thread_states_prune_at.get());
+                }
+            }
+            let states = shared.thread_states.borrow().len();
+
+            lua_settop(state, 0);
+            lua_gc(state, LUA_GCCOLLECT, 0);
+            shared.prune_dead_threads();
+            let after = (
+                shared.thread_states.borrow().len(),
+                shared.stacks.borrow().len(),
+                shared.thread_states_prune_at.get(),
+            );
+            lua_close(state);
+            assert_eq!(states, 1000);
+            assert_eq!(prune_at, [64, 128, 256, 512, 1024]);
+            assert_eq!(after, (0, 1, 64));
         }
     }
 

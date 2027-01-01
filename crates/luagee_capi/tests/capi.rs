@@ -4,9 +4,42 @@
 #![allow(non_snake_case)]
 
 use core::ffi::{CStr, c_char, c_int, c_void};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ptr;
 
 use luagee_capi::*;
+
+/// Counts what each thread holds of the host's memory, and sees one block of it go. The C API works on its caller's
+/// thread alone, so neither depends on the tests that run beside.
+struct WatchingAllocator;
+
+thread_local! {
+    static HELD: Cell<isize> = const { Cell::new(0) };
+    static MOST_HELD: Cell<isize> = const { Cell::new(0) };
+    static WATCHED: Cell<*mut u8> = const { Cell::new(ptr::null_mut()) };
+}
+
+// SAFETY: Every block comes from `System` and goes back there as it was asked for; the counts do not allocate.
+unsafe impl GlobalAlloc for WatchingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let held = HELD.get() + layout.size() as isize;
+        HELD.set(held);
+        MOST_HELD.set(MOST_HELD.get().max(held));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        HELD.set(HELD.get() - layout.size() as isize);
+        if WATCHED.get() == block {
+            WATCHED.set(ptr::null_mut());
+        }
+        unsafe { System.dealloc(block, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: WatchingAllocator = WatchingAllocator;
 
 unsafe fn cstr(ptr: *const c_char) -> String {
     assert!(!ptr.is_null(), "expected non-null C string");
@@ -2690,5 +2723,417 @@ fn hostile_nan_payloads_stay_numbers_across_capi_boundary() {
             lua_settop(L, -2);
             lua_gc(L, LUA_GCCOLLECT, 0);
         }
+    }
+}
+
+/// A state with all libraries, and with `memory` bytes for everything.
+unsafe fn state_with_memory(memory: usize) -> *mut lua_State {
+    unsafe {
+        let mut limits: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut limits);
+        limits.memory = memory;
+        let L = luagee_newstate_with_limits(&limits, ptr::null());
+        assert!(!L.is_null());
+        luaL_openlibs(L);
+        L
+    }
+}
+
+unsafe extern "C-unwind" fn do_nothing(_L: *mut lua_State) -> c_int {
+    0
+}
+
+unsafe fn set_global_function(L: *mut lua_State, name: &CStr, function: lua_CFunction) {
+    unsafe {
+        lua_pushcclosure(L, Some(function), 0);
+        lua_setfield(L, LUA_GLOBALSINDEX, name.as_ptr());
+    }
+}
+
+/// Runs `code` with a whole tick's fuel; on failure gives the status and the message.
+unsafe fn run(L: *mut lua_State, code: &CStr) -> Result<(), (c_int, String)> {
+    unsafe {
+        luagee_reset_tick_fuel(L);
+        match dostring(L, code) {
+            LUA_OK => Ok(()),
+            status => Err((status, cstr(lua_tolstring(L, -1, ptr::null_mut())))),
+        }
+    }
+}
+
+#[test]
+fn coroutines_that_called_a_c_function_leave_no_host_memory_behind() {
+    const MEMORY: usize = 1024 * 1024;
+    unsafe {
+        let L = state_with_memory(MEMORY);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"do_nothing", do_nothing);
+        let ten_thousand = c"for _ = 1, 10000 do coroutine.wrap(function() do_nothing() end)() end";
+
+        assert_eq!(run(L, ten_thousand), Ok(()));
+        let held = HELD.get();
+        for _ in 0..20 {
+            assert_eq!(run(L, ten_thousand), Ok(()));
+        }
+        let left = HELD.get() - held;
+        assert!(
+            left < MEMORY as isize,
+            "200,000 coroutines left {left} bytes"
+        );
+    }
+}
+
+#[test]
+fn finished_coroutines_that_are_kept_hold_nothing_of_their_calls_arguments() {
+    const MEMORY: usize = 4 * 1024 * 1024;
+    unsafe {
+        let L = state_with_memory(MEMORY);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"do_nothing", do_nothing);
+        assert_eq!(
+            run(
+                L,
+                c"kept, arguments = {}, {}
+                for i = 1, 1000 do arguments[i] = i end"
+            ),
+            Ok(())
+        );
+        let held = HELD.get();
+        for _ in 0..100 {
+            assert_eq!(
+                run(
+                    L,
+                    c"for _ = 1, 10 do
+                        local thread = coroutine.create(function() do_nothing(unpack(arguments)) end)
+                        assert(coroutine.resume(thread))
+                        kept[#kept + 1] = thread
+                    end"
+                ),
+                Ok(())
+            );
+        }
+        let grown = HELD.get() - held;
+        assert!(
+            grown < MEMORY as isize,
+            "1,000 finished coroutines hold {grown} bytes"
+        );
+    }
+}
+
+#[test]
+fn suspended_coroutines_hold_nothing_of_what_they_yielded_once_it_is_popped() {
+    const MEMORY: usize = 4 * 1024 * 1024;
+    unsafe {
+        let L = state_with_memory(MEMORY);
+        let _guard = StateGuard(L);
+        assert_eq!(
+            run(
+                L,
+                c"values = {}
+                for i = 1, 1000 do values[i] = i end
+                function yield_all() coroutine.yield(unpack(values)) end"
+            ),
+            Ok(())
+        );
+        // What the interpreter itself keeps of a suspended coroutine, it counts.
+        let uncounted = || HELD.get() - luagee_memory_used(L) as isize;
+        let before = uncounted();
+        for _ in 0..500 {
+            luagee_reset_tick_fuel(L);
+            let co = lua_newthread(L);
+            lua_getfield(co, LUA_GLOBALSINDEX, c"yield_all".as_ptr());
+            assert_eq!(lua_resume(co, 0), LUA_YIELD);
+            assert_eq!(lua_gettop(co), 1000);
+            lua_settop(co, 0);
+        }
+        let grown = uncounted() - before;
+        assert!(
+            grown < 1024 * 1024,
+            "500 suspended coroutines hold {grown} bytes beside the interpreter's"
+        );
+    }
+}
+
+#[test]
+fn a_call_from_lua_collects_garbage_for_its_arguments_and_keeps_them() {
+    unsafe extern "C-unwind" fn give_back(L: *mut lua_State) -> c_int {
+        unsafe { lua_gettop(L) }
+    }
+    unsafe {
+        let L = state_with_memory(512 * 1024);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"give_back", give_back);
+        assert_eq!(run(L, c"garbage = string.rep('x', 65536)"), Ok(()));
+        let code = c"garbage = nil
+            local list, text = give_back({ 'a' .. 1 }, 'b' .. 2)
+            assert(list[1] == 'a1' and text == 'b2')";
+        assert_eq!(luaL_loadstring(L, code.as_ptr()), LUA_OK);
+
+        // The stack takes all that is left of the memory, but for the function to call.
+        lua_settop(L, LUAI_MAXSTACK as c_int);
+        assert!(lua_gettop(L) < LUAI_MAXSTACK as c_int);
+        lua_settop(L, -2);
+        lua_pushvalue(L, 1);
+        assert_eq!(lua_checkstack(L, 1), 0);
+
+        let status = lua_pcall(L, 0, 0, 0);
+        let message = lua_tolstring(L, -1, ptr::null_mut());
+        assert_eq!(status, LUA_OK, "{:?}", message.as_ref().map(|m| cstr(m)));
+    }
+}
+
+#[test]
+fn states_of_kept_coroutines_count_against_the_memory_limit() {
+    const MEMORY: usize = 1024 * 1024;
+    unsafe {
+        let L = state_with_memory(MEMORY);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"do_nothing", do_nothing);
+        let held = HELD.get();
+        let (status, message) = run(
+            L,
+            c"kept = {}
+            while true do
+                local thread = coroutine.create(do_nothing)
+                coroutine.resume(thread)
+                kept[#kept + 1] = thread
+            end",
+        )
+        .unwrap_err();
+        assert_eq!(
+            (status, message.as_str()),
+            (LUA_ERRMEM, "not enough memory")
+        );
+        let grown = HELD.get() - held;
+        assert!(
+            grown < 2 * MEMORY as isize,
+            "{grown} bytes are held where the limit is {MEMORY}"
+        );
+    }
+}
+
+#[test]
+fn states_of_collected_coroutines_make_room_for_what_is_needed() {
+    const MEMORY: usize = 1024 * 1024;
+    unsafe {
+        let L = state_with_memory(MEMORY);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"do_nothing", do_nothing);
+        assert_eq!(
+            run(
+                L,
+                c"kept = {}
+                for i = 1, 500 do
+                    kept[i] = coroutine.create(do_nothing)
+                    assert(coroutine.resume(kept[i]))
+                end
+                kept = nil"
+            ),
+            Ok(())
+        );
+        lua_gc(L, LUA_GCCOLLECT, 0);
+
+        // Slots for most of what the limit leaves, which only fit where the coroutines' states were.
+        let slots = (MEMORY * 9 / 10 / 32) as c_int;
+        assert_eq!(lua_checkstack(L, slots), 1);
+        lua_settop(L, slots);
+        assert_eq!(lua_gettop(L), slots);
+    }
+}
+
+thread_local! {
+    /// Whether the watched state was gone while a function was still at work on it.
+    static GONE_IN_USE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Makes a coroutine that only the global `co` refers to, and watches its state.
+unsafe fn watched_coroutine(L: *mut lua_State) -> *mut lua_State {
+    unsafe {
+        let co = lua_newthread(L);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"co".as_ptr());
+        WATCHED.set(co.cast());
+        GONE_IN_USE.set(false);
+        co
+    }
+}
+
+/// Drops the last reference to the watched coroutine, collects it, and makes enough others for its state to go.
+unsafe fn drop_watched_coroutine(L: *mut lua_State) {
+    unsafe {
+        lua_pushnil(L);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"co".as_ptr());
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        for _ in 0..200 {
+            lua_newthread(L);
+            lua_settop(L, -2);
+        }
+    }
+}
+
+/// Drops the coroutine that called it, then raises an error through that.
+unsafe extern "C-unwind" fn drop_caller_and_raise(L: *mut lua_State) -> c_int {
+    unsafe {
+        drop_watched_coroutine(L);
+        if WATCHED.get().is_null() {
+            // To raise it would read the state that is gone.
+            GONE_IN_USE.set(true);
+            return 0;
+        }
+        lua_pushstring(L, c"boom".as_ptr());
+        lua_error(L)
+    }
+}
+
+#[test]
+fn a_reader_may_drop_the_last_reference_to_its_coroutine() {
+    struct Source {
+        main: *mut lua_State,
+        reads: usize,
+    }
+    unsafe extern "C-unwind" fn dropping_reader(
+        co: *mut lua_State,
+        source: *mut c_void,
+        size: *mut usize,
+    ) -> *const c_char {
+        unsafe {
+            let source = &mut *source.cast::<Source>();
+            source.reads += 1;
+            if source.reads == 1 {
+                drop_watched_coroutine(source.main);
+                *size = 8;
+                return c"return 1".as_ptr();
+            }
+            GONE_IN_USE.set(WATCHED.get().is_null());
+            if !GONE_IN_USE.get() {
+                assert_eq!(lua_gettop(co), 0);
+            }
+            *size = 0;
+            ptr::null()
+        }
+    }
+
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        let co = watched_coroutine(L);
+        let mut source = Source { main: L, reads: 0 };
+        let status = lua_load(
+            co,
+            Some(dropping_reader),
+            ptr::addr_of_mut!(source).cast(),
+            c"=dropping".as_ptr(),
+        );
+        assert!(!GONE_IN_USE.get(), "the reader's own state was freed");
+        assert_eq!((status, source.reads), (LUA_OK, 2));
+
+        drop_watched_coroutine(L);
+        assert!(WATCHED.get().is_null(), "the state outlived its use");
+    }
+}
+
+#[test]
+fn a_callee_may_drop_the_last_reference_to_the_coroutine_that_called_it() {
+    unsafe extern "C-unwind" fn call(L: *mut lua_State) -> c_int {
+        unsafe {
+            let co = lua_touserdata(L, 1).cast::<lua_State>();
+            lua_pushcclosure(co, Some(drop_caller_and_raise), 0);
+            lua_call(co, 0, 0);
+            0
+        }
+    }
+    unsafe extern "C-unwind" fn index(L: *mut lua_State) -> c_int {
+        unsafe {
+            let co = lua_touserdata(L, 1).cast::<lua_State>();
+            lua_createtable(co, 0, 0);
+            lua_createtable(co, 0, 1);
+            lua_pushcclosure(co, Some(drop_caller_and_raise), 0);
+            lua_setfield(co, -2, c"__index".as_ptr());
+            lua_setmetatable(co, -2);
+            lua_getfield(co, -1, c"field".as_ptr());
+            0
+        }
+    }
+    unsafe extern "C-unwind" fn collect(L: *mut lua_State) -> c_int {
+        unsafe {
+            let co = lua_touserdata(L, 1).cast::<lua_State>();
+            lua_newuserdata(co, 1);
+            lua_createtable(co, 0, 1);
+            lua_pushcclosure(co, Some(drop_caller_and_raise), 0);
+            lua_setfield(co, -2, c"__gc".as_ptr());
+            lua_setmetatable(co, -2);
+            lua_settop(co, 0);
+            lua_gc(co, LUA_GCCOLLECT, 0)
+        }
+    }
+
+    unsafe extern "C-unwind" fn drop_from_main_and_raise(co: *mut lua_State) -> c_int {
+        unsafe {
+            drop_watched_coroutine(lua_touserdata(co, 1).cast());
+            if WATCHED.get().is_null() {
+                GONE_IN_USE.set(true);
+                return 0;
+            }
+            lua_error(co)
+        }
+    }
+    unsafe extern "C-unwind" fn call_protected(L: *mut lua_State) -> c_int {
+        unsafe {
+            let co = lua_touserdata(L, 1).cast::<lua_State>();
+            let status = lua_cpcall(co, Some(drop_from_main_and_raise), L.cast());
+            if status != LUA_ERRRUN {
+                return 0;
+            }
+            lua_pushstring(L, c"boom".as_ptr());
+            lua_error(L)
+        }
+    }
+
+    for uses_coroutine in [call as lua_CFunction, index, collect, call_protected] {
+        unsafe {
+            let L = luaL_newstate();
+            let _guard = StateGuard(L);
+            let co = watched_coroutine(L);
+            let status = lua_cpcall(L, Some(uses_coroutine), co.cast());
+            assert!(!GONE_IN_USE.get(), "the caller's own state was freed");
+            assert_eq!(status, LUA_ERRRUN);
+            assert!(cstr(lua_tolstring(L, -1, ptr::null_mut())).ends_with("boom"));
+
+            drop_watched_coroutine(L);
+            assert!(WATCHED.get().is_null(), "the state outlived its use");
+        }
+    }
+}
+
+#[test]
+fn a_reader_cannot_yield_but_the_function_that_loads_still_can() {
+    unsafe extern "C-unwind" fn yielding_reader(
+        L: *mut lua_State,
+        _data: *mut c_void,
+        size: *mut usize,
+    ) -> *const c_char {
+        unsafe {
+            lua_yield(L, 0);
+            *size = 0;
+            ptr::null()
+        }
+    }
+    unsafe extern "C-unwind" fn load_then_yield(L: *mut lua_State) -> c_int {
+        unsafe {
+            let status = lua_load(L, Some(yielding_reader), ptr::null_mut(), c"=r".as_ptr());
+            lua_pushinteger(L, status as lua_Integer);
+            lua_yield(L, 2)
+        }
+    }
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        let co = lua_newthread(L);
+        lua_pushcclosure(co, Some(load_then_yield), 0);
+        assert_eq!(lua_resume(co, 0), LUA_YIELD);
+        assert_eq!(lua_tointeger(co, -1), LUA_ERRRUN as lua_Integer);
+        assert_eq!(
+            cstr(lua_tolstring(co, -2, ptr::null_mut())),
+            "attempt to yield across metamethod/C-call boundary"
+        );
     }
 }
