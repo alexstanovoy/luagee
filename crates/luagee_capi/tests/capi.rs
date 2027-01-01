@@ -3139,6 +3139,82 @@ fn a_reader_cannot_yield_but_the_function_that_loads_still_can() {
     }
 }
 
+/// Gives the main thread a global `x = 1`, and a new coroutine globals of its own where `x = 99`.
+unsafe fn coroutine_with_own_globals(L: *mut lua_State) -> *mut lua_State {
+    unsafe {
+        lua_pushinteger(L, 1);
+        lua_setfield(L, LUA_GLOBALSINDEX, c"x".as_ptr());
+        let co = lua_newthread(L);
+        lua_createtable(co, 0, 1);
+        lua_pushinteger(co, 99);
+        lua_setfield(co, -2, c"x".as_ptr());
+        lua_replace(co, LUA_GLOBALSINDEX);
+        co
+    }
+}
+
+/// Pops what `index` has under `x`.
+unsafe fn x_of(L: *mut lua_State, index: c_int) -> lua_Integer {
+    unsafe {
+        lua_getfield(L, index, c"x".as_ptr());
+        let x = lua_tointeger(L, -1);
+        lua_settop(L, -2);
+        x
+    }
+}
+
+#[test]
+fn a_coroutines_own_globals_are_not_the_main_threads() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        let co = coroutine_with_own_globals(L);
+        assert_eq!(x_of(L, LUA_GLOBALSINDEX), 1);
+        assert_eq!(x_of(co, LUA_GLOBALSINDEX), 99);
+        assert_eq!(x_of(co, LUA_ENVIRONINDEX), 99);
+        let child = lua_newthread(co);
+        assert_eq!(x_of(child, LUA_GLOBALSINDEX), 99);
+    }
+}
+
+#[test]
+fn a_chunk_has_the_globals_of_the_coroutine_that_loads_it() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        let co = coroutine_with_own_globals(L);
+        for (loader, x) in [(co, 99), (L, 1)] {
+            assert_eq!(luaL_loadstring(loader, c"return x".as_ptr()), LUA_OK);
+            lua_call(loader, 0, 1);
+            assert_eq!(lua_tointeger(loader, -1), x);
+        }
+    }
+}
+
+#[test]
+fn a_c_function_has_the_globals_of_the_coroutine_that_makes_it() {
+    unsafe extern "C-unwind" fn environment_and_globals(L: *mut lua_State) -> c_int {
+        unsafe {
+            lua_getfield(L, LUA_ENVIRONINDEX, c"x".as_ptr());
+            lua_getfield(L, LUA_GLOBALSINDEX, c"x".as_ptr());
+            2
+        }
+    }
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        let co = coroutine_with_own_globals(L);
+
+        lua_pushcclosure(L, Some(environment_and_globals), 0);
+        lua_call(L, 0, 2);
+        assert_eq!((lua_tointeger(L, -2), lua_tointeger(L, -1)), (1, 1));
+
+        lua_pushcclosure(co, Some(environment_and_globals), 0);
+        assert_eq!(lua_resume(co, 0), LUA_OK);
+        assert_eq!((lua_tointeger(co, -2), lua_tointeger(co, -1)), (99, 99));
+    }
+}
+
 #[test]
 fn a_panic_handler_that_unwinds_sees_the_next_unprotected_error_too() {
     unsafe extern "C-unwind" fn unwind_with_message(L: *mut lua_State) -> c_int {

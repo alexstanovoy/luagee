@@ -8,6 +8,12 @@
  *   across `lua_error` should compile with `-fexceptions` or guard calls with `lua_pcall`/`lua_cpcall`.
  *   Unprotected errors invoke any `lua_atpanic` handler and abort cleanly.
  *
+ * Calls on a coroutine that is not running (differs from PUC Lua 5.1):
+ *   `lua_call(co, ...)` and `lua_pcall(co, ...)` take the function and its arguments from the stack of `co` and
+ *   leave the results there, but the function itself runs on the thread that is running: it gets that thread's
+ *   `lua_State`, not `co`, and `LUA_GLOBALSINDEX` in it means that thread's globals. The same holds for metamethods
+ *   that an operation on `co` calls. PUC Lua runs all of these on `co`; here `lua_resume(co, ...)` does.
+ *
  * Intentionally omitted sandbox APIs:
  *   `lua_dump` (no bytecode emission or loading; source-only execution), `lua_sethook` /
  *   `lua_gethook` / `lua_gethookmask` / `lua_gethookcount` / `lua_getlocal` / `lua_setlocal`

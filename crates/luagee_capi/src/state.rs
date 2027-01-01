@@ -1384,7 +1384,7 @@ impl SharedState {
             return Some(Value::Table(self.registry));
         }
         if idx == LUA_GLOBALSINDEX {
-            return Some(Value::Table(self.with_vm_ref(Vm::globals)));
+            return Some(Value::Table(self.globals_of(tid)));
         }
         if idx == LUA_ENVIRONINDEX {
             let func = {
@@ -1393,7 +1393,7 @@ impl SharedState {
             };
             let env = match func {
                 Some(fid) => self.c_closure_env(fid),
-                None => self.with_vm_ref(Vm::globals),
+                None => self.globals_of(tid),
             };
             return Some(Value::Table(env));
         }
@@ -1411,6 +1411,25 @@ impl SharedState {
         let stack = stacks.get(&tid)?;
         let pos = stack.resolve_slot(idx)?;
         Some(stack.slots[pos].value)
+    }
+
+    /// The globals of thread `tid`: a coroutine may have been given its own.
+    pub(crate) fn globals_of(&self, tid: ThreadId) -> TableId {
+        self.with_vm_ref(|vm| {
+            vm.get_fenv(Value::Thread(tid))
+                .unwrap_or_else(|| vm.globals())
+        })
+    }
+
+    /// Replaces the globals of thread `tid` alone.
+    pub(crate) fn set_globals_of(&self, tid: ThreadId, globals: TableId) -> Result<(), LuaError> {
+        self.with_vm_host(|vm| {
+            if tid == self.main_thread {
+                vm.set_globals(globals)
+            } else {
+                vm.set_fenv(Value::Thread(tid), globals).map(|_| ())
+            }
+        })
     }
 
     /// Reads the environment table of a C closure (`upvalues[0]`, falling back to `vm.globals()`).

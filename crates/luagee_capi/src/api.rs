@@ -50,7 +50,8 @@ pub unsafe extern "C" fn lua_close(L: *mut lua_State) {
     unsafe { close_state(L) };
 }
 
-/// Creates a new coroutine thread, pushes it onto `L`'s stack, and returns its `lua_State` pointer.
+/// Creates a new coroutine thread with the globals of `L`, pushes it onto `L`'s stack, and returns its `lua_State`
+/// pointer.
 ///
 /// # Safety
 ///
@@ -63,6 +64,11 @@ pub unsafe extern "C-unwind" fn lua_newthread(L: *mut lua_State) -> *mut lua_Sta
     vm_try!(L, shared.check_capi_memory(tid, THREAD_BYTES));
     let new_tid = vm_try!(L, shared.with_vm_alloc(Vm::new_empty_thread));
     push_or_raise!(L, shared, tid, Value::Thread(new_tid));
+    // The interpreter gives it the globals of the thread that runs, which `L` may not be.
+    let globals = shared.globals_of(tid);
+    if shared.globals_of(new_tid) != globals {
+        vm_try!(L, shared.set_globals_of(new_tid, globals));
+    }
     shared.thread_state_ptr(new_tid)
 }
 
@@ -228,7 +234,7 @@ pub unsafe extern "C-unwind" fn lua_replace(L: *mut lua_State, idx: c_int) {
             return;
         };
         let res = if let Value::Table(tbl) = val {
-            shared.with_vm_host(|vm| vm.set_globals(tbl))
+            shared.set_globals_of(tid, tbl)
         } else {
             Ok(())
         };
@@ -249,7 +255,7 @@ pub unsafe extern "C-unwind" fn lua_replace(L: *mut lua_State, idx: c_int) {
             match func {
                 Some(fid) => shared
                     .with_vm_host(|vm| vm.set_upvalue(Value::Function(fid), 0, val).map(|_| ())),
-                None => shared.with_vm_host(|vm| vm.set_globals(tbl)),
+                None => shared.set_globals_of(tid, tbl),
             }
         } else {
             Ok(())
@@ -885,16 +891,17 @@ pub unsafe extern "C-unwind" fn lua_pushcclosure(
     // Read upvalues while still rooted on the C-stack so `with_vm_alloc` may safely collect if near cap.
     let user_upvalues: Vec<Value> = shared.peek_top_n(tid, nup);
 
-    // Slot 0 of internal upvalues stores this C closure's environment table (inherited from caller C frame or Nil -> globals).
+    // Slot 0 of internal upvalues stores this C closure's environment table: that of the calling C function, or outside
+    // of any the globals of `L`.
     let env_val = {
         let caller_func = {
             let stacks = shared.stacks.borrow();
             stacks.get(&tid).and_then(|s| s.frames.last()?.func)
         };
-        match caller_func {
-            Some(fid) => Value::Table(shared.c_closure_env(fid)),
-            None => Value::Nil,
-        }
+        Value::Table(match caller_func {
+            Some(fid) => shared.c_closure_env(fid),
+            None => shared.globals_of(tid),
+        })
     };
 
     let mut all_upvalues = Vec::with_capacity(1 + user_upvalues.len());
@@ -1304,6 +1311,9 @@ pub unsafe extern "C-unwind" fn lua_setfenv(L: *mut lua_State, idx: c_int) -> c_
 /// Calls a function with `nargs` arguments and adjusts results to `nresults` (or [`LUA_MULTRET`]).
 /// Propagates runtime or limit errors via `extern "C-unwind"`.
 ///
+/// The function runs on the thread that is running and gets that thread's `lua_State`, also when `L` is a coroutine
+/// that is not running, where PUC Lua runs it on `L`. [`lua_resume`] runs a function on `L` itself.
+///
 /// # Safety
 ///
 /// `L` must be null or a valid live `lua_State` pointer.
@@ -1374,6 +1384,8 @@ fn finish_pcall_outcome(
 
 /// Calls a function in protected mode with `nargs` arguments, `nresults` results, and optional error handler at
 /// `errfunc` (`0` for none). Returns [`LUA_OK`], [`LUA_ERRRUN`], [`LUA_ERRMEM`], or [`LUA_ERRERR`].
+///
+/// As with [`lua_call`], the function runs on the thread that is running, which `L` may not be.
 ///
 /// # Safety
 ///
@@ -1599,13 +1611,23 @@ pub unsafe extern "C" fn lua_load(
 }
 
 /// Shared source compilation helper used by `lua_load`, `luaL_loadbuffer`, `luaL_loadstring`, `luaL_loadfile`.
+/// The chunk gets the globals of `tid`.
 pub(crate) fn load_source_bytes(
     tid: luagee::ThreadId,
     shared: &crate::state::SharedState,
     chunk_name: &str,
     source: &[u8],
 ) -> c_int {
-    let compiled = shared.with_vm_host(|vm| vm.load_chunk(chunk_name, source));
+    let globals = shared.globals_of(tid);
+    let compiled = shared.with_vm_host(|vm| {
+        let compiled = vm.load_chunk(chunk_name, source)?;
+        if let Ok(func) = compiled
+            && vm.get_fenv(func) != Some(globals)
+        {
+            vm.set_fenv(func, globals)?;
+        }
+        Ok(compiled)
+    });
     match compiled {
         Ok(Ok(func)) => {
             if shared.push_value(tid, func).is_err() {
