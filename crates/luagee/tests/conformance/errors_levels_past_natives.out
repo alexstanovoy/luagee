@@ -1,0 +1,180 @@
+a call	0	false	E
+a call	1	false	errors_levels_past_natives.lua:2: E
+a call	2	false	errors_levels_past_natives.lua:5: E
+a call	3	false	E
+a call	4	false	errors_levels_past_natives.lua:34: E
+a call	5	false	E
+a call	6	false	E
+a call	7	false	E
+a call	8	false	E
+pcall	0	true	E
+pcall	1	true	errors_levels_past_natives.lua:2: E
+pcall	2	true	E
+pcall	3	true	errors_levels_past_natives.lua:6: E
+pcall	4	true	E
+pcall	5	true	errors_levels_past_natives.lua:34: E
+pcall	6	true	E
+pcall	7	true	E
+pcall	8	true	E
+pcall twice	0	true	E
+pcall twice	1	true	errors_levels_past_natives.lua:2: E
+pcall twice	2	true	E
+pcall twice	3	true	E
+pcall twice	4	true	errors_levels_past_natives.lua:7: E
+pcall twice	5	true	E
+pcall twice	6	true	errors_levels_past_natives.lua:34: E
+pcall twice	7	true	E
+pcall twice	8	true	E
+pcall in pcall	0	true	E
+pcall in pcall	1	true	errors_levels_past_natives.lua:2: E
+pcall in pcall	2	true	E
+pcall in pcall	3	true	errors_levels_past_natives.lua:8: E
+pcall in pcall	4	true	E
+pcall in pcall	5	true	errors_levels_past_natives.lua:8: E
+pcall in pcall	6	true	E
+pcall in pcall	7	true	errors_levels_past_natives.lua:34: E
+pcall in pcall	8	true	E
+pcall of error	0	true	E
+pcall of error	1	true	E
+pcall of error	2	true	errors_levels_past_natives.lua:9: E
+pcall of error	3	true	E
+pcall of error	4	true	errors_levels_past_natives.lua:34: E
+pcall of error	5	true	E
+pcall of error	6	true	E
+pcall of error	7	true	E
+pcall of error	8	true	E
+pcall twice of error	0	true	E
+pcall twice of error	1	true	E
+pcall twice of error	2	true	E
+pcall twice of error	3	true	errors_levels_past_natives.lua:10: E
+pcall twice of error	4	true	E
+pcall twice of error	5	true	errors_levels_past_natives.lua:34: E
+pcall twice of error	6	true	E
+pcall twice of error	7	true	E
+pcall twice of error	8	true	E
+pcall of a number	0	true	5
+pcall of a number	1	true	5
+pcall of a number	2	true	errors_levels_past_natives.lua:11: 5
+pcall of a number	3	true	5
+pcall of a number	4	true	errors_levels_past_natives.lua:34: 5
+pcall of a number	5	true	5
+pcall of a number	6	true	5
+pcall of a number	7	true	5
+pcall of a number	8	true	5
+pcall in a tail call	0	true	E
+pcall in a tail call	1	true	errors_levels_past_natives.lua:2: E
+pcall in a tail call	2	true	E
+pcall in a tail call	3	true	errors_levels_past_natives.lua:12: E
+pcall in a tail call	4	true	E
+pcall in a tail call	5	true	errors_levels_past_natives.lua:34: E
+pcall in a tail call	6	true	E
+pcall in a tail call	7	true	E
+pcall in a tail call	8	true	E
+xpcall	0	true	E
+xpcall	1	true	errors_levels_past_natives.lua:3: E
+xpcall	2	true	E
+xpcall	3	true	errors_levels_past_natives.lua:13: E
+xpcall	4	true	E
+xpcall	5	true	errors_levels_past_natives.lua:34: E
+xpcall	6	true	E
+xpcall	7	true	E
+xpcall	8	true	E
+a handler	0	true	E
+a handler	1	true	errors_levels_past_natives.lua:2: E
+a handler	2	true	E
+a handler	3	true	errors_levels_past_natives.lua:15: E
+a handler	4	true	E
+a handler	5	true	errors_levels_past_natives.lua:3: E
+a handler	6	true	E
+a handler	7	true	errors_levels_past_natives.lua:15: E
+a handler	8	true	E
+gsub	0	false	E
+gsub	1	false	errors_levels_past_natives.lua:3: E
+gsub	2	false	E
+gsub	3	false	errors_levels_past_natives.lua:18: E
+gsub	4	false	E
+gsub	5	false	errors_levels_past_natives.lua:34: E
+gsub	6	false	E
+gsub	7	false	E
+gsub	8	false	E
+gsub of error	0	false	E
+gsub of error	1	false	E
+gsub of error	2	false	errors_levels_past_natives.lua:19: E
+gsub of error	3	false	E
+gsub of error	4	false	errors_levels_past_natives.lua:34: E
+gsub of error	5	false	E
+gsub of error	6	false	E
+gsub of error	7	false	E
+gsub of error	8	false	E
+sort	0	false	E
+sort	1	false	errors_levels_past_natives.lua:3: E
+sort	2	false	E
+sort	3	false	errors_levels_past_natives.lua:20: E
+sort	4	false	E
+sort	5	false	errors_levels_past_natives.lua:34: E
+sort	6	false	E
+sort	7	false	E
+sort	8	false	E
+sort of error	0	false	0
+sort of error	1	false	1
+sort of error	2	false	errors_levels_past_natives.lua:21: 2
+sort of error	3	false	3
+sort of error	4	false	errors_levels_past_natives.lua:34: 4
+sort of error	5	false	5
+sort of error	6	false	6
+sort of error	7	false	7
+sort of error	8	false	8
+a field	0	false	E
+a field	1	false	errors_levels_past_natives.lua:3: E
+a field	2	false	errors_levels_past_natives.lua:22: E
+a field	3	false	E
+a field	4	false	errors_levels_past_natives.lua:34: E
+a field	5	false	E
+a field	6	false	E
+a field	7	false	E
+a field	8	false	E
+a sum	0	false	E
+a sum	1	false	errors_levels_past_natives.lua:3: E
+a sum	2	false	errors_levels_past_natives.lua:23: E
+a sum	3	false	E
+a sum	4	false	errors_levels_past_natives.lua:34: E
+a sum	5	false	E
+a sum	6	false	E
+a sum	7	false	E
+a sum	8	false	E
+an iterator	0	false	E
+an iterator	1	false	errors_levels_past_natives.lua:3: E
+an iterator	2	false	errors_levels_past_natives.lua:24: E
+an iterator	3	false	E
+an iterator	4	false	errors_levels_past_natives.lua:34: E
+an iterator	5	false	E
+an iterator	6	false	E
+an iterator	7	false	E
+an iterator	8	false	E
+a tail call	0	false	E
+a tail call	1	false	errors_levels_past_natives.lua:2: E
+a tail call	2	false	E
+a tail call	3	false	errors_levels_past_natives.lua:34: E
+a tail call	4	false	E
+a tail call	5	false	E
+a tail call	6	false	E
+a tail call	7	false	E
+a tail call	8	false	E
+a coroutine	0	true	E
+a coroutine	1	true	errors_levels_past_natives.lua:3: E
+a coroutine	2	true	E
+a coroutine	3	true	E
+a coroutine	4	true	E
+a coroutine	5	true	E
+a coroutine	6	true	E
+a coroutine	7	true	E
+a coroutine	8	true	E
+pcall in a coroutine	0	true	E
+pcall in a coroutine	1	true	errors_levels_past_natives.lua:2: E
+pcall in a coroutine	2	true	E
+pcall in a coroutine	3	true	errors_levels_past_natives.lua:28: E
+pcall in a coroutine	4	true	E
+pcall in a coroutine	5	true	E
+pcall in a coroutine	6	true	E
+pcall in a coroutine	7	true	E
+pcall in a coroutine	8	true	E

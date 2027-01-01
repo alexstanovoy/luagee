@@ -417,11 +417,14 @@ pub async fn leave(cx: &Cx, rest: R<Rest>) -> Thrown {
     })
 }
 
-/// The first result of a nested call that may yield.
+/// [`Vm::invoke`] of a function that may yield.
 pub async fn invoke(cx: &Cx, f: Value, values: &[Value]) -> R<Value> {
     let a = cx.with(|vm| vm.args(values))?;
-    let n = nested(cx, f, a).await?;
-    Ok(cx.with(|vm| vm.result(a, n)))
+    let given = nested(cx, f, a).await;
+    cx.with(|vm| match given {
+        Ok(n) => Ok(vm.result(a, n)),
+        Err(thrown) => Err(vm.nowhere(thrown)),
+    })
 }
 
 /// [`Vm::finish`] of a metamethod that may yield.

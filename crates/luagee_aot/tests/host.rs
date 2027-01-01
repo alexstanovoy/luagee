@@ -476,6 +476,11 @@ const STACK_SAFETY_SCRIPTS: &[(&str, &str)] = &[
         "host_err_error_level3",
         "local ok1, e1 = pcall(HostCall, error, \"m\", 3)\nlocal ok2, e2 = pcall(function() return HostCall(error, \"m\", 3) end)\nlocal ok3, e3 = pcall(function() return HostCall(function() error(\"m\", 3) end) end)\nlocal function a1() return HostCall(error, \"m\", 3) end\nlocal function b1() local r = a1() return r end\nlocal ok4, e4 = pcall(b1)\nlocal function a2() local r = HostCall(error, \"m\", 3) return r end\nlocal function b2() local r = a2() return r end\nlocal ok5, e5 = pcall(b2)\nlocal function a3() return HostCall(function() error(\"m\", 3) end) end\nlocal function b3() local r = a3() return r end\nlocal ok6, e6 = pcall(b3)\nreturn ok1 or ok2 or ok3 or ok4 or ok5 or ok6, table.concat({ tostring(e1), tostring(e2), tostring(e3), tostring(e4), tostring(e5), tostring(e6) }, \"|\")\n",
     ),
+    // A level counts the host's function, and `pcall` that calls it.
+    (
+        "host_err_error_levels",
+        "local function raise(level) error(\"m\", level) end\nlocal function direct(level) local m = HostCall(raise, level) return m end\nlocal function itself(level) local m = HostCall(error, \"m\", level) return m end\nlocal function caught(level) local _, m = pcall(HostCall, raise, level) return m end\nlocal function caught_itself(level) local _, m = pcall(HostCall, error, \"m\", level) return m end\nlocal function within(level) local m = HostCall(function() local _, m = pcall(raise, level) return m end) return m end\nlocal function twice(level) local m = HostCall(HostCall, raise, level) return m end\nlocal said = {}\nfor _, f in ipairs({ direct, itself, caught, caught_itself, within, twice }) do\n  for level = 1, 6 do said[#said + 1] = tostring(select(2, pcall(f, level))) end\nend\nreturn true, table.concat(said, \"|\")\n",
+    ),
     // Uncaught runtime error fuel at host API.
     ("t", "local x = nil x.y = 1\n"),
     ("uncaught_nil_index", "local x = nil x.y = 1\n"),
@@ -846,6 +851,7 @@ fn main() {
         ("host_err_format_cstack", include_str!("scripts/host_err_format_cstack.lua")),
         ("host_err_call_meta_tail", include_str!("scripts/host_err_call_meta_tail.lua")),
         ("host_err_error_level3", include_str!("scripts/host_err_error_level3.lua")),
+        ("host_err_error_levels", include_str!("scripts/host_err_error_levels.lua")),
         ("t", include_str!("scripts/t.lua")),
         ("uncaught_nil_index", include_str!("scripts/uncaught_nil_index.lua")),
         ("uncaught_num_error", include_str!("scripts/uncaught_num_error.lua")),
@@ -1120,6 +1126,7 @@ fn main() {
     let s_host_err_fmt = script("host_err_format_cstack");
     let s_host_err_call_meta = script("host_err_call_meta_tail");
     let s_host_err_lvl3 = script("host_err_error_level3");
+    let s_host_err_levels = script("host_err_error_levels");
     let s_t = script("t");
     let s_uncaught_nil = script("uncaught_nil_index");
     let s_uncaught_num = script("uncaught_num_error");
@@ -1367,6 +1374,7 @@ fn main() {
         assert_exact_parity("host_err_format_cstack@200", run_case("host_err_format_cstack", s_host_err_fmt, 200, 500_000));
         assert_exact_parity("host_err_call_meta_tail@200", run_case("host_err_call_meta_tail", s_host_err_call_meta, 200, 500_000));
         assert_exact_parity("host_err_error_level3@200", run_case("host_err_error_level3", s_host_err_lvl3, 200, 500_000));
+        assert_exact_parity("host_err_error_levels@200", run_case("host_err_error_levels", s_host_err_levels, 200, 500_000));
 
         // Async early return + yield + error inside xpcall.
         let (io, _) = assert_exact_parity(

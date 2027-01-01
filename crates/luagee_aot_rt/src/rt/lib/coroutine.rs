@@ -125,7 +125,7 @@ async fn tostring(cx: Cx, me: Value, a: Args) -> R<usize> {
                 .map_err(|e| vm.finish_native_error(e))
         })?;
         let given = async_rt::nested_replacing(&cx, me, handler, call_args).await;
-        return given.map_err(|e| cx.with(|vm| vm.nowhere(e)));
+        return given.map_err(|e| cx.with(|vm| vm.nowhere_replaced(e)));
     }
     cx.with(|vm| {
         let text = if value.is_num() {
@@ -197,10 +197,7 @@ async fn move_(cx: Cx, a: Args) -> R<usize> {
 async fn sort_less(cx: &Cx, order: Value, x: Value, y: Value) -> R<bool> {
     cx.with(|vm| vm.pay(1_u64))?;
     if order != NIL {
-        let res = async_rt::invoke(cx, order, &[x, y])
-            .await
-            .map_err(|e| cx.with(|vm| vm.nowhere(e)))?;
-        return Ok(res.truthy());
+        return Ok(async_rt::invoke(cx, order, &[x, y]).await?.truthy());
     }
     if x.is_num() && y.is_num() {
         return Ok(x.f() < y.f());

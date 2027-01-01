@@ -751,8 +751,6 @@ impl Emit<'_, '_> {
     ) -> Values {
         self.text.vm = true;
         self.text.depth = true;
-        self.text.far |= lib::function("_G", "error")
-            .is_some_and(|error| f.ty.has_function(BUILTIN + error.at() as u32));
         let functions =
             f.ty.functions()
                 .iter()

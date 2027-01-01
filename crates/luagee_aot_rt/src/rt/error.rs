@@ -412,8 +412,24 @@ impl Vm {
         }
     }
 
-    /// Ends the travel of an error at a library function: no position is added.
+    /// Takes an error past a library function: that is a level, too, and has no position to add.
     pub fn nowhere(&mut self, thrown: Thrown) -> Thrown {
+        match self.x.thrown {
+            Kind::ErrorLevel(level @ 2.., _) => self.thrown(Kind::ErrorLevel(level - 1, false)),
+            _ => self.unplaced(thrown),
+        }
+    }
+
+    /// The same for one whose place the function it called took, as `tostring`'s: it is no level.
+    pub(super) fn nowhere_replaced(&mut self, thrown: Thrown) -> Thrown {
+        match self.x.thrown {
+            Kind::ErrorLevel(_, _) => thrown,
+            _ => self.unplaced(thrown),
+        }
+    }
+
+    /// Ends the travel of an error: no position is added.
+    fn unplaced(&mut self, thrown: Thrown) -> Thrown {
         match self.x.thrown {
             Kind::Raised | Kind::Limit(_) | Kind::Left => thrown,
             Kind::Overflow
@@ -464,18 +480,17 @@ impl Vm {
                 self.finish_message(Site::NONE);
                 thrown
             }
-            Kind::ErrorLevel(1, _) => self.nowhere(thrown),
-            Kind::ErrorLevel(level, _) => self.thrown(Kind::ErrorLevel(level - 1, false)),
-            Kind::Pending(_) => self.nowhere(thrown),
+            Kind::Pending(_) | Kind::ErrorLevel(_, _) => self.nowhere(thrown),
         }
     }
 
     /// Strips any pending/unlocated native error escaping a Lua function entered across a C/host boundary
-    /// (matching the interpreter's `locate_tail` seeing `FRAME_BOUNDARY` -> `locate_nowhere`).
+    /// (matching the interpreter's `locate_tail` seeing `FRAME_BOUNDARY` -> `locate_nowhere`). One about a caller of the
+    /// host's function travels on: [`Vm::locate_host_call`] counts that function.
     #[cold]
     pub(crate) fn finish_host_lua_error(&mut self, thrown: Thrown) -> Thrown {
         match self.x.thrown {
-            Kind::Pending(_) | Kind::ErrorLevel(_, _) => self.nowhere(thrown),
+            Kind::Pending(_) | Kind::ErrorLevel(1, _) => self.nowhere(thrown),
             _ => thrown,
         }
     }
@@ -491,6 +506,11 @@ impl Vm {
                 self.at(thrown, site)
             }
             Kind::ErrorLevel(1, _) => self.nowhere(thrown),
+            // The host's function is the last call of the record, if that is kept: it knows who called that function.
+            Kind::ErrorLevel(_, _) if self.is_host_on_record() => {
+                let thrown = self.place_by_record(thrown, self.trace_depth());
+                self.unplaced(thrown)
+            }
             Kind::ErrorLevel(2, _) => {
                 self.x.thrown = Kind::ErrorLevel(1, false);
                 self.at(thrown, site)
@@ -506,7 +526,7 @@ impl Vm {
             self.x.thrown != Kind::Left,
             "whoever calls compiled code takes what it gave"
         );
-        let thrown = self.nowhere(thrown);
+        let thrown = self.unplaced(thrown);
         if self.is_spent() {
             return Err(thrown);
         }
@@ -527,7 +547,7 @@ impl Vm {
     /// call at depth `calls` is still on the record, and so are those that led to it.
     #[cold]
     pub(super) fn place_by_record(&mut self, thrown: Thrown, calls: usize) -> Thrown {
-        let Kind::ErrorLevel(level, false) = self.x.thrown else {
+        let Kind::ErrorLevel(level, _) = self.x.thrown else {
             return thrown;
         };
         let Some(site) = self.trace_site_for_pcall_error(calls, level) else {

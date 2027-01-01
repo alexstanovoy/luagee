@@ -9,7 +9,7 @@ use super::call::Args;
 use super::error::{R, Site};
 use super::lib::coroutine;
 use super::value::{NIL, Value};
-use super::{NATIVE, Tm, Vm};
+use super::{HOSTED, NATIVE, Tm, Vm};
 
 /// The calls a traceback shows at its start and its end when there are more than both.
 const FIRST: usize = 12;
@@ -203,21 +203,15 @@ impl Vm {
         }
     }
 
-    /// Where the function is that an `error(message, level)` is about which a protected call made itself, at depth `calls`:
-    /// the library's functions that led to it count as the first level, and then every Lua function another one called.
+    /// Where the function is that is `level` calls up from the one a protected call made at depth `calls`, which itself is
+    /// the first level: nowhere when that is none of Lua's.
     pub(super) fn trace_site_for_pcall_error(&self, calls: usize, level: u64) -> Option<Site> {
-        let trace = &self.x.trace;
-        if self.is_lua_func(trace.calls.get(calls)?.function) {
-            return None;
-        }
-        let after = |lua_calls: &[u32]| lua_calls.last().map_or(0, |at| *at as usize + 1);
-        let under = trace.lua_calls.partition_point(|at| (*at as usize) < calls);
-        let steps = usize::try_from(level).ok()?.checked_sub(2)?;
-        let called = after(&trace.lua_calls[..under]).checked_sub(steps)?;
-        // Nobody but Lua functions are between the two if their numbers follow each other.
-        let is_chain = after(&trace.lua_calls[..under.checked_sub(steps)?]) == called;
-        let site = trace.calls[called].site;
-        (is_chain && site.line != 0).then_some(site)
+        // A function is where it calls the next one. The main chunk is not on the record.
+        let next = (calls + 1).checked_sub(usize::try_from(level).ok()?)?;
+        let calls = &self.x.trace.calls;
+        let site = calls.get(next)?.site;
+        let is_lua = next == 0 || self.is_lua_func(calls[next - 1].function);
+        (is_lua && site.line != 0).then_some(site)
     }
 
     #[inline(always)]
@@ -233,6 +227,12 @@ impl Vm {
     /// How many calls are under way.
     pub fn trace_depth(&self) -> usize {
         self.x.trace.calls.len()
+    }
+
+    /// Whether the innermost call on the record is of a function of the host's.
+    pub(super) fn is_host_on_record(&self) -> bool {
+        self.top_traced_function()
+            .is_some_and(|f| f.is_func() && self.funcs[f.at()].proto == HOSTED)
     }
 
     /// The function at the top of the active call trace, if any.

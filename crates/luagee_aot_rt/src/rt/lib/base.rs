@@ -1041,7 +1041,7 @@ fn tostring(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
                 .callable(handler, Args { n: 1, ..a })
                 .map_err(|e| vm.finish_native_error(e))?;
             vm.nested_replacing(me, handler, call_args)
-                .map_err(|e| vm.nowhere(e))
+                .map_err(|e| vm.nowhere_replaced(e))
         }
     }
 }

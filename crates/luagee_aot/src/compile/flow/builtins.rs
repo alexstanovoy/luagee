@@ -1072,6 +1072,8 @@ impl Flow<'_> {
                 given
             }
             "error" => {
+                // The caller of its caller may be past a protected call, where only a record of all calls finds it.
+                self.traced |= is_level_from(&args.get(1), 3);
                 self.throw(&first);
                 if first.has(STR) {
                     self.join(self.thrown, &Ty::STR);

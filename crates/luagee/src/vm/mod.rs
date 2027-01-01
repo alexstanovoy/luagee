@@ -179,9 +179,9 @@ pub(crate) struct Frame {
     /// Set when an instruction of the frame below set this function off as a metamethod handler: its caller is
     /// Lua code, which is where its errors at level 2 point.
     pub(crate) metamethod: Option<&'static str>,
-    /// Number of consecutive Lua-called frames ending at this frame (enables O(1) `error(msg, level)` lookup).
+    /// Number of consecutive Lua-called frames ending at this frame.
     pub(crate) lua_chain: u32,
-    /// 1-based bottom-up `getfenv`/`setfenv` level of this frame (enables O(log depth) level resolution).
+    /// 1-based bottom-up level of this frame, for `error`, `getfenv` and `setfenv` (enables O(log depth) level resolution).
     pub(crate) env_level: u32,
 }
 
@@ -332,6 +332,14 @@ impl ThreadState {
             env: None,
         }
     }
+}
+
+/// A function under way, found by its level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caller {
+    /// A Lua function, by the index of its frame.
+    Lua(usize),
+    Native,
 }
 
 /// Target resolved by `getfenv`/`setfenv` stack-level or function inspection.
@@ -1620,22 +1628,11 @@ impl Vm {
     }
 
     /// The `chunk:line: ` prefix of the function `level` calls up from the running native (1: its caller), or nothing
-    /// when that is a native or there is none. A tail-called native's caller is its caller's caller: the calling
-    /// frame is gone.
+    /// when that is a native or there is none.
     pub(crate) fn native_where(&self, level: i64) -> Vec<u8> {
-        let level = match self.call_site {
-            CallSite::Call { .. } | CallSite::Meta { .. } => level,
-            CallSite::Tail if level > 0 => level.saturating_add(1),
-            CallSite::Tail => level,
-            CallSite::Native | CallSite::None => level.saturating_sub(1),
-        };
-        if level <= 0 {
-            return Vec::new();
-        }
-        match usize::try_from(level) {
-            Ok(level) => self.where_(level),
-            Err(_) => Vec::new(),
-        }
+        let level = usize::try_from(level).ok().filter(|level| *level > 0);
+        let from_top = level.and_then(|level| self.level_from_top(level));
+        from_top.map_or_else(Vec::new, |level| self.where_(level))
     }
 
     /// The active Lua frame at 1-based call-stack `level` (1 is the innermost Lua caller), if any.
@@ -1666,70 +1663,62 @@ impl Vm {
         self.conts[hi - 1].c_cont_prefix - before
     }
 
+    /// The level counted from the innermost Lua frame, which is 1, of what is `level` calls up from the running native
+    /// (1: its caller); none when that is one of the natives above the frame. A tail-called native's caller is its
+    /// caller's caller: the calling frame is gone.
+    fn level_from_top(&self, level: usize) -> Option<usize> {
+        match self.call_site {
+            CallSite::Call { .. } | CallSite::Meta { .. } => Some(level),
+            CallSite::Tail => level.checked_add(1),
+            CallSite::Native | CallSite::None => {
+                let conts = self.c_conts_at_depth(self.frames.len());
+                let below = self.frames.last().map_or(0, |f| f.native_c_depth);
+                // The running native is the last of them.
+                let natives = self.native_c_frames.saturating_sub(below).saturating_sub(1);
+                level
+                    .checked_sub(conts as usize + usize::from(natives))
+                    .filter(|level| *level > 0)
+            }
+        }
+    }
+
+    /// What is at a level counted from the innermost Lua frame, which is 1. Natives count, too. O(log depth).
+    fn caller_at(&self, level: usize) -> Option<Caller> {
+        let above = u32::try_from(level.checked_sub(1)?).ok()?;
+        let place = self.frames.last()?.env_level.checked_sub(above);
+        let place = place.filter(|place| *place > 0)?;
+        let found = self.frames.binary_search_by_key(&place, |f| f.env_level);
+        Some(found.map_or(Caller::Native, Caller::Lua))
+    }
+
     /// Resolves a 1-based `getfenv`/`setfenv` stack level across Lua frames and native/continuation callers in
     /// O(log depth).
     pub(crate) fn env_target_at_level(&self, level: usize) -> Option<EnvTarget> {
         if level == 0 {
             return None;
         }
-        let mut remaining = level;
-        let frame_count = self.frames.len();
-        match self.call_site {
-            CallSite::Call { .. } | CallSite::Meta { .. } | CallSite::Tail => {}
-            CallSite::Native | CallSite::None => {
-                let top_c_conts = self.c_conts_at_depth(frame_count) as usize;
-                let top_native_depth = self.frames.last().map_or(0, |f| f.native_c_depth);
-                let top_natives = self
-                    .native_c_frames
-                    .saturating_sub(top_native_depth)
-                    .saturating_sub(1) as usize;
-                let total_top_c = top_c_conts + top_natives;
-                if total_top_c > 0 {
-                    if remaining <= total_top_c {
-                        return Some(EnvTarget::Native);
-                    }
-                    remaining -= total_top_c;
-                }
-            }
-        }
-
-        if let Some(top) = self.frames.last() {
-            let total = if self.call_site == CallSite::Tail {
-                (top.env_level - 1) as usize
-            } else {
-                top.env_level as usize
-            };
-            if remaining <= total {
-                let pos = (total + 1 - remaining) as u32;
-                return match self.frames.binary_search_by_key(&pos, |f| f.env_level) {
-                    Ok(idx) => Some(EnvTarget::LuaFunc(self.frames[idx].function)),
-                    Err(_) => Some(EnvTarget::Native),
-                };
-            }
-        }
-
-        // The entry frame has no modeled Lua caller. Lua 5.1 exposes its environment to a
-        // tail-called getfenv at level one, including when a wrapped coroutine returns.
-        match self.frames.as_slice() {
-            [entry] if self.call_site == CallSite::Tail && level == 1 => {
+        let Some(from_top) = self.level_from_top(level) else {
+            return Some(EnvTarget::Native);
+        };
+        match (self.caller_at(from_top), self.frames.as_slice()) {
+            (Some(Caller::Lua(at)), frames) => Some(EnvTarget::LuaFunc(frames[at].function)),
+            (Some(Caller::Native), _) => Some(EnvTarget::Native),
+            // The entry frame has no modeled Lua caller. Lua 5.1 exposes its environment to a
+            // tail-called getfenv at level one, including when a wrapped coroutine returns.
+            (None, [entry]) if self.call_site == CallSite::Tail && level == 1 => {
                 Some(EnvTarget::LuaFunc(entry.function))
             }
-            _ => None,
+            (None, _) => None,
         }
     }
 
-    /// The `chunk:line: ` prefix for `error(message, level)`: level 1 is the function calling `error`. O(1).
+    /// The `chunk:line: ` prefix of what is at a level counted from the innermost Lua frame, which is 1; nothing for a
+    /// native.
     pub(crate) fn where_(&self, level: usize) -> Vec<u8> {
-        if level == 0 {
-            return Vec::new();
-        }
-        let Some(top) = self.frames.last() else {
+        let Some(Caller::Lua(at)) = self.caller_at(level) else {
             return Vec::new();
         };
-        if level > top.lua_chain as usize {
-            return Vec::new();
-        }
-        let frame = &self.frames[self.frames.len() - level];
+        let frame = &self.frames[at];
         format!(
             "{}: ",
             Self::position(self.frame_proto(frame.function), frame.pc.saturating_sub(1))
