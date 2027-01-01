@@ -2942,6 +2942,108 @@ fn states_of_collected_coroutines_make_room_for_what_is_needed() {
     }
 }
 
+/// Leaves the states of `count` collected coroutines for the next function that needs their room.
+unsafe fn leave_dead_states(L: *mut lua_State, count: usize) {
+    unsafe {
+        set_global_function(L, c"do_nothing", do_nothing);
+        let code = format!(
+            "local kept = {{}}
+            for i = 1, {count} do
+                kept[i] = coroutine.create(do_nothing)
+                coroutine.resume(kept[i])
+            end\0"
+        );
+        assert_eq!(
+            run(L, CStr::from_bytes_with_nul(code.as_bytes()).unwrap()),
+            Ok(())
+        );
+        lua_gc(L, LUA_GCCOLLECT, 0);
+    }
+}
+
+#[test]
+fn a_formatted_message_has_the_room_that_dead_coroutines_left() {
+    unsafe extern "C-unwind" fn version(L: *mut lua_State) -> c_int {
+        unsafe {
+            lua_pushfstring(L, c"version %d.%d".as_ptr(), 5 as c_int, 1 as c_int);
+            1
+        }
+    }
+    unsafe {
+        let L = state_with_memory(1024 * 1024);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"do_nothing", do_nothing);
+        set_global_function(L, c"version", version);
+        assert_eq!(
+            run(
+                L,
+                c"local kept = {}
+                for i = 1, 750 do
+                    kept[i] = coroutine.create(do_nothing)
+                    coroutine.resume(kept[i])
+                end
+                kept = nil
+                data = string.rep('d', 600 * 1024)
+                local ok, text = pcall(version)
+                assert(ok and text == 'version 5.1', text)"
+            ),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn a_long_formatted_string_has_the_room_that_dead_coroutines_left() {
+    unsafe extern "C-unwind" fn copy(L: *mut lua_State) -> c_int {
+        unsafe {
+            lua_pushfstring(L, c"%s".as_ptr(), lua_tolstring(L, 1, ptr::null_mut()));
+            1
+        }
+    }
+    unsafe {
+        let L = state_with_memory(1024 * 1024);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"copy", copy);
+        leave_dead_states(L, 900);
+        assert_eq!(
+            run(
+                L,
+                c"local text = string.rep('x', 128 * 1024) assert(copy(text) == text)"
+            ),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn each_piece_of_a_formatted_string_may_need_a_collection() {
+    unsafe extern "C-unwind" fn twice(L: *mut lua_State) -> c_int {
+        unsafe {
+            // Not a string of the interpreter: only what is formatted takes room there.
+            let piece = [[b'p'; 200 * 1024].as_slice(), b"\0"].concat();
+            let piece = piece.as_ptr().cast::<c_char>();
+            lua_pushfstring(L, c"%s%s".as_ptr(), piece, piece);
+            1
+        }
+    }
+    unsafe {
+        let L = state_with_memory(1024 * 1024);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"twice", twice);
+        leave_dead_states(L, 500);
+        // The first piece fits where the states were, and the second only where the garbage is.
+        assert_eq!(
+            run(
+                L,
+                c"local garbage = string.rep('g', 500 * 1024)
+                garbage = nil
+                assert(#twice() == 400 * 1024)"
+            ),
+            Ok(())
+        );
+    }
+}
+
 thread_local! {
     /// Whether the watched state was gone while a function was still at work on it.
     static GONE_IN_USE: Cell<bool> = const { Cell::new(false) };

@@ -6,10 +6,10 @@
 
 use core::ffi::{c_char, c_double, c_int, c_void};
 
-use luagee::{Limit, LuaError, Vm};
+use luagee::{Limit, LuaError};
 
 use crate::api::{lua_State, lua_pushlstring, lua_tolstring};
-use crate::state::{cstr_bytes, raise_vm_error, state_ref};
+use crate::state::{cstr_bytes, raise_vm_error, state_ref, thread_id_of};
 
 enum FmtError {
     StringOverflow,
@@ -19,9 +19,6 @@ enum FmtError {
 struct FmtBuilder {
     buf: Vec<u8>,
     max_len: usize,
-    ceiling: usize,
-    base_mem: usize,
-    gc_tried: bool,
     err: Option<FmtError>,
 }
 
@@ -41,27 +38,19 @@ impl FmtBuilder {
             self.err = Some(FmtError::StringOverflow);
             return 1;
         }
+        // SAFETY: `L` is the live `lua_State *` passed into `lua_pushvfstring`/`lua_pushfstring`/`luaL_error`.
+        let Some((st, shared)) = (unsafe { state_ref(L) }) else {
+            return 1;
+        };
         // Account both the transient formatting buffer and the final interned string against `Limits::memory`
         // BEFORE growing host RAM.
-        let need = self.base_mem.saturating_add(new_len.saturating_mul(2));
-        if need > self.ceiling {
-            if !self.gc_tried {
-                self.gc_tried = true;
-                // SAFETY: `L` is the live `lua_State *` passed into `lua_pushvfstring`/`lua_pushfstring`/`luaL_error`.
-                if let Some((_, shared)) = unsafe { state_ref(L) } {
-                    shared.prune_str_cstrs();
-                    let _ = shared.with_vm_host(Vm::gc_collect_without_finalizers);
-                    shared.prune_str_cstrs();
-                    self.base_mem = shared
-                        .with_vm_ref(Vm::memory)
-                        .saturating_add(shared.capi_memory_used());
-                }
-            }
-            let recheck = self.base_mem.saturating_add(new_len.saturating_mul(2));
-            if recheck > self.ceiling {
-                self.err = Some(FmtError::Memory);
-                return 1;
-            }
+        let tid = thread_id_of(st, shared);
+        if shared
+            .check_capi_memory(tid, new_len.saturating_mul(2))
+            .is_err()
+        {
+            self.err = Some(FmtError::Memory);
+            return 1;
         }
         self.buf.extend_from_slice(slice);
         0
@@ -80,18 +69,9 @@ pub unsafe extern "C" fn luagee_fmt_begin(L: *mut lua_State) -> *mut c_void {
     let Some((_, shared)) = (unsafe { state_ref(L) }) else {
         return core::ptr::null_mut();
     };
-    let (max_len, cap, vm_mem) = shared.with_vm_ref(|vm| {
-        let lim = vm.limits();
-        (lim.string_length, lim.memory, vm.memory())
-    });
-    let base_mem = vm_mem.saturating_add(shared.capi_memory_used());
-    let ceiling = cap.saturating_add(cap / 4);
     let builder = Box::new(FmtBuilder {
         buf: Vec::new(),
-        max_len,
-        ceiling,
-        base_mem,
-        gc_tried: false,
+        max_len: shared.with_vm_ref(|vm| vm.limits().string_length),
         err: None,
     });
     Box::into_raw(builder).cast::<c_void>()
