@@ -3237,6 +3237,64 @@ fn a_panic_handler_that_unwinds_sees_the_next_unprotected_error_too() {
 }
 
 #[test]
+fn gsub_builds_no_result_that_is_over_the_memory_limit() {
+    const MEMORY: usize = 256 * 1024;
+    unsafe extern "C-unwind" fn thousandfold(L: *mut lua_State) -> c_int {
+        unsafe {
+            let text = [[b'a'; 4000].as_slice(), b"\0"].concat();
+            let replacement = [[b'b'; 1000].as_slice(), b"\0"].concat();
+            luaL_gsub(
+                L,
+                text.as_ptr().cast(),
+                c"a".as_ptr(),
+                replacement.as_ptr().cast(),
+            );
+            1
+        }
+    }
+    unsafe {
+        let L = state_with_memory(MEMORY);
+        let _guard = StateGuard(L);
+        let held = HELD.get();
+        MOST_HELD.set(held);
+        assert_eq!(
+            lua_cpcall(L, Some(thousandfold), ptr::null_mut()),
+            LUA_ERRMEM
+        );
+        assert_eq!(
+            cstr(lua_tolstring(L, -1, ptr::null_mut())),
+            "not enough memory"
+        );
+        let most = MOST_HELD.get() - held;
+        assert!(
+            most < MEMORY as isize,
+            "{most} bytes were held for a result of 4,000,000"
+        );
+    }
+}
+
+#[test]
+fn gsub_replaces_from_left_to_right_without_overlaps() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        for (text, pattern, replacement, result) in [
+            (c"aaaaa", c"aa", c"b", "bba"),
+            (c"a.b.c", c".", c"::", "a::b::c"),
+            (c"--x--", c"--", c"", "x"),
+            (c"none", c"absent", c"!", "none"),
+            (c"short", c"longer than that", c"!", "short"),
+            (c"kept", c"", c"!", "kept"),
+            (c"", c"a", c"b", ""),
+        ] {
+            let replaced = luaL_gsub(L, text.as_ptr(), pattern.as_ptr(), replacement.as_ptr());
+            assert_eq!(cstr(replaced), result);
+            assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), result);
+        }
+    }
+}
+
+#[test]
 fn an_error_on_a_full_stack_has_its_own_message() {
     unsafe extern "C-unwind" fn yield_outside(L: *mut lua_State) -> c_int {
         unsafe { lua_yield(L, 0) }
@@ -3297,4 +3355,23 @@ fn an_error_on_a_full_stack_has_its_own_message() {
             "cannot open <null>: invalid filename",
         ]
     );
+}
+
+#[test]
+fn addvalue_pops_what_is_neither_a_string_nor_a_number() {
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        let mut buffer: luaL_Buffer = core::mem::zeroed();
+        luaL_buffinit(L, &mut buffer);
+        luaL_addstring(&mut buffer, c"kept".as_ptr());
+        lua_pushinteger(L, 7);
+        lua_createtable(L, 0, 0);
+        luaL_addvalue(&mut buffer);
+        assert_eq!(lua_gettop(L), 1);
+        luaL_addvalue(&mut buffer);
+        assert_eq!(lua_gettop(L), 0);
+        luaL_pushresult(&mut buffer);
+        assert_eq!(cstr(lua_tolstring(L, -1, ptr::null_mut())), "kept7");
+    }
 }

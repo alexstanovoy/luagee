@@ -938,8 +938,23 @@ pub unsafe extern "C" fn luaL_loadfile(L: *mut lua_State, filename: *const c_cha
 // String substitution helper (`luaL_gsub`)
 // ---------------------------------------------------------------------------
 
+/// Where `pattern` occurs in `text`, from left to right without overlaps; nowhere if it is empty.
+fn occurrences<'a>(text: &'a [u8], pattern: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    let mut next = 0;
+    core::iter::from_fn(move || {
+        if pattern.is_empty() {
+            return None;
+        }
+        let mut windows = text[next..].windows(pattern.len());
+        let start = next + windows.position(|window| window == pattern)?;
+        next = start + pattern.len();
+        Some(start)
+    })
+}
+
 /// Replaces every literal occurrence of `p` in `s` with `r`, pushes the resulting string onto `L`'s stack,
-/// and returns a NUL-terminated pointer to it.
+/// and returns a NUL-terminated pointer to it. A result over `Limits::string_length` or `Limits::memory` is refused
+/// before any of it is built.
 ///
 /// # Safety
 ///
@@ -953,38 +968,30 @@ pub unsafe extern "C-unwind" fn luaL_gsub(
     r: *const c_char,
 ) -> *const c_char {
     // SAFETY: Caller passes valid `L` and NUL-terminated strings `s`, `p`, `r`.
-    let Some((_, shared)) = (unsafe { state_ref(L) }) else {
-        return core::ptr::null();
-    };
-    let max_str = shared.with_vm_ref(|vm| vm.limits().string_length);
-    let sb = unsafe { cstr_bytes(s) }.unwrap_or(b"");
-    let pb = unsafe { cstr_bytes(p) }.unwrap_or(b"");
-    let rb = unsafe { cstr_bytes(r) }.unwrap_or(b"");
-    let mut out = Vec::with_capacity(sb.len().min(max_str));
-    let mut push_checked = |chunk: &[u8]| {
-        if out.len().saturating_add(chunk.len()) > max_str {
-            let err = shared
-                .with_vm_host(|vm| Err::<(), _>(vm.error("string length overflow")))
-                .unwrap_err();
-            raise_vm_error(L, err);
-        }
-        out.extend_from_slice(chunk);
-    };
-    if pb.is_empty() {
-        push_checked(sb);
-    } else {
-        let mut i = 0;
-        while i + pb.len() <= sb.len() {
-            if &sb[i..i + pb.len()] == pb {
-                push_checked(rb);
-                i += pb.len();
-            } else {
-                push_checked(&sb[i..i + 1]);
-                i += 1;
-            }
-        }
-        push_checked(&sb[i..]);
+    let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, core::ptr::null());
+    let text = unsafe { cstr_bytes(s) }.unwrap_or(b"");
+    let pattern = unsafe { cstr_bytes(p) }.unwrap_or(b"");
+    let replacement = unsafe { cstr_bytes(r) }.unwrap_or(b"");
+
+    let count = occurrences(text, pattern).count();
+    let kept = text.len() - count * pattern.len();
+    let length = kept.saturating_add(count.saturating_mul(replacement.len()));
+    if length > shared.with_vm_ref(|vm| vm.limits().string_length) {
+        let err = shared
+            .with_vm_host(|vm| Err::<(), _>(vm.error("string length overflow")))
+            .unwrap_err();
+        raise_vm_error(L, err);
     }
+    vm_try!(L, shared.check_capi_memory(tid, length));
+
+    let mut out = Vec::with_capacity(length);
+    let mut copied = 0;
+    for start in occurrences(text, pattern) {
+        out.extend_from_slice(&text[copied..start]);
+        out.extend_from_slice(replacement);
+        copied = start + pattern.len();
+    }
+    out.extend_from_slice(&text[copied..]);
     // SAFETY: Pushes result onto `L`'s stack and returns its NUL-terminated stack pointer.
     unsafe {
         lua_pushlstring(L, out.as_ptr().cast::<c_char>(), out.len());
@@ -1148,7 +1155,8 @@ pub unsafe extern "C-unwind" fn luaL_addchar(B: *mut luaL_Buffer, c: c_char) {
     }
 }
 
-/// Pops the top value from `B->L` (converting numbers to strings) and appends its bytes into buffer `B`.
+/// Pops the top value from `B->L` (converting numbers to strings) and appends its bytes into buffer `B`; of a value
+/// that is neither a string nor a number it appends nothing.
 ///
 /// # Safety
 ///
@@ -1167,6 +1175,7 @@ pub unsafe extern "C-unwind" fn luaL_addvalue(B: *mut luaL_Buffer) {
         let mut vl: usize = 0;
         let s = lua_tolstring(L, -1, &mut vl);
         if s.is_null() {
+            lua_pop(L, 1);
             return;
         }
         let free = LUAL_BUFFERSIZE.saturating_sub(buffer_len(B));
