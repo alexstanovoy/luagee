@@ -357,7 +357,7 @@ impl Table {
             return true;
         }
         let is_next = at == self.arr.len() && at < self.arr.capacity();
-        let adds = is_next && !self.is_numbered() && value != NIL;
+        let adds = is_next && !self.is_numbered() && value != NIL && !is_queue(&self.arr);
         if adds {
             self.arr.push(value);
         }
@@ -467,7 +467,7 @@ impl Table {
     pub(super) fn append(&mut self, value: Value, seed: Seed, spare: &mut Spare) -> bool {
         let len = self.arr.len();
         // A window sliding up (a queue) leaves nils in front: its live values move to the hash part.
-        if len == self.arr.capacity() && len >= 16 && self.arr[0] == NIL {
+        if is_queue(&self.arr) {
             let live = self.arr.iter().filter(|v| **v != NIL).count();
             if live * 2 <= len {
                 if !self.rehash(live, seed, spare) {
@@ -600,6 +600,12 @@ impl Table {
             _ => self.hashed(key, seed),
         }
     }
+}
+
+/// Whether the items may be a queue, which has to be looked at before it grows ([`Table::append`]).
+#[inline]
+pub(super) fn is_queue(items: &[Value]) -> bool {
+    luagee_core::table::may_be_queue(items.len()) && items[0] == NIL
 }
 
 /// The border `#` finds among the items of a table.

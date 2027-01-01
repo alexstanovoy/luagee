@@ -8,6 +8,15 @@ const NEW_HINT: i64 = 1 << 12;
 /// Minimum hash capacity at which rehash growth enforces 25% free-slot headroom.
 pub const REHASH_SLACK_MIN_CAP: usize = 64;
 
+/// Whether a list part with `len` places is looked at before it grows: if nothing is at its first place any more and half
+/// of it is empty, it is a queue, whose items move to the hash part. `#` and the order of `pairs` tell when that was, so
+/// it follows from the length alone, and never from the room that the list's storage has.
+#[inline]
+#[must_use]
+pub const fn may_be_queue(len: usize) -> bool {
+    len >= 16 && len.is_power_of_two()
+}
+
 /// Minimum power-of-two hash capacity after a rehash that will hold `needed` live entries
 /// (the surviving entries plus the pending insert(s)).
 ///
@@ -493,7 +502,7 @@ impl SortMachine {
 
 #[cfg(test)]
 mod tests {
-    use super::{SortHost, SortMachine, SortSlot, rehash_hash_capacity};
+    use super::{SortHost, SortMachine, SortSlot, may_be_queue, rehash_hash_capacity};
 
     struct Slice<'a>(&'a mut [i32], [i32; 3]);
 
@@ -530,6 +539,12 @@ mod tests {
             answer = less(a, b);
         }
         Ok(items)
+    }
+
+    #[test]
+    fn a_list_is_looked_at_whenever_its_length_doubled_from_16_on() {
+        let looked_at: Vec<usize> = (0..1000).filter(|len| may_be_queue(*len)).collect();
+        assert_eq!(looked_at, [16, 32, 64, 128, 256, 512]);
     }
 
     #[test]

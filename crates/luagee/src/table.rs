@@ -332,10 +332,20 @@ impl Table {
         self.hash_len > 0
     }
 
+    /// Whether the array part may be a queue, which has to be looked at before it grows.
+    #[inline]
+    fn is_queue(&self) -> bool {
+        luagee_core::table::may_be_queue(self.array.len()) && self.array[0].is_nil()
+    }
+
     /// Appends `value` at `idx == self.array.len()` when spare array capacity exists and no hash entries can migrate.
     #[inline(always)]
     pub(crate) fn try_append_fast(&mut self, idx: usize, value: SlotVal) -> bool {
-        if idx == self.array.len() && idx < self.array.capacity() && self.hash_len == 0 {
+        if idx == self.array.len()
+            && idx < self.array.capacity()
+            && self.hash_len == 0
+            && !self.is_queue()
+        {
             self.array.push(value);
             true
         } else {
@@ -611,7 +621,7 @@ impl Table {
         unreachable!("a migration run cannot contain more distinct keys than the hash part")
     }
 
-    /// Demotes a sparse leading-nil array (e.g. a sliding-window queue) into the hash part on growth, preserving
+    /// Demotes a sparse leading-nil array (a sliding-window queue) into the hash part before it grows, preserving
     /// exact insertion order (`1..=len` before existing hash entries) so `next`/`pairs` never scans dead prefixes.
     /// Returns `Ok(Some(freed_bytes))` when demoted, or `Ok(None)` when dense enough to stay an array.
     fn try_demote_sparse_array(
@@ -711,9 +721,7 @@ impl Table {
         rehash_key: &impl Fn(SlotVal) -> u64,
         budget: &mut WriteBudget<'_>,
     ) -> Result<usize, LuaError> {
-        if self.array.len() == self.array.capacity()
-            && self.array.len() >= 16
-            && self.array[0].is_nil()
+        if self.is_queue()
             && let Some(freed) = self.try_demote_sparse_array(value, rehash_key, budget)?
         {
             return Ok(freed);

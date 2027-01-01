@@ -21,6 +21,10 @@ const LIVE_BYTES: usize = 256;
 /// to it that is out of date leads nowhere.
 pub(super) const FREE: u8 = 1 | 2;
 
+/// What a dead object is marked with when a table still has it as a removed key. What it held is gone with it, but no
+/// other object gets its place: that would pass for the key, by which a compiled loop over the table may still go on.
+const TAKEN: u8 = 4;
+
 /// So many places of an arena are swept, or passed over, together.
 const BLOCK: usize = 256;
 
@@ -426,6 +430,8 @@ struct Marker {
     gray: Vec<Value>,
     /// Tables with weak keys or values met so far.
     weak: Vec<(usize, Weak)>,
+    /// The objects among the removed keys of the tables met so far, which are not alive for that.
+    removed: Vec<Value>,
     /// How many tables in `weak` have already been indexed into `waitlist`.
     weak_scanned: usize,
     /// Waiting ephemeron entries indexed by unmarked collectable key.
@@ -622,6 +628,7 @@ impl Vm {
         }
         self.trace(&mut m);
         self.clear_weak(&m, false);
+        self.hold_places(&m);
         m.waitlist.clear();
         self.x.waitlist = m.waitlist;
         if m.spared {
@@ -804,7 +811,10 @@ impl Vm {
             }
             for entry in t.entries() {
                 if !weak.keys && entry.key.is_object() {
-                    m.gray.push(entry.key);
+                    // A removed name keeps its place in the order of `pairs`: it may be given a value again.
+                    let stays = entry.value != NIL || entry.key.is_heap_str();
+                    let list = if stays { &mut m.gray } else { &mut m.removed };
+                    list.push(entry.key);
                 }
                 if !weak.keys && !weak.values && entry.value.is_object() {
                     m.gray.push(entry.value);
@@ -822,7 +832,13 @@ impl Vm {
             if t.has_custom_order()
                 && let Some(order) = self.x.orders.get(i)
             {
-                order.mark_hash_keys(weak.keys, &mut m.gray);
+                for key in order.hash_keys() {
+                    if key.is_heap_str() {
+                        m.gray.push(key);
+                    } else if key.is_object() && !weak.keys {
+                        m.removed.push(key);
+                    }
+                }
             }
         } else if value.is_heap_str() {
             self.strs[i].mark = m.epoch;
@@ -910,24 +926,26 @@ impl Vm {
                     lost |= !globals.is_empty();
                 }
             }
+            // Until the finalizers ran nobody knows which keys are gone for good.
+            let loses_keys = weak.keys && !before_finalizers;
             let len = t.hash_len as usize;
-            let custom_order = t.has_custom_order();
-            let mut dead_order_keys = Vec::new();
             for entry in &mut t.hash[..len] {
-                let key_died = weak.keys && dead(entry.key);
-                if (weak.values && gone(entry.value)) || (key_died && !before_finalizers) {
+                let key_died = loses_keys && dead(entry.key);
+                if key_died || (weak.values && gone(entry.value)) {
                     lost |= entry.key.is_str();
                     entry.value = NIL;
                     if key_died {
-                        if custom_order && entry.key != NIL {
-                            dead_order_keys.push(entry.key);
-                        }
                         entry.key = NIL;
                     }
                     t.absent.set(0);
                 }
             }
-            if !dead_order_keys.is_empty() {
+            if loses_keys
+                && t.has_custom_order()
+                && let Some(order) = self.x.orders.get(table)
+            {
+                let dead_order_keys: Vec<Value> =
+                    order.hash_keys().filter(|key| dead(*key)).collect();
                 let delta = self.x.orders.scrub_dead_keys(table, &dead_order_keys);
                 self.count_aside(delta);
             }
@@ -937,6 +955,26 @@ impl Vm {
             if lost {
                 self.lose_fields(table);
             }
+        }
+    }
+
+    /// Keeps the places of dead objects that are removed keys: see [`TAKEN`].
+    fn hold_places(&mut self, m: &Marker) {
+        for &key in &m.removed {
+            if self.is_marked(key, m.epoch) {
+                continue;
+            }
+            let i = key.at();
+            let mark = if key.is_table() {
+                &mut self.tables[i].mark
+            } else if key.is_func() {
+                &mut self.funcs[i].mark
+            } else if key.is_user() {
+                &mut self.x.users[i].mark
+            } else {
+                &mut self.x.threads[i].mark
+            };
+            *mark = TAKEN;
         }
     }
 
@@ -1083,6 +1121,10 @@ impl Vm {
             if !t.more.is_empty() {
                 spare.keep_fields(take(&mut t.more));
             }
+            if t.mark == TAKEN {
+                *t = Table::new(0);
+                return Found::Alive(super::TABLE_SIZE);
+            }
             (t.hash_len, t.mark, t.flags) = (0, FREE, 0);
             t.absent.set(0);
             if *stress {
@@ -1096,8 +1138,12 @@ impl Vm {
             if !lives && f.mark != FREE && f.proto == super::HOSTED {
                 hosted.remove(f.up[0].f() as usize);
             }
-            if *stress && !lives {
+            let taken = f.mark == TAKEN;
+            if taken || *stress && !lives {
                 *f = Func::new(super::call::unset, super::call::spill, 0);
+            }
+            if taken {
+                return Found::Alive(super::FUNC_SIZE);
             }
             if lives {
                 f.mark = epoch;
@@ -1126,10 +1172,12 @@ impl Vm {
             if let UserData::Unit(unit) = &user.data {
                 loads.remove(unit);
             }
-            *user = User {
-                mark: FREE,
-                ..User::default()
-            };
+            let taken = user.mark == TAKEN;
+            *user = User::default();
+            if taken {
+                return Found::Alive(user.size());
+            }
+            user.mark = FREE;
             Found::Dead(0)
         });
         // What a coroutine holds is no part of what the pace of collections follows from: its code's size is not the same
@@ -1141,10 +1189,14 @@ impl Vm {
                 suspended += thread.size();
                 return Found::Alive(0);
             }
+            let taken = thread.mark == TAKEN;
             thread.release();
             loads.leave(i as u32);
             if let Some(trace) = traces.get_mut(i) {
                 *trace = super::trace::Trace::default();
+            }
+            if taken {
+                return Found::Alive(0);
             }
             thread.mark = FREE;
             Found::Dead(0)

@@ -748,16 +748,6 @@ impl TableOrder {
         self.cap = luagee_core::table::rehash_hash_capacity(write + 1, self.cap)
             .expect("table order capacity fits in usize");
     }
-
-    fn mark_hash_keys(&self, weak_keys: bool, gray: &mut Vec<Value>) {
-        for &entry in &self.entries {
-            if let OrderKey::Hash(k) = entry
-                && ((!weak_keys && k.is_object()) || k.is_heap_str())
-            {
-                gray.push(k);
-            }
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -793,10 +783,16 @@ impl OrderState {
         }
     }
 
-    pub(super) fn mark_hash_keys(&self, weak_keys: bool, gray: &mut Vec<Value>) {
-        if let Self::Large(l) = self {
-            l.mark_hash_keys(weak_keys, gray);
-        }
+    /// The keys that are in no slot, also those that the hash part knows no more.
+    pub(super) fn hash_keys(&self) -> impl Iterator<Item = Value> {
+        let entries: &[OrderKey] = match self {
+            Self::Large(order) => &order.entries,
+            Self::Compact(_) => &[],
+        };
+        entries.iter().filter_map(|entry| match entry {
+            OrderKey::Hash(key) => Some(*key),
+            OrderKey::Slot(_) | OrderKey::Dead => None,
+        })
     }
 }
 

@@ -11,7 +11,7 @@ use luagee_core::table::{
 use super::super::call::{Args, Entry};
 use super::super::error::{R, Site, Thrown};
 use super::super::num;
-use super::super::table::LOOSE;
+use super::super::table::{LOOSE, is_queue};
 use super::super::value::{NIL, Value};
 use super::super::{CALL, CALL_DEPTH, STACK_LIMIT, UNSET, Vm};
 
@@ -314,7 +314,8 @@ impl Vm {
         let table = &mut self.tables[t.at()];
         let len = table.arr.len();
         let full = len > 0 && table.arr[len - 1] != NIL || len == 0;
-        if full && len < table.arr.capacity() && !table.is_numbered() && value != NIL {
+        let fits = len < table.arr.capacity() && !is_queue(&table.arr);
+        if full && fits && !table.is_numbered() && value != NIL {
             table.arr.push(value);
             return Ok(());
         }

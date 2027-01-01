@@ -5415,6 +5415,11 @@ fn tombstone_key_and_inline_cache_do_not_corrupt_table_after_65536_string_slot_r
             wk[s1] = 1 wk[s1] = nil
             wv[s1] = 1 wv[s1] = nil
             wb[s1] = 1 wb[s1] = nil
+            -- A table keeps a removed name until it is rebuilt: more keys than they have room for rebuild them all.
+            for i = 1, 8 do
+                local key = "more_" .. i
+                T[key] = i wk[key] = i wv[key] = i wb[key] = i
+            end
             id1 = fmt("%p", s1)
         end
         gc()
@@ -5439,7 +5444,7 @@ fn tombstone_key_and_inline_cache_do_not_corrupt_table_after_65536_string_slot_r
                         if k == s2 then seen[#seen + 1] = v end
                     end
                     assert(#seen == 1 and seen[1] == 6, "duplicate or corrupted key after rawset")
-                    -- Verify weak-mode tables also scrubbed their dead tombstone keys.
+                    -- Verify weak-mode tables also let go of the old key.
                     for _, wt in ipairs({ wk, wv, wb }) do
                         set(wt, 9)
                         assert(rawget(wt, s2) == 9)
@@ -5466,6 +5471,60 @@ fn tombstone_key_and_inline_cache_do_not_corrupt_table_after_65536_string_slot_r
         lua.exec("tombstone_wrap", script).expect("tombstone_wrap"),
         vec![Value::Boolean(true)]
     );
+}
+
+/// No table is rebuilt here: a collection takes the removed key away with its object.
+#[test]
+fn removed_object_key_does_not_pass_for_an_object_after_65536_table_slot_reuses() {
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(u64::MAX)
+            .with_fuel_per_tick(u64::MAX),
+        Keys {
+            hash: [193, 271],
+            random: 19,
+        },
+    )
+    .expect("lua");
+    let script = br#"
+        local gc, fmt = collectgarbage, string.format
+        local modes = { "none", "k", "v", "kv" }
+        local tables, id = {}, nil
+        for i, mode in ipairs(modes) do
+            tables[i] = setmetatable({}, { __mode = mode ~= "none" and mode or nil })
+        end
+        do
+            local first = {}
+            for i = 1, #tables do
+                tables[i][first] = 1
+                tables[i].kept = 2
+                tables[i][first] = nil
+            end
+            id = fmt("%p", first)
+        end
+        gc() gc()
+        for round = 1, 70000 do
+            do
+                local object = {}
+                if fmt("%p", object) == id then
+                    for i, mode in ipairs(modes) do
+                        local t = tables[i]
+                        assert(not pcall(next, t, object), mode .. ": it was never a key")
+                        t[object] = 3
+                        local first, _ = next(t)
+                        assert(first == "kept", mode .. ": it comes after the key that was there")
+                        assert(next(t, first) == object, mode)
+                    end
+                    return round
+                end
+            end
+            gc()
+        end
+    "#;
+    let [Value::Number(round)] = lua.exec("object_wrap", script).expect("object_wrap")[..] else {
+        panic!("expected a table slot to wrap its 16-bit generation within 70000 cycles");
+    };
+    assert!(round > 60_000.0, "the address came again in round {round}");
 }
 
 #[test]

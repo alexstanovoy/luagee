@@ -869,6 +869,10 @@ impl Vm {
                         refs[nrefs] = val;
                         nrefs += 1;
                     }
+                } else if key.is_string() {
+                    // It keeps its place: see `dead_entry`.
+                    refs[nrefs] = key;
+                    nrefs += 1;
                 } else if key.is_gc_object() {
                     has_tombstone = true;
                 }
@@ -913,9 +917,10 @@ impl Vm {
                         WeakMode::Strong => {
                             let mut has_tombstone = false;
                             for index in (from..entries).rev() {
-                                // A removed key is never looked at again: its key need not stay alive.
+                                // A removed name keeps its place, another removed key stays alive for nobody: see
+                                // `dead_entry`.
                                 let (key, value) = heap.tables.get_gc(id).entry(index);
-                                if !value.is_nil() {
+                                if !value.is_nil() || key.is_string() {
                                     heap.gray_value(key);
                                     heap.gray_value(value);
                                 } else if key.is_gc_object() {
@@ -1705,108 +1710,46 @@ impl Vm {
                     }
                 }
             } else {
-                match mode {
-                    WeakMode::Keys => {
-                        for idx in cursor.slot_index..end {
-                            let (key, value) = self.heap.tables.get(table_id).entry(idx);
-                            if value.is_nil() {
-                                if key.is_gc_object() && !self.heap.is_value_live_marked(key) {
-                                    self.heap.staged_weak_clears.push(StagedWeakClear {
-                                        table: table_id,
-                                        index: idx as u32,
-                                        flags: 1 | 2,
-                                    });
-                                }
-                                continue;
-                            }
-                            if !self.heap.is_weak_key_alive(key) {
-                                self.heap.staged_weak_clears.push(StagedWeakClear {
-                                    table: table_id,
-                                    index: idx as u32,
-                                    flags: 1 | 2,
-                                });
-                            }
-                        }
-                    }
-                    WeakMode::Values => {
-                        for idx in cursor.slot_index..end {
-                            let (key, value) = self.heap.tables.get(table_id).entry(idx);
-                            if value.is_nil() {
-                                if key.is_gc_object() && !self.heap.is_value_live_marked(key) {
-                                    self.heap.staged_weak_clears.push(StagedWeakClear {
-                                        table: table_id,
-                                        index: idx as u32,
-                                        flags: 1 | 2,
-                                    });
-                                }
-                                continue;
-                            }
-                            if !self.heap.is_weak_value_alive(value) {
-                                self.heap.staged_weak_clears.push(StagedWeakClear {
-                                    table: table_id,
-                                    index: idx as u32,
-                                    flags: 1,
-                                });
-                            } else if let Some(s) = value.as_string() {
-                                self.heap.strings.mark_black(s);
-                            }
-                        }
-                    }
-                    WeakMode::Both => {
-                        for idx in cursor.slot_index..end {
-                            let (key, value) = self.heap.tables.get(table_id).entry(idx);
-                            if value.is_nil() {
-                                if key.is_gc_object() && !self.heap.is_value_live_marked(key) {
-                                    self.heap.staged_weak_clears.push(StagedWeakClear {
-                                        table: table_id,
-                                        index: idx as u32,
-                                        flags: 1 | 2,
-                                    });
-                                }
-                                continue;
-                            }
-                            let k_alive = self.heap.is_weak_key_alive(key);
-                            let v_alive = self.heap.is_weak_value_alive(value);
-                            if !k_alive || !v_alive {
-                                let key_marked = match key.as_string() {
-                                    Some(s) => self.heap.strings.is_marked(s),
-                                    None => k_alive,
-                                };
-                                self.heap.staged_weak_clears.push(StagedWeakClear {
-                                    table: table_id,
-                                    index: idx as u32,
-                                    flags: 1 | if !key_marked { 2 } else { 0 },
-                                });
-                            } else {
-                                if let Some(s) = key.as_string() {
-                                    self.heap.strings.mark_black(s);
-                                }
-                                if let Some(s) = value.as_string() {
-                                    self.heap.strings.mark_black(s);
-                                }
-                            }
-                        }
-                    }
-                    WeakMode::Strong => {
-                        for idx in cursor.slot_index..end {
-                            let (key, value) = self.heap.tables.get(table_id).entry(idx);
-                            if value.is_nil()
-                                && key.is_gc_object()
-                                && !self.heap.is_value_live_marked(key)
-                            {
-                                self.heap.staged_weak_clears.push(StagedWeakClear {
-                                    table: table_id,
-                                    index: idx as u32,
-                                    flags: 1 | 2 | 4,
-                                });
-                            }
-                        }
+                for idx in cursor.slot_index..end {
+                    if let Some(flags) = self.dead_entry(table_id, mode, idx) {
+                        self.heap.staged_weak_clears.push(StagedWeakClear {
+                            table: table_id,
+                            index: idx as u32,
+                            flags,
+                        });
                     }
                 }
             }
             self.heap.count_gray();
             cursor.slot_index = end;
         }
+    }
+
+    /// What the end of marking takes from a table's hash entry, as the flags of a [`StagedWeakClear`]; None: nothing.
+    ///
+    /// Strings are values, which no table loses. A removed one keeps its place too, until the table is rebuilt: it may be
+    /// given a value again, and the order of `pairs` must not tell whether a collection ran meanwhile. Any other removed
+    /// key goes with its object, which nobody has any more to give it a value.
+    fn dead_entry(&mut self, table: LocalHandle, mode: WeakMode, index: usize) -> Option<u8> {
+        let heap = &mut self.heap;
+        let (key, value) = heap.tables.get(table).entry(index);
+        let weak_keys = matches!(mode, WeakMode::Keys | WeakMode::Both);
+        let weak_values = matches!(mode, WeakMode::Values | WeakMode::Both);
+        let key_died = !key.is_string() && !heap.is_value_live_marked(key);
+        let dies = (key_died && (weak_keys || value.is_nil()))
+            || (weak_values && !heap.is_weak_value_alive(value));
+        if let Some(name) = key.as_string() {
+            heap.strings.mark_black(name);
+        }
+        if dies {
+            let scrubs = if key_died { 2 } else { 0 };
+            let strong = if mode == WeakMode::Strong { 4 } else { 0 };
+            return Some(1 | scrubs | strong);
+        }
+        if let Some(text) = value.as_string() {
+            heap.strings.mark_black(text);
+        }
+        None
     }
 
     /// Sweeps up to `budget` slots, arena after arena, each step paid before it is walked (4 slots a fuel, rounded

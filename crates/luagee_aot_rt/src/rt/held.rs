@@ -4,6 +4,7 @@
 //! items and the other nothing, so whatever a variable lacks is looked for here, among everything the loop holds.
 
 use super::error::R;
+use super::table::is_queue;
 use super::value::{NIL, Value};
 use super::{Vm, num};
 
@@ -64,7 +65,7 @@ impl Vm {
             return true;
         }
         let is_next = at == items.len() && at < items.capacity();
-        let adds = is_next && value != NIL && !self.t(t).is_numbered();
+        let adds = is_next && value != NIL && !is_queue(items) && !self.t(t).is_numbered();
         if adds {
             items.push(value);
         }

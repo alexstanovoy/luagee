@@ -767,7 +767,7 @@ print(sum)
 }
 
 /// Programs that make far more than they keep, each in a place of its own.
-const WASTERS: [(&str, &str); 15] = [
+const WASTERS: [(&str, &str); 16] = [
     (
         "in a loop",
         "local n = 0; for i = 1, 3e5 do local t = { i, i }; n = n + #t end; print(n)",
@@ -788,6 +788,10 @@ const WASTERS: [(&str, &str); 15] = [
     (
         "arrays that grow in a loop",
         "local n = 0; for i = 1, 500 do local t = {}; for k = 1, 1000 do t[k] = k end; n = n + #t end; print(n)",
+    ),
+    (
+        "objects removed from a table of those at work",
+        "local work, n = {}, 0; for i = 1, 1000 do work[{}] = true end; for k in pairs(work) do work[k] = nil end; for i = 1, 900 do local job = {}; for k = 1, 4000 do job[k] = k end; work[job] = true; work[job] = nil; n = n + 1 end; print(n, next(work))",
     ),
     (
         "closures in a loop",
