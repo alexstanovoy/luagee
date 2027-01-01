@@ -3101,6 +3101,101 @@ fn each_piece_of_a_formatted_string_may_need_a_collection() {
     }
 }
 
+#[test]
+fn a_collection_that_frees_much_costs_no_fuel() {
+    let [short_of_room, roomy] = [LUAI_MAXSTACK as c_int, 2].map(|slots| unsafe {
+        let L = state_with_memory(512 * 1024);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"do_nothing", do_nothing);
+        assert_eq!(run(L, c"garbage = string.rep('x', 65536)"), Ok(()));
+        let code = c"garbage = nil
+            local seen = setmetatable({ {} }, { __mode = 'v' })
+            do_nothing('argument')
+            collected = seen[1] == nil";
+        assert_eq!(luaL_loadstring(L, code.as_ptr()), LUA_OK);
+        lua_settop(L, slots);
+        lua_settop(L, -2);
+        lua_pushvalue(L, 1);
+
+        luagee_reset_tick_fuel(L);
+        assert_eq!(lua_pcall(L, 0, 0, 0), LUA_OK);
+        let fuel = luagee_fuel_used(L);
+        lua_settop(L, 0);
+        lua_getfield(L, LUA_GLOBALSINDEX, c"collected".as_ptr());
+        (lua_toboolean(L, -1), fuel)
+    });
+    assert_eq!((short_of_room.0, roomy.0), (1, 0));
+    assert_eq!(short_of_room.1, roomy.1);
+}
+
+#[test]
+fn collections_near_the_limit_are_paid_for_in_fuel() {
+    const MEMORY: usize = 4 * 1024 * 1024;
+    const FUEL: u64 = 200_000;
+    unsafe extern "C-unwind" fn one(L: *mut lua_State) -> c_int {
+        unsafe {
+            lua_pushnumber(L, 1.0);
+            1
+        }
+    }
+    unsafe {
+        let L = state_with_memory(MEMORY);
+        let _guard = StateGuard(L);
+        set_global_function(L, c"do_nothing", do_nothing);
+        set_global_function(L, c"one", one);
+        // Live objects, and live coroutines until the C API has no room for another.
+        assert_eq!(run(L, c"objects, threads = {}, {}"), Ok(()));
+        for _ in 0..3 {
+            let code = c"for _ = 1, 10000 do objects[#objects + 1] = {} end";
+            assert_eq!(run(L, code), Ok(()));
+        }
+        let fill = c"while true do
+            local thread = coroutine.create(do_nothing)
+            coroutine.resume(thread)
+            threads[#threads + 1] = thread
+        end";
+        assert_eq!(run(L, fill).unwrap_err().0, LUA_ERRMEM);
+        lua_settop(L, 0);
+        // Room for little more than what one of the calls below leaves behind.
+        assert_eq!(
+            run(L, c"for _ = 1, 4 do threads[#threads] = nil end"),
+            Ok(())
+        );
+        lua_gc(L, LUA_GCCOLLECT, 0);
+
+        let mut limits: luagee_Limits = core::mem::zeroed();
+        luagee_default_limits(&mut limits);
+        assert_eq!(luagee_get_limits(L, &mut limits), 0);
+        limits.fuel_per_call = FUEL;
+        limits.fuel_per_tick = FUEL;
+        assert_eq!(luagee_set_limits(L, &limits), 0);
+
+        // An entry of a weak table says whether there was a collection since.
+        let calls = c"calls, collections, wrong = 0, 0, 0
+            local seen = setmetatable({}, { __mode = 'k' })
+            for i = 1, 500 do
+                seen[{}] = true
+                local garbage = string.rep('g', 3000) .. i
+                if one(garbage) ~= 1 then wrong = wrong + 1 end
+                calls = calls + 1
+                if next(seen) == nil then collections = collections + 1 end
+            end";
+        let result = run(L, calls);
+        lua_settop(L, 0);
+        let [calls, collections, wrong] = [c"calls", c"collections", c"wrong"].map(|name| {
+            lua_getfield(L, LUA_GLOBALSINDEX, name.as_ptr());
+            lua_tointeger(L, -1)
+        });
+        println!("{result:?}: {calls} calls, {collections} collections, {wrong} wrong");
+        assert_eq!(wrong, 0, "values were lost");
+        assert!(collections > 0, "the limit was not reached");
+        assert!(
+            collections < 20,
+            "{collections} collections in {calls} calls for {FUEL} fuel"
+        );
+    }
+}
+
 thread_local! {
     /// Whether the watched state was gone while a function was still at work on it.
     static GONE_IN_USE: Cell<bool> = const { Cell::new(false) };

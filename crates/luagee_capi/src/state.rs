@@ -926,6 +926,28 @@ impl SharedState {
         bytes <= self.capi_memory_headroom()
     }
 
+    /// Collects garbage, without running finalizers, for a function that found no room.
+    ///
+    /// What made the garbage paid for its collection. But a script whose live values are near the limit could have one
+    /// that frees next to nothing with each call of C, so each of those costs the running call fuel by the bytes that
+    /// stay. For small objects that is about what `collectgarbage()` costs, and for large strings it is more: the
+    /// interpreter does not say how many objects it went through. It is not refused instead: `lua_pushnumber` and others
+    /// like it cannot raise, and the C function would go on without the value.
+    #[cold]
+    fn collect_for_room(&self) -> Result<(), LuaError> {
+        let in_callback = self.in_callback();
+        self.with_vm_host(|vm| {
+            let before = vm.memory();
+            let collected = vm.gc_collect_without_finalizers();
+            let kept = vm.memory();
+            if in_callback && before.saturating_sub(kept) < kept / 16 {
+                // Where less is left, the script ends as soon as it goes on. The C function still gets its room.
+                let _ = vm.charge_fuel((kept / 128) as u64);
+            }
+            collected
+        })
+    }
+
     /// Checks whether `extra_bytes` of C-API host storage fits within `Limits::memory` ceiling,
     /// running one non-finalizer GC cycle on first failure before returning `Limit::Memory`.
     #[inline]
@@ -937,7 +959,7 @@ impl SharedState {
         if self.has_room(tid, extra_bytes) {
             return Ok(());
         }
-        self.with_vm_host(Vm::gc_collect_without_finalizers)?;
+        self.collect_for_room()?;
         if self.has_room(tid, extra_bytes) {
             Ok(())
         } else {
@@ -1012,13 +1034,13 @@ impl SharedState {
         &self,
         mut f: impl FnMut(&mut Vm) -> Result<T, LuaError>,
     ) -> Result<T, LuaError> {
-        self.with_vm_host(|vm| match f(vm) {
+        match self.with_vm_host(&mut f) {
             Err(LuaError::Limit(Limit::Memory)) => {
-                vm.gc_collect_without_finalizers()?;
-                f(vm)
+                self.collect_for_room()?;
+                self.with_vm_host(f)
             }
             other => other,
-        })
+        }
     }
 
     fn run_top_level_budget<T>(&self, lua: &mut Lua, f: impl FnOnce(&mut Lua) -> T) -> T {

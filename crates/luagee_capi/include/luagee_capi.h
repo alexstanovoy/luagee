@@ -12,6 +12,11 @@
  *   `extern "C-unwind"` ABI rather than C `longjmp`; see `lua.h` for details. Bytecode emission/loading
  *   (`lua_dump`, `\x1bLua` chunks), debug hooks (`lua_sethook`), and host OS/IO libraries (`luaopen_io`,
  *   `luaopen_os`) are intentionally omitted in favor of the deterministic sandbox controls below.
+ *
+ * Fuel near the memory limit:
+ *   A C API function that finds no room collects garbage first. What made the garbage has paid for that, but a
+ *   collection that frees less than a sixteenth of what stays costs the running call one fuel per 128 bytes that
+ *   stay, so a script cannot hold its memory at the limit and have one with each call of C for nothing.
  */
 
 #ifndef luagee_capi_h
