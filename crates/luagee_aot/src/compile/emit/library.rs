@@ -713,6 +713,7 @@ impl Emit<'_, '_> {
                     format!("vm.at(e, {site})")
                 };
                 self.text.pending |= level > 1 || self.in_tail;
+                self.text.far |= level > 2;
                 if self.options.fuel {
                     self.burn(luagee_core::fuel::ERROR_COST as u32);
                 }

@@ -501,11 +501,14 @@ impl Emit<'_, '_> {
                 } else {
                     ""
                 };
-                format!(
-                    "{note}vm.set_depth(d);\nlet e = vm.handled({}, e)?;",
-                    self.value(handler)
-                )
+                let handler = self.value(handler);
+                let handled = match recorded {
+                    true => format!("vm.handled_for({handler}, e, {calls})"),
+                    false => format!("vm.handled({handler}, e)"),
+                };
+                format!("{note}vm.set_depth(d);\nlet e = {handled}?;")
             }
+            None if recorded => format!("let e = vm.caught_for(e, {calls})?;"),
             None => "let e = vm.caught(e)?;".to_owned(),
         };
         // An error that goes up from one protected call to the next may be longer text each time.
@@ -748,6 +751,8 @@ impl Emit<'_, '_> {
     ) -> Values {
         self.text.vm = true;
         self.text.depth = true;
+        self.text.far |= lib::function("_G", "error")
+            .is_some_and(|error| f.ty.has_function(BUILTIN + error.at() as u32));
         let functions =
             f.ty.functions()
                 .iter()

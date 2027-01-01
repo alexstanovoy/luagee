@@ -702,10 +702,11 @@ pub fn gmatch_step(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
 
 pub(super) fn parse_gsub_args(vm: &mut Vm, a: Args) -> R<(Value, Value, Value, i64)> {
     let (s, p) = (vm.check_str(a, 0)?, vm.check_str(a, 1)?);
-    let by = vm.arg(a, 2);
-    if !(by.is_str() || by.is_num() || by.is_table() || by.is_func()) {
-        return Err(vm.arg_error(2, core_str::ERR_GSUB_REPLACEMENT_TYPE));
-    }
+    let by = match vm.arg(a, 2) {
+        by if by.is_num() => vm.check_str(a, 2)?,
+        by if by.is_str() || by.is_table() || by.is_func() => by,
+        _ => return Err(vm.arg_error(2, core_str::ERR_GSUB_REPLACEMENT_TYPE)),
+    };
     let max = match vm.arg(a, 3) {
         NIL => i64::MAX,
         _ => vm.check_int(a, 3)?,
@@ -723,7 +724,6 @@ pub(super) fn gsub(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
             Ok(vm.result(captures, n))
         })?
     } else {
-        let by = vm.check_str(a, 2)?;
         vm.gsub_str(s, p, by, max)?
     };
     vm.ret(a, &[text, Value::int(count)])

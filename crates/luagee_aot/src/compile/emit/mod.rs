@@ -135,6 +135,8 @@ struct Text {
     throws: bool,
     /// It can fail with an error its caller must place.
     pending: bool,
+    /// It can fail with an error about a function further up than its caller, or how far up only the run knows.
+    far: bool,
     /// Where it calls a function on a cycle of calls, itself perhaps: what a stack overflow is blamed on.
     recursion: Option<String>,
     /// It has slots on the shadow stack to give back.
@@ -2118,6 +2120,11 @@ impl Emit<'_, '_> {
     // --- the module -----------------------------------------------------------------------------------------
 
     fn finish(mut self, reached: &[FuncId], mut texts: HashMap<(FuncId, bool), Text>) -> Printed {
+        // An error that goes far is placed by a caller of any function it passes, and only the run knows which those are.
+        let far = self.flow.strangers.is_some() || texts.values().any(|text| text.far);
+        for text in texts.values_mut() {
+            text.pending |= far && text.vm;
+        }
         // An effect of a function is one of its callers'.
         let mut changed = true;
         while changed {

@@ -98,7 +98,7 @@ fn xpcall(cx: Cx, _: Value, a: Args) -> Body {
                 Ok(n) => (n, TRUE),
                 Err(thrown) => {
                     vm.top = inner.base;
-                    let n = vm.handle_error(handler, thrown)?;
+                    let n = vm.handle_error_for(handler, thrown, calls)?;
                     vm.trace_cut(calls);
                     (n, FALSE)
                 }

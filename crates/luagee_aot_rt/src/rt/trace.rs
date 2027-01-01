@@ -203,6 +203,23 @@ impl Vm {
         }
     }
 
+    /// Where the function is that an `error(message, level)` is about which a protected call made itself, at depth `calls`:
+    /// the library's functions that led to it count as the first level, and then every Lua function another one called.
+    pub(super) fn trace_site_for_pcall_error(&self, calls: usize, level: u64) -> Option<Site> {
+        let trace = &self.x.trace;
+        if self.is_lua_func(trace.calls.get(calls)?.function) {
+            return None;
+        }
+        let after = |lua_calls: &[u32]| lua_calls.last().map_or(0, |at| *at as usize + 1);
+        let under = trace.lua_calls.partition_point(|at| (*at as usize) < calls);
+        let steps = usize::try_from(level).ok()?.checked_sub(2)?;
+        let called = after(&trace.lua_calls[..under]).checked_sub(steps)?;
+        // Nobody but Lua functions are between the two if their numbers follow each other.
+        let is_chain = after(&trace.lua_calls[..under.checked_sub(steps)?]) == called;
+        let site = trace.calls[called].site;
+        (is_chain && site.line != 0).then_some(site)
+    }
+
     #[inline(always)]
     pub(crate) fn save_here(&self) -> Site {
         self.x.trace.here

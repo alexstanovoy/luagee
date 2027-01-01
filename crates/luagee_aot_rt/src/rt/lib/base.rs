@@ -896,21 +896,26 @@ fn pcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
     vm.top = inner.base;
     let calls = vm.trace_depth();
     let outcome = vm.nested_protected(f, inner);
-    let given = vm.protected(a, outcome);
+    let given = vm.protected_for(a, outcome, calls);
     vm.trace_cut(calls);
     given
 }
 
 impl Vm {
-    /// The results of a protected call whose own are at `a.base + 1..`.
-    pub(in super::super) fn protected(&mut self, a: Args, outcome: R<usize>) -> R<usize> {
+    /// The results of a protected call whose own are at `a.base + 1..`; it was made at depth `calls` of the record.
+    pub(in super::super) fn protected_for(
+        &mut self,
+        a: Args,
+        outcome: R<usize>,
+        calls: usize,
+    ) -> R<usize> {
         match outcome {
             Ok(n) => {
                 self.stack[a.base] = TRUE;
                 Ok(n + 1)
             }
             Err(thrown) => {
-                let error = self.caught(thrown)?;
+                let error = self.caught_for(thrown, calls)?;
                 self.ret(a, &[FALSE, error])
             }
         }
@@ -951,10 +956,21 @@ impl Vm {
         }
     }
 
+    /// The same for the call at depth `calls` of the record.
+    pub fn handled_for(&mut self, handler: Value, thrown: Thrown, calls: usize) -> R<Value> {
+        let thrown = self.place_by_record(thrown, calls);
+        self.handled(handler, thrown)
+    }
+
     /// The same with the result on the stack.
-    pub fn handle_error(&mut self, handler: Value, thrown: Thrown) -> R<usize> {
+    pub(in super::super) fn handle_error_for(
+        &mut self,
+        handler: Value,
+        thrown: Thrown,
+        calls: usize,
+    ) -> R<usize> {
         let base = self.top;
-        let given = self.handled(handler, thrown)?;
+        let given = self.handled_for(handler, thrown, calls)?;
         self.ret(Args { base, n: 1 }, &[given])
     }
 }
@@ -993,7 +1009,7 @@ fn xpcall(vm: &mut Vm, _: Value, a: Args) -> R<usize> {
         }
         Err(thrown) => {
             vm.top = inner.base;
-            let n = vm.handle_error(handler, thrown)?;
+            let n = vm.handle_error_for(handler, thrown, calls)?;
             vm.trace_cut(calls);
             vm.stack[a.base] = FALSE;
             n

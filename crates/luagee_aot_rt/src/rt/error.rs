@@ -517,6 +517,26 @@ impl Vm {
         Ok(std::mem::replace(&mut self.x.err, NIL))
     }
 
+    /// The same for the call at depth `calls` of the record, which a protected call made.
+    pub fn caught_for(&mut self, thrown: Thrown, calls: usize) -> R<Value> {
+        let thrown = self.place_by_record(thrown, calls);
+        self.caught(thrown)
+    }
+
+    /// Places an `error(message, level)` that is about a function outside of the protected call it reached: the failed
+    /// call at depth `calls` is still on the record, and so are those that led to it.
+    #[cold]
+    pub(super) fn place_by_record(&mut self, thrown: Thrown, calls: usize) -> Thrown {
+        let Kind::ErrorLevel(level, false) = self.x.thrown else {
+            return thrown;
+        };
+        let Some(site) = self.trace_site_for_pcall_error(calls, level) else {
+            return thrown;
+        };
+        self.x.thrown = Kind::ErrorLevel(1, false);
+        self.at(thrown, &site)
+    }
+
     /// Takes the error under way out of the state, which is then as if nothing had failed: what fails next may be calls
     /// nested too deep, which nobody tells it of.
     pub(crate) fn set_aside(&mut self) -> Fault {

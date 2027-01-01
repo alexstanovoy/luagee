@@ -1254,6 +1254,7 @@ impl Flow<'_> {
                 Many::any(ty)
             }
             "pcall" => {
+                self.traced |= is_error_from_afar(&first, &args.get(2));
                 let (mut given, theirs) = self.raising(|flow| {
                     flow.trying(&first, |flow| flow.call(&first, &args.skip(1), site, false))
                 });
@@ -1307,6 +1308,7 @@ impl Flow<'_> {
                 if self.strangers.is_some() && self.handler_needs_trace(&args.get(1)) {
                     self.traced = true;
                 }
+                self.traced |= is_error_from_afar(&first, &args.get(3));
                 let error = self.read(self.thrown);
                 let mut handled = self.call(&args.get(1), &Many::one(error), site, true);
                 let (given, theirs) = self.raising(|flow| {
@@ -2054,11 +2056,20 @@ pub(super) fn is_level(f: Obj) -> bool {
     f >= BUILTIN && FUNCTIONS.contains(&f)
 }
 
-/// Whether what such a function is given may be a level only a record of all calls could tell the function of: a number
-/// or a text that is one, without its fraction. Level 0 is the globals: `getfenv` knows them, `setfenv` cannot replace
-/// them.
+/// Whether what such a function is given may be a level only a record of all calls could tell the function of. Level 0 is
+/// the globals: `getfenv` knows them, `setfenv` cannot replace them.
 fn is_level_of_a_call(name: &str, given: &Ty) -> bool {
-    let least = if name == "setfenv" { 0 } else { 1 };
+    is_level_from(given, if name == "setfenv" { 0 } else { 1 })
+}
+
+/// Whether a protected call of a function may fail with an error about one further up, which a record of all calls tells:
+/// `pcall(error, message, 2)`.
+fn is_error_from_afar(function: &Ty, level: &Ty) -> bool {
+    function.has_function(builtin("_G", "error")) && is_level_from(level, 2)
+}
+
+/// Whether a value may be so high a level: a number or a text that is one, without its fraction.
+fn is_level_from(given: &Ty, least: i64) -> bool {
     let is_one = |n: f64| number::truncate(n) >= least;
     let is_text_of_one =
         |text: &Name| number::parse(text).is_some_and(|n| n.is_finite() && is_one(n));

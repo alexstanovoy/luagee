@@ -390,7 +390,7 @@ pub async fn pcall(cx: &Cx, a: Args) -> R<usize> {
     let outcome = nested_protected(cx, f, inner).await;
     cx.with(|vm| {
         vm.top = a.base;
-        let given = vm.protected(a, outcome);
+        let given = vm.protected_for(a, outcome, calls);
         vm.trace_cut(calls);
         given
     })

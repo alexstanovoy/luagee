@@ -348,6 +348,40 @@ fn text_that_grows_out_of_nothing_is_paid_for_before_it_is_in_memory() {
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+/// `gsub` writes a number out as the replacement before it finds fault with the count, on either engine.
+#[test]
+fn a_numeric_replacement_is_paid_for_before_a_bad_count_fails() {
+    const PRICES: [(&str, u64); 2] = [("1 / 3", 25), ("1e300", 145)];
+    let of = |by: &str, calls: u64| Program {
+        name: format!("{calls} of {by}"),
+        folder: env!("CARGO_MANIFEST_DIR").into(),
+        chunk: "bad_count.lua".to_owned(),
+        text: format!("for i = 1, {calls} do pcall(string.gsub, 'abc', 'b', {by}, {{}}) end\n")
+            .into_bytes(),
+    };
+    let programs: Vec<Program> = PRICES
+        .iter()
+        .flat_map(|(by, _)| [of(by, 20), of(by, 40)])
+        .collect();
+    let options = Options {
+        fuel: true,
+        ..Options::default()
+    };
+    let compiled = Batch::build("bad_counts", &programs, &options);
+    let loaded = Batch::launcher(true);
+    let check = |engine: &str, spent: &dyn Fn(&Program) -> u64| {
+        for (by, price) in PRICES {
+            let round = (spent(&of(by, 40)) - spent(&of(by, 20))) / 20;
+            assert_eq!(round, price, "{engine}: a call with {by}");
+        }
+    };
+    check("interpreter", &|program| program.interpret_counting().1);
+    check("compiled", &|program| {
+        compiled.run_counting(program, PLAIN).1
+    });
+    check("loaded", &|program| loaded.run_counting(program, PLAIN).1);
+}
+
 #[test]
 fn next_on_open_mode_tables_charges_for_skipped_dead_slots() {
     let text = "\
