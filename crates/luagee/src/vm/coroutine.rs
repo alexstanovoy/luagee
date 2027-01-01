@@ -287,6 +287,7 @@ impl Vm {
         let prev_frame_base = std::mem::replace(&mut self.exec_frame_base, 0);
         let prev_cont_base = std::mem::replace(&mut self.exec_cont_base, 0);
         debug_assert_eq!(self.err_native_c_frames, 0);
+        let handling = self.handling.take();
         let result = match self.prepare_coroutine(status, args) {
             Ok(CoroutineEntry::Execute) => self.execute(),
             Ok(CoroutineEntry::Native(function, count)) => {
@@ -299,6 +300,7 @@ impl Vm {
         };
         self.err_native_c_frames = 0;
         self.exec_frame_base = prev_frame_base;
+        self.handling = handling;
         self.exec_cont_base = prev_cont_base;
         self.call_site = caller;
         result.map_err(|e| self.locate(e, None))

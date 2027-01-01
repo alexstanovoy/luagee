@@ -654,7 +654,11 @@ impl Vm {
         if handler.is_nil() {
             return Ok((error, false));
         }
-        match self.protect(|vm| vm.call_meta(handler, &[error])) {
+        let handling = Some((self.frames.len(), self.conts.len()));
+        match self.protect(|vm| {
+            vm.handling = handling;
+            vm.call_meta(handler, &[error])
+        }) {
             Ok(Ok(value)) => Ok((value, false)),
             Ok(Err(_)) => Ok((
                 SlotVal::string(self.intern_bytes(b"error in error handling")?),
@@ -700,7 +704,9 @@ impl Vm {
         if !handler.is_nil() {
             vm.push_root(handler)?;
         }
+        let handling = vm.handling.take();
         let result = f(&mut vm);
+        vm.handling = handling;
         vm.check_active()?;
         match result {
             Ok(value) => {

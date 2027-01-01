@@ -582,6 +582,8 @@ pub struct Vm {
     pub(crate) native_c_frames: u16,
     /// Deepest `native_c_frames` observed while unwinding an uncaught runtime error (preserved for `xpcall` handlers).
     pub(crate) err_native_c_frames: u16,
+    /// Where the message handler under way began, in frames and continuations, unless a protected call runs in it.
+    pub(crate) handling: Option<(usize, usize)>,
     /// Cumulative logical Lua call depth of caller threads waiting on active coroutine resumes.
     pub(crate) resumed_depth: usize,
     /// Depth of active `__gc` finalizer invocations (prevents automatic GC steps from preempting a running finalizer).
@@ -1229,6 +1231,7 @@ impl Vm {
             host_depth: 0,
             native_c_frames: 0,
             err_native_c_frames: 0,
+            handling: None,
             resumed_depth: 0,
             finalizer_depth: 0,
             unmetered_depth: 0,
@@ -1594,7 +1597,11 @@ impl Vm {
         if level <= 0 || !(value.is_string() || value.is_number()) {
             return Ok(value);
         }
-        let position = self.native_where(level);
+        let position = if self.is_lost(level) {
+            Vec::new()
+        } else {
+            self.native_where(level)
+        };
         match value.decode() {
             SlotKind::String(_) if position.is_empty() => Ok(value),
             SlotKind::String(s) => {
@@ -1625,6 +1632,23 @@ impl Vm {
             }
             other => other,
         }
+    }
+
+    /// Whether an error about a function below the message handler under way ends that handler: nobody sees its text.
+    fn is_lost(&self, level: i64) -> bool {
+        let Some((frames, conts)) = self.handling else {
+            return false;
+        };
+        let level = usize::try_from(level)
+            .ok()
+            .and_then(|level| self.level_from_top(level));
+        let caller = level.and_then(|level| self.caller_at(level));
+        let is_caught = |cont: &Continuation| matches!(cont.kind, cont::ContKind::Protect { .. });
+        matches!(caller, Some(Caller::Lua(at)) if at < frames)
+            && !self
+                .conts
+                .get(conts..)
+                .is_some_and(|tail| tail.iter().any(is_caught))
     }
 
     /// The `chunk:line: ` prefix of the function `level` calls up from the running native (1: its caller), or nothing
