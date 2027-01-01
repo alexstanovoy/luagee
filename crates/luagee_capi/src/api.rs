@@ -1328,13 +1328,11 @@ pub unsafe extern "C-unwind" fn lua_call(L: *mut lua_State, nargs: c_int, nresul
             push_adjusted_results(L, tid, shared, &results, nresults);
         }
         Ok(PcallOutcome::Err(err_val) | PcallOutcome::HandlerErr(err_val)) => {
-            if shared.push_value(tid, err_val).is_err() {
-                shared.push_oom_string(tid);
-            }
+            shared.push_error(tid, err_val, LUA_ERRRUN);
             raise_top_error(L, true);
         }
         Ok(_) => {
-            shared.push_host_error(tid, "unrecognized protected call outcome");
+            shared.push_host_error(tid, "unrecognized protected call outcome", LUA_ERRRUN);
             raise_top_error(L, false);
         }
         Err(limit) => raise_vm_error(L, LuaError::Limit(limit)),
@@ -1364,21 +1362,9 @@ fn finish_pcall_outcome(
             shared.push_err_in_err(tid);
             LUA_ERRERR
         }
-        Ok(PcallOutcome::Err(err_val)) => {
-            if shared.push_value(tid, err_val).is_err() {
-                shared.push_oom_string(tid);
-                return LUA_ERRMEM;
-            }
-            LUA_ERRRUN
-        }
-        Ok(PcallOutcome::HandlerErr(err_val)) => {
-            if shared.push_value(tid, err_val).is_err() {
-                shared.push_oom_string(tid);
-                return LUA_ERRMEM;
-            }
-            LUA_ERRERR
-        }
-        Ok(_) => shared.push_host_error(tid, "unrecognized protected call outcome"),
+        Ok(PcallOutcome::Err(err_val)) => shared.push_error(tid, err_val, LUA_ERRRUN),
+        Ok(PcallOutcome::HandlerErr(err_val)) => shared.push_error(tid, err_val, LUA_ERRERR),
+        Ok(_) => shared.push_host_error(tid, "unrecognized protected call outcome", LUA_ERRRUN),
         Err(limit) => {
             shared.push_limit_message(tid, limit);
             limit_to_status(limit)
@@ -1424,10 +1410,7 @@ pub unsafe extern "C" fn lua_pcall(
             let outcome = shared.do_pcall(tid, Value::Nil, &[], handler);
             return finish_pcall_outcome(tid, shared, outcome, None, false);
         }
-        if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"attempt to call a nil value")) {
-            let _ = shared.push_value(tid, msg);
-        }
-        return LUA_ERRRUN;
+        return shared.push_host_error(tid, "attempt to call a nil value", LUA_ERRRUN);
     }
     let consumed = peeked.len();
     let func = peeked.remove(0);
@@ -1456,41 +1439,20 @@ pub unsafe extern "C" fn lua_cpcall(
     };
 
     if shared.in_c_call_depth() >= MAX_C_CALL_DEPTH {
-        if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"C stack overflow")) {
-            let _ = shared.push_value(tid, msg);
-        } else {
-            shared.push_oom_string(tid);
-        }
-        return LUA_ERRRUN;
+        return shared.push_host_error(tid, "C stack overflow", LUA_ERRRUN);
     }
     if let Err(LuaError::Limit(limit)) = shared.check_stack_grow(tid, 1) {
         shared.push_limit_message(tid, limit);
         return limit_to_status(limit);
     }
 
-    let ud_val = match shared.intern_light_userdata(ud as usize) {
-        Ok(v) => v,
-        Err(LuaError::Limit(limit)) => {
-            shared.push_limit_message(tid, limit);
-            return limit_to_status(limit);
-        }
-        Err(LuaError::Runtime(thrown)) => {
-            let _ = shared.push_value(tid, thrown.value);
-            return LUA_ERRRUN;
-        }
-        Err(error) => return shared.push_host_error(tid, &error.to_string()),
-    };
-    let ud_root = match shared.root_value(ud_val) {
-        Ok(r) => r,
-        Err(LuaError::Limit(limit)) => {
-            shared.push_limit_message(tid, limit);
-            return limit_to_status(limit);
-        }
-        Err(LuaError::Runtime(thrown)) => {
-            let _ = shared.push_value(tid, thrown.value);
-            return LUA_ERRRUN;
-        }
-        Err(error) => return shared.push_host_error(tid, &error.to_string()),
+    let ud_slot = shared.intern_light_userdata(ud as usize).and_then(|value| {
+        let root = shared.root_value(value)?;
+        Ok(StackSlot { value, root })
+    });
+    let ud_slot = match ud_slot {
+        Ok(slot) => slot,
+        Err(error) => return shared.push_vm_error(tid, error),
     };
 
     {
@@ -1498,10 +1460,7 @@ pub unsafe extern "C" fn lua_cpcall(
         let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
         let base = stack.slots.len();
         stack.frames.push(CFrame::new(base, None, false));
-        stack.slots.push(StackSlot {
-            value: ud_val,
-            root: ud_root,
-        });
+        stack.slots.push(ud_slot);
     }
     shared.add_cstack_slots(1);
 
@@ -1537,25 +1496,16 @@ pub unsafe extern "C" fn lua_cpcall(
                     top_val
                 };
                 // Push error onto caller's stack BEFORE freeing old frame roots so it remains rooted.
-                let pushed = shared.push_value(tid, err_val);
+                let status = shared.push_error(tid, err_val, LUA_ERRRUN);
                 shared.unroot_slots(drained);
-                if pushed.is_err() {
-                    shared.push_oom_string(tid);
-                    return LUA_ERRMEM;
-                }
-                LUA_ERRRUN
+                status
             } else if let Some(limit) = payload.downcast_ref::<LuaLimitRaise>() {
                 shared.unroot_slots(drained);
                 shared.push_limit_message(tid, limit.0);
                 limit_to_status(limit.0)
             } else {
                 shared.unroot_slots(drained);
-                if let Ok(msg) =
-                    shared.with_vm_host(|vm| vm.new_string(b"unexpected panic in lua_cpcall"))
-                {
-                    let _ = shared.push_value(tid, msg);
-                }
-                LUA_ERRRUN
+                shared.push_host_error(tid, "unexpected panic in lua_cpcall", LUA_ERRRUN)
             }
         }
     }
@@ -1581,12 +1531,7 @@ pub unsafe extern "C" fn lua_load(
         return LUA_ERRSYNTAX;
     };
     if shared.in_c_call_depth() >= MAX_C_CALL_DEPTH {
-        if let Ok(msg) = shared.with_vm_host(|vm| vm.new_string(b"C stack overflow")) {
-            let _ = shared.push_value(tid, msg);
-        } else {
-            shared.push_oom_string(tid);
-        }
-        return LUA_ERRRUN;
+        return shared.push_host_error(tid, "C stack overflow", LUA_ERRRUN);
     }
     let max_size = shared.with_vm_ref(|vm| vm.limits().module_size);
     let mut source = Vec::new();
@@ -1633,10 +1578,8 @@ pub unsafe extern "C" fn lua_load(
             if let Some(raise) = payload.downcast_ref::<LuaRaise>() {
                 if raise.tid != tid
                     && let Some(err_val) = shared.pop_value(raise.tid)
-                    && shared.push_value(tid, err_val).is_err()
                 {
-                    shared.push_oom_string(tid);
-                    return LUA_ERRMEM;
+                    return shared.push_error(tid, err_val, LUA_ERRRUN);
                 }
                 return LUA_ERRRUN;
             }
@@ -1644,12 +1587,7 @@ pub unsafe extern "C" fn lua_load(
                 shared.push_limit_message(tid, limit.0);
                 return limit_to_status(limit.0);
             }
-            if let Ok(msg) =
-                shared.with_vm_host(|vm| vm.new_string(b"unexpected panic in lua_Reader"))
-            {
-                let _ = shared.push_value(tid, msg);
-            }
-            return LUA_ERRRUN;
+            return shared.push_host_error(tid, "unexpected panic in lua_Reader", LUA_ERRRUN);
         }
     }
     // SAFETY: Caller passes null or NUL-terminated C string for `chunkname`.
@@ -1676,30 +1614,13 @@ pub(crate) fn load_source_bytes(
             }
             LUA_OK
         }
-        Ok(Err(syntax_msg)) => {
-            match shared.with_vm_host(|vm| vm.new_string(syntax_msg.as_bytes())) {
-                Ok(msg_val) => {
-                    if shared.push_value(tid, msg_val).is_err() {
-                        shared.push_oom_string(tid);
-                        return LUA_ERRMEM;
-                    }
-                }
-                Err(_) => shared.push_oom_string(tid),
-            }
-            LUA_ERRSYNTAX
-        }
+        Ok(Err(syntax_msg)) => shared.push_host_error(tid, &syntax_msg, LUA_ERRSYNTAX),
         Err(LuaError::Limit(limit)) => {
             shared.push_limit_message(tid, limit);
             LUA_ERRMEM
         }
-        Err(LuaError::Runtime(thrown)) => {
-            if shared.push_value(tid, thrown.value).is_err() {
-                shared.push_oom_string(tid);
-                return LUA_ERRMEM;
-            }
-            LUA_ERRSYNTAX
-        }
-        Err(error) => shared.push_host_error(tid, &error.to_string()),
+        Err(LuaError::Runtime(thrown)) => shared.push_error(tid, thrown.value, LUA_ERRSYNTAX),
+        Err(error) => shared.push_host_error(tid, &error.to_string(), LUA_ERRRUN),
     }
 }
 
@@ -1811,7 +1732,7 @@ pub unsafe extern "C-unwind" fn lua_yield(L: *mut lua_State, nresults: c_int) ->
             b"attempt to yield across metamethod/C-call boundary".as_slice()
         };
         let err = vm_try!(L, shared.with_vm_host(|vm| vm.new_string(msg)));
-        let _ = shared.push_value(tid, err);
+        shared.push_error(tid, err, LUA_ERRRUN);
         raise_top_error(L, true);
     }
     let want = nresults.max(0) as usize;
@@ -1884,17 +1805,14 @@ pub unsafe extern "C" fn lua_resume(L: *mut lua_State, narg: c_int) -> c_int {
             ) {
                 let _ = shared.pop_n_values(tid, consumed);
             }
-            if shared.push_value(tid, err_val).is_err() {
-                shared.push_oom_string(tid);
-                set_thread_status(tid, shared, LUA_ERRMEM);
-                return LUA_ERRMEM;
-            }
-            set_thread_status(tid, shared, LUA_ERRRUN);
-            LUA_ERRRUN
+            let code = shared.push_error(tid, err_val, LUA_ERRRUN);
+            set_thread_status(tid, shared, code);
+            code
         }
         Ok(_) => {
             let _ = shared.pop_n_values(tid, consumed);
-            let code = shared.push_host_error(tid, "unrecognized coroutine resume outcome");
+            let code =
+                shared.push_host_error(tid, "unrecognized coroutine resume outcome", LUA_ERRRUN);
             set_thread_status(tid, shared, code);
             code
         }
@@ -2044,7 +1962,7 @@ pub unsafe extern "C-unwind" fn lua_next(L: *mut lua_State, idx: c_int) -> c_int
             L,
             shared.with_vm_host(|vm| vm.new_string(b"table expected to 'lua_next'"))
         );
-        let _ = shared.push_value(tid, err);
+        shared.push_error(tid, err, LUA_ERRRUN);
         raise_top_error(L, true);
     };
     let next_res = shared.with_vm_host(|vm| vm.raw_next(tbl, key));

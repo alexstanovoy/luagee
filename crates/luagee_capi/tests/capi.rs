@@ -6,6 +6,7 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::panic::AssertUnwindSafe;
 use std::ptr;
 
 use luagee_capi::*;
@@ -3136,4 +3137,88 @@ fn a_reader_cannot_yield_but_the_function_that_loads_still_can() {
             "attempt to yield across metamethod/C-call boundary"
         );
     }
+}
+
+#[test]
+fn a_panic_handler_that_unwinds_sees_the_next_unprotected_error_too() {
+    unsafe extern "C-unwind" fn unwind_with_message(L: *mut lua_State) -> c_int {
+        let message = unsafe { cstr(lua_tolstring(L, -1, ptr::null_mut())) };
+        std::panic::resume_unwind(Box::new(message))
+    }
+    unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        lua_atpanic(L, Some(unwind_with_message));
+        for error in [c"first", c"second"] {
+            lua_pushstring(L, error.as_ptr());
+            let payload = std::panic::catch_unwind(AssertUnwindSafe(|| lua_error(L))).unwrap_err();
+            assert_eq!(
+                payload.downcast_ref::<String>().map(String::as_str),
+                error.to_str().ok()
+            );
+        }
+    }
+}
+
+#[test]
+fn an_error_on_a_full_stack_has_its_own_message() {
+    unsafe extern "C-unwind" fn yield_outside(L: *mut lua_State) -> c_int {
+        unsafe { lua_yield(L, 0) }
+    }
+    unsafe extern "C-unwind" fn next_of_number(L: *mut lua_State) -> c_int {
+        unsafe {
+            assert_eq!(lua_type(L, lua_upvalueindex(1)), LUA_TNUMBER);
+            lua_next(L, lua_upvalueindex(1))
+        }
+    }
+    unsafe extern "C-unwind" fn call_nothing(L: *mut lua_State) -> c_int {
+        unsafe {
+            assert_eq!(lua_pcall(L, 0, 0, 0), LUA_ERRRUN);
+            lua_error(L)
+        }
+    }
+    unsafe extern "C-unwind" fn load_nonsense(L: *mut lua_State) -> c_int {
+        unsafe {
+            assert_eq!(luaL_loadstring(L, c"nonsense".as_ptr()), LUA_ERRSYNTAX);
+            lua_error(L)
+        }
+    }
+    unsafe extern "C-unwind" fn load_no_file(L: *mut lua_State) -> c_int {
+        unsafe {
+            assert_eq!(luaL_loadfile(L, ptr::null()), LUA_ERRFILE);
+            lua_error(L)
+        }
+    }
+
+    let messages = [
+        yield_outside as lua_CFunction,
+        next_of_number,
+        call_nothing,
+        load_nonsense,
+        load_no_file,
+    ]
+    .map(|raises| unsafe {
+        let L = luaL_newstate();
+        let _guard = StateGuard(L);
+        // The function takes the last slot, and is called without arguments: its own frame has no room at all.
+        lua_settop(L, LUAI_MAXSTACK as c_int - 1);
+        lua_pushnumber(L, 5.0);
+        assert_eq!(lua_gettop(L), LUAI_MAXSTACK as c_int);
+        lua_pushcclosure(L, Some(raises), 1);
+        assert_eq!(lua_pcall(L, 0, 0, 0), LUA_ERRRUN);
+        match lua_type(L, -1) {
+            LUA_TSTRING => cstr(lua_tolstring(L, -1, ptr::null_mut())),
+            other => cstr(lua_typename(L, other)),
+        }
+    });
+    assert_eq!(
+        messages,
+        [
+            "attempt to yield from outside a coroutine",
+            "table expected to 'lua_next'",
+            "attempt to call a nil value",
+            "[string \"nonsense\"]:1: '=' expected near '<eof>'",
+            "cannot open <null>: invalid filename",
+        ]
+    );
 }

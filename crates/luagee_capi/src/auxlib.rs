@@ -897,12 +897,7 @@ pub unsafe extern "C" fn luaL_loadstring(L: *mut lua_State, s: *const c_char) ->
 pub unsafe extern "C" fn luaL_loadfile(L: *mut lua_State, filename: *const c_char) -> c_int {
     // SAFETY: Caller passes valid `L` and NUL-terminated path `filename` (or null).
     let (_, shared, tid) = try_state!(unsafe { state_ref(L) }, LUA_ERRFILE);
-    let fail_file = |msg: &str| {
-        if let Ok(v) = shared.with_vm_host(|vm| vm.new_string(msg.as_bytes())) {
-            let _ = shared.push_value(tid, v);
-        }
-        LUA_ERRFILE
-    };
+    let fail_file = |msg: &str| shared.push_host_error(tid, msg, LUA_ERRFILE);
     let Some(path_bytes) = (unsafe { cstr_bytes(filename) }) else {
         return fail_file("cannot open <null>: invalid filename");
     };

@@ -1255,23 +1255,57 @@ impl SharedState {
         Ok(())
     }
 
-    /// Pushes a permanently rooted static `Value` without needing any new root allocation, VM allocation,
-    /// or fuel, using reserved `EXTRA_STACK` headroom so error reporting never fails on a full stack.
-    pub(crate) fn push_rooted_static(&self, tid: ThreadId, val: Value) {
+    /// Puts an error's value on top of thread `tid`'s stack whether that is full or not: in the reserved `EXTRA_STACK`
+    /// headroom, or in place of the last value there.
+    fn push_error_slot(&self, tid: ThreadId, slot: StackSlot) {
         let mut stacks = self.stacks.borrow_mut();
         let stack = stacks.entry(tid).or_insert_with(ThreadCStack::new);
         if stack.slots.len() < LUAI_MAXSTACK + EXTRA_STACK {
-            stack.slots.push(StackSlot {
-                value: val,
-                root: None,
-            });
+            stack.slots.push(slot);
             drop(stacks);
             self.add_cstack_slots(1);
         } else if let Some(last) = stack.slots.last_mut() {
-            let old_root = last.root.take();
-            last.value = val;
+            let replaced = core::mem::replace(last, slot);
             drop(stacks);
-            self.unroot_slot(old_root);
+            self.unroot_slot(replaced.root);
+        }
+    }
+
+    /// Leaves an error's `value` on top of thread `tid`'s stack, be that full or not, and returns the status to answer
+    /// with: `status`, or `LUA_ERRMEM` with its message where there is no memory to keep the value.
+    pub(crate) fn push_error(&self, tid: ThreadId, value: Value, status: c_int) -> c_int {
+        match self.root_value(value) {
+            Ok(root) => {
+                self.push_error_slot(tid, StackSlot { value, root });
+                status
+            }
+            Err(_) => {
+                self.push_oom_string(tid);
+                LUA_ERRMEM
+            }
+        }
+    }
+
+    /// The same for an error that only has a message.
+    pub(crate) fn push_host_error(&self, tid: ThreadId, message: &str, status: c_int) -> c_int {
+        match self.with_vm_host(|vm| vm.new_string(message.as_bytes())) {
+            Ok(value) => self.push_error(tid, value, status),
+            Err(_) => {
+                self.push_oom_string(tid);
+                LUA_ERRMEM
+            }
+        }
+    }
+
+    /// The same for an error of the interpreter, which has its own status.
+    pub(crate) fn push_vm_error(&self, tid: ThreadId, error: LuaError) -> c_int {
+        match error {
+            LuaError::Runtime(thrown) => self.push_error(tid, thrown.value, LUA_ERRRUN),
+            LuaError::Limit(limit) => {
+                self.push_limit_message(tid, limit);
+                limit_to_status(limit)
+            }
+            error => self.push_host_error(tid, &error.to_string(), LUA_ERRRUN),
         }
     }
 
@@ -1280,29 +1314,20 @@ impl SharedState {
             .unwrap_or_else(|_| self.limit_strs.memory())
     }
 
-    pub(crate) fn push_host_error(&self, tid: ThreadId, message: &str) -> c_int {
-        if self.push_value(tid, self.host_error_value(message)).is_ok() {
-            LUA_ERRRUN
-        } else {
-            self.push_oom_string(tid);
-            LUA_ERRMEM
-        }
-    }
-
     /// Pushes `"not enough memory"` without allocating or spending fuel.
     pub(crate) fn push_oom_string(&self, tid: ThreadId) {
-        self.push_rooted_static(tid, self.limit_strs.memory());
+        self.push_error_slot(tid, StackSlot::primitive(self.limit_strs.memory()));
     }
 
     /// Pushes `"error in error handling"` without allocating or spending fuel.
     pub(crate) fn push_err_in_err(&self, tid: ThreadId) {
-        self.push_rooted_static(tid, self.limit_strs.err_in_err());
+        self.push_error_slot(tid, StackSlot::primitive(self.limit_strs.err_in_err()));
     }
 
     /// Pushes the pre-interned diagnostic string for `limit` onto thread `tid`'s stack
     /// without allocating or spending fuel (so fuel exhaustion never misreports OOM).
     pub(crate) fn push_limit_message(&self, tid: ThreadId, limit: Limit) {
-        self.push_rooted_static(tid, self.limit_strs.for_limit(limit));
+        self.push_error_slot(tid, StackSlot::primitive(self.limit_strs.for_limit(limit)));
     }
 
     /// Pops top value from thread `tid`'s current frame, freeing its root slot.
@@ -1951,9 +1976,7 @@ pub(crate) fn raise_vm_error(L: *mut lua_State, err: LuaError) -> ! {
     let tid = thread_id_of(st, shared);
     match err {
         LuaError::Runtime(thrown) => {
-            if shared.push_value(tid, thrown.value).is_err() {
-                shared.push_oom_string(tid);
-            }
+            shared.push_error(tid, thrown.value, LUA_ERRRUN);
             raise_top_error(L, thrown.located)
         }
         LuaError::Limit(limit) => {
@@ -1964,9 +1987,20 @@ pub(crate) fn raise_vm_error(L: *mut lua_State, err: LuaError) -> ! {
             unprotected_panic(L, st, shared)
         }
         error => {
-            shared.push_host_error(tid, &error.to_string());
+            shared.push_host_error(tid, &error.to_string(), LUA_ERRRUN);
             raise_top_error(L, false)
         }
+    }
+}
+
+/// Ends the time in which an error is one of the panic handler's own: the handler may leave by unwinding.
+struct InPanicGuard<'a> {
+    shared: &'a SharedState,
+}
+
+impl Drop for InPanicGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.in_panic.set(false);
     }
 }
 
@@ -1976,6 +2010,7 @@ fn unprotected_panic(L: *mut lua_State, st: &lua_State, shared: &SharedState) ->
         eprintln!("PANIC: recursive error in panic handler");
         std::process::abort();
     }
+    let _in_panic_guard = InPanicGuard { shared };
     let _c_call_guard = CCallGuard::enter(shared);
     let tid = thread_id_of(st, shared);
     let _in_use = shared.in_use(tid);
