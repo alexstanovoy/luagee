@@ -1292,3 +1292,52 @@ fn a_list_of_calls_that_grows_past_the_limit_makes_a_collection_due() {
         "no more calls than there is room for"
     );
 }
+
+#[cfg(feature = "open")]
+#[test]
+fn loaded_unit_spares_stay_bounded_under_deep_recursion() {
+    let mut vm = Vm::new(&EVAL_PROGRAM, 0);
+    let src = b"
+        local function rec(n)
+            if n <= 0 then return 0 end
+            return rec(n - 1) + 1
+        end
+        return rec(64)
+    ";
+    let name = vm.str(b"=bounded_spares");
+    let loaded = (super::dynamic::Loading::new(&EMPTY_WATCHED).load)(&mut vm, src, name)
+        .expect("load succeeds")
+        .unwrap_or_else(|fault| panic!("valid lua: {}", fault.message));
+    let unit_val = vm.funcs[loaded.at()].up[0];
+    let a = vm.args(&[]).expect("args");
+    let n = vm.call(loaded, a).expect("call succeeds");
+    assert_eq!(n, 1);
+    assert_eq!(vm.stack[a.base].f(), 64.0);
+    let super::UserData::Unit(_, spares) = &vm.x.users[unit_val.at()].data else {
+        panic!("expected UserData::Unit");
+    };
+    assert!(
+        spares.len() <= super::dynamic::MAX_SPARES,
+        "spares grew past cap: {} > {}",
+        spares.len(),
+        super::dynamic::MAX_SPARES
+    );
+    assert!(
+        !spares.is_empty(),
+        "unit handles should be returned to spares"
+    );
+    vm.collect(&[loaded]).expect("collect");
+    assert_eq!(vm.held(), vm.measure());
+}
+
+#[cfg(feature = "open")]
+static EMPTY_WATCHED: super::facts::Watched = super::facts::Watched {
+    facts: &[],
+    minding: false,
+    moded: &[],
+    library: &[],
+    promises: &[],
+    code: &[],
+    texts: 0,
+    entries: &[],
+};

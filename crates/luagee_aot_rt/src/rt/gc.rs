@@ -1181,7 +1181,7 @@ impl Vm {
                 live_opaque_userdata += user.opaque_bytes();
                 return Found::Alive(user.size());
             }
-            if let UserData::Unit(unit) = &user.data {
+            if let UserData::Unit(unit, _) = &user.data {
                 loads.remove(unit);
             }
             let taken = user.mark == TAKEN;

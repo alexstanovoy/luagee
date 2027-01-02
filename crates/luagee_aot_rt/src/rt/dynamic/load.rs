@@ -122,7 +122,7 @@ pub(super) fn load(vm: &mut Vm, source: &[u8], name: Value) -> R<Loaded> {
     let both = tree.size.saturating_add(estimate(source, &tree));
     let unit = vm.passing(both, |vm| compile(vm, slot, name, shown, tree))?;
     let (size, unit) = (unit.size(), Shared::new(unit));
-    let value = vm.new_user(0, UserData::Unit(Shared::clone(&unit)), size)?;
+    let value = vm.new_user(0, UserData::Unit(Shared::clone(&unit), Vec::new()), size)?;
     vm.x.loads.add(unit);
     let globals = vm.environment().at() as u32;
     let f = run::function(value, slot, 0, Vec::new(), globals);

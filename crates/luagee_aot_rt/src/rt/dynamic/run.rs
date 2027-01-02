@@ -12,7 +12,7 @@ use super::super::lib::{self, LOADED as MODULES, LOADING};
 use super::super::share::Shared;
 use super::super::{CALL, CALL_DEPTH, Func, NATIVE, NIL, STACK_LIMIT, Step, Tm, Value, Vm, num};
 use super::unit::{Capture, Function, Op, Other, Place, Unit, Want, Whose};
-use super::{LOADED, Rest, unit_of};
+use super::{Home, LOADED, Rest, unit_of};
 
 /// What an activation asks for. What it is asked with stays in the activation: as a part of this it would be returned through
 /// memory, and the processor waits for that on every call.
@@ -51,6 +51,8 @@ enum After {
 
 struct Activation {
     unit: Shared<Unit>,
+    /// Where the handle of the unit goes back to.
+    unit_home: Home,
     /// Which of the unit's functions it is, and its next instruction.
     function: usize,
     at: usize,
@@ -153,6 +155,7 @@ impl Activation {
         if res.is_err() {
             vm.note_err_depth(u64::from(self.depth));
         }
+        vm.keep_unit(self.unit, self.unit_home);
         res
     }
 
@@ -180,10 +183,13 @@ impl Activation {
     /// The same where the coroutine may be suspended in what is called.
     async fn finish_all_suspendable(mut self, cx: Cx) -> R<usize> {
         let res = self.finish_all_suspendable_inner(&cx).await;
-        if res.is_err() {
+        if res.is_err() || self.unit_home != Home::Nowhere {
             cx.with(|vm| {
-                let synced = vm.sync_resumed_depth(self.depth_offset);
-                vm.note_err_depth(synced);
+                if res.is_err() {
+                    let synced = vm.sync_resumed_depth(self.depth_offset);
+                    vm.note_err_depth(synced);
+                }
+                vm.keep_unit(self.unit, self.unit_home);
             });
         }
         res
@@ -265,6 +271,7 @@ impl Vm {
 
 impl Activation {
     /// Lays out a call's arguments as the function's variables. What it takes no parameter for stays below them.
+    #[inline(always)]
     fn begin(
         vm: &mut Vm,
         me: Value,
@@ -276,7 +283,7 @@ impl Activation {
         if depth > CALL_DEPTH || stack_depth > STACK_LIMIT || vm.stack_below_floor() {
             return Err(Thrown);
         }
-        let (unit, function) = unit_of(vm, me)?;
+        let (unit, unit_home, function) = unit_of(vm, me)?;
         let f = &unit.functions[function];
         let params = f.params as usize;
         let (base, rest) = if f.vararg {
@@ -301,6 +308,7 @@ impl Activation {
         let depth_offset = vm.resume_offset(u64::from(depth) | (u64::from(stack_depth) << 32));
         Ok(Activation {
             unit,
+            unit_home,
             function,
             at: 0,
             base,
@@ -328,6 +336,7 @@ impl Activation {
         let depth_offset = vm.resume_offset(rest.depth);
         let activation = Activation {
             unit: vm.own_unit(rest.function)?,
+            unit_home: Home::Own(rest.function),
             function: 0,
             at: rest.at as usize,
             base: rest.base,
@@ -349,6 +358,7 @@ impl Activation {
         match activation.function().ops[activation.at - 1] {
             Op::Tail(_) => {
                 vm.stack.copy_within(first..vm.top, rest.base);
+                vm.keep_unit(activation.unit, activation.unit_home);
                 return Ok(Resumed::Returned(rest.given));
             }
             Op::Call(_, Want::All) => {}
@@ -907,10 +917,9 @@ impl Activation {
                             base: self.home,
                             n: 1,
                         };
-                        let suspends = self.suspends;
-                        *self =
+                        let next =
                             Activation::begin(vm, handler, a, self.depth, self.stack_depth, way)?;
-                        self.suspends = suspends;
+                        self.replace_with(vm, next);
                         return Ok(None);
                     }
                 }
@@ -937,10 +946,17 @@ impl Activation {
             base: self.home,
             n: a.n,
         };
-        let suspends = self.suspends;
-        *self = Activation::begin(vm, f, a, self.depth, self.stack_depth, way)?;
-        self.suspends = suspends;
+        let next = Activation::begin(vm, f, a, self.depth, self.stack_depth, way)?;
+        self.replace_with(vm, next);
         Ok(None)
+    }
+
+    /// Replaces this activation with a tail-called one, returning the previous unit handle to its home.
+    #[inline(always)]
+    fn replace_with(&mut self, vm: &mut Vm, mut next: Activation) {
+        next.suspends = self.suspends;
+        let left = std::mem::replace(self, next);
+        vm.keep_unit(left.unit, left.unit_home);
     }
 
     /// Replaces this activation's stack frame with the tail call's arguments so its dead locals can be collected.

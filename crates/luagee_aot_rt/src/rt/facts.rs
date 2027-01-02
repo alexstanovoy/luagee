@@ -2395,7 +2395,7 @@ impl Vm {
         }
         if proto >= super::dynamic::LOADED {
             let [unit, number, _] = func.up;
-            let super::UserData::Unit(unit) = &self.x.users[unit.at()].data else {
+            let super::UserData::Unit(unit, _) = &self.x.users[unit.at()].data else {
                 return true;
             };
             return !unit.is_frame_blind(number.i() as usize);

@@ -198,19 +198,61 @@ pub(super) struct About {
     pub end_line: u32,
 }
 
-/// The unit a function's code is in, and its number there. One of the program's own is a unit by itself.
+/// Handles of a unit that calls gave back when they ended. Counting one more user of it takes longer than the rest of
+/// what entering a function does.
+pub type Spares = Vec<Shared<Unit>>;
+
+/// Cap per loaded unit so deep recursion cannot grow spare handles without bound outside `Limits::memory`.
 #[cfg(feature = "open")]
-fn unit_of(vm: &mut Vm, f: Value) -> R<(Shared<Unit>, usize)> {
+pub(super) const MAX_SPARES: usize = 16;
+
+/// Where a lent unit handle returns when an activation finishes.
+#[cfg(feature = "open")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Home {
+    Nowhere,
+    User(u32),
+    Own(u32),
+}
+
+/// The unit a function's code is in, where its handle goes back to, and the function's number there. One of the program's own
+/// is a unit by itself.
+#[cfg(feature = "open")]
+#[inline(always)]
+fn unit_of(vm: &mut Vm, f: Value) -> R<(Shared<Unit>, Home, usize)> {
     let func = &vm.funcs[f.at()];
     if func.proto < LOADED {
         let own = func.proto;
-        return Ok((vm.own_unit(own)?, 0));
+        return Ok((vm.own_unit(own)?, Home::Own(own), 0));
     }
     let [unit, number, _] = func.up;
-    let UserData::Unit(unit) = &vm.x.users[unit.at()].data else {
+    let home = unit.at();
+    let UserData::Unit(unit, spares) = &mut vm.x.users[home].data else {
         unreachable!("such a function captures its unit");
     };
-    Ok((Shared::clone(unit), number.i() as usize))
+    let unit = spares.pop().unwrap_or_else(|| Shared::clone(unit));
+    Ok((unit, Home::User(home as u32), number.i() as usize))
+}
+
+impl Vm {
+    /// A call that ended has no use for its handle any more.
+    #[cfg(feature = "open")]
+    #[inline(always)]
+    fn keep_unit(&mut self, unit: Shared<Unit>, home: Home) {
+        match home {
+            Home::User(home) => {
+                if let Some(user) = self.x.users.get_mut(home as usize)
+                    && let UserData::Unit(of, spares) = &mut user.data
+                    && Shared::ptr_eq(of, &unit)
+                    && spares.len() < MAX_SPARES
+                {
+                    spares.push(unit);
+                }
+            }
+            Home::Own(proto) => self.keep_own_unit(proto, unit),
+            Home::Nowhere => {}
+        }
+    }
 }
 
 impl Vm {
@@ -220,7 +262,7 @@ impl Vm {
             NATIVE.. => None,
             LOADED.. => {
                 let [unit, number, _] = self.funcs[f.at()].up;
-                let UserData::Unit(unit) = &self.x.users[unit.at()].data else {
+                let UserData::Unit(unit, _) = &self.x.users[unit.at()].data else {
                     return None;
                 };
                 let function = &unit.functions[number.i() as usize];
@@ -248,7 +290,7 @@ impl Vm {
             LOADED.. => {
                 let unit = self.funcs[f.at()].up[0];
                 return match &self.x.users[unit.at()].data {
-                    UserData::Unit(unit) => unit.source,
+                    UserData::Unit(unit, _) => unit.source,
                     _ => NIL,
                 };
             }

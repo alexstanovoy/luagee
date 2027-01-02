@@ -64,12 +64,30 @@ impl Code {
     }
 }
 
+/// One decoded own-function unit: `here` is lent to an active call without touching the refcount,
+/// while `again` backs recursive calls into the same function.
+#[cfg_attr(not(feature = "open"), allow(dead_code))]
+struct OwnEntry {
+    here: Option<Shared<Unit>>,
+    again: Shared<Unit>,
+}
+
+/// What an [`OwnEntry`] takes on the heap, the same on every platform.
+#[cfg(feature = "open")]
+const OWN_ENTRY: usize = 2 * PLACE;
+
+#[cfg(all(target_pointer_width = "64", feature = "open"))]
+const _: () = {
+    assert!(size_of::<OwnEntry>() == OWN_ENTRY);
+    assert!(size_of::<Option<Box<OwnEntry>>>() == PLACE);
+};
+
 /// The program's own units, as far as they were needed.
 #[derive(Default)]
 pub(super) struct Own {
     /// Where each function begins.
     starts: Vec<u32>,
-    units: Vec<Option<Shared<Unit>>>,
+    units: Vec<Option<Box<OwnEntry>>>,
     /// The bytes those take that were needed.
     read: usize,
 }
@@ -82,11 +100,29 @@ impl Own {
 
 #[cfg(feature = "open")]
 impl Vm {
-    /// The unit of one of the program's functions.
+    /// The unit of one of the program's functions, lent from its entry when not already in use.
+    #[inline(always)]
     pub(super) fn own_unit(&mut self, f: u32) -> R<Shared<Unit>> {
-        match self.x.loads.own.units.get(f as usize) {
-            Some(Some(unit)) => Ok(Shared::clone(unit)),
-            _ => self.read_own(f as usize),
+        if let Some(Some(entry)) = self.x.loads.own.units.get_mut(f as usize) {
+            return Ok(entry
+                .here
+                .take()
+                .unwrap_or_else(|| Shared::clone(&entry.again)));
+        }
+        self.read_own(f as usize)
+    }
+
+    /// Returns a lent own-function unit handle to its entry when available.
+    #[inline(always)]
+    pub(super) fn keep_own_unit(&mut self, f: u32, unit: Shared<Unit>) {
+        if let Some(Some(entry)) = self.x.loads.own.units.get_mut(f as usize)
+            && entry.here.is_none()
+        {
+            debug_assert!(
+                Shared::ptr_eq(&entry.again, &unit),
+                "lent own unit handle still matches its prototype entry"
+            );
+            entry.here = Some(unit);
         }
     }
 
@@ -101,7 +137,7 @@ impl Vm {
             self.admit(count * (size_of::<u32>() + PLACE))?;
             let own = Own {
                 starts: starts(watched.code),
-                units: vec![None; count],
+                units: (0..count).map(|_| None).collect(),
                 read: 0,
             };
             self.count_aside(own.size() as isize);
@@ -113,14 +149,19 @@ impl Vm {
             .map_or(watched.code.len(), |end| *end as usize);
         let code = &watched.code[starts[f] as usize..end];
         let size = encoded_size(code);
-        self.admit(size)?;
+        self.admit(size.saturating_add(OWN_ENTRY))?;
         let proto = &program.protos[f];
         let unit = unit(read(code), watched.texts, (proto.line, proto.end_line));
         debug_assert_eq!(unit.size(), size, "the compiler counted all of it");
-        self.x.loads.own.read += unit.size();
-        self.count_aside(unit.size() as isize);
+        let total = unit.size() + OWN_ENTRY;
+        self.x.loads.own.read += total;
+        self.count_aside(total as isize);
         let unit = Shared::new(unit);
-        self.x.loads.own.units[f] = Some(Shared::clone(&unit));
+        // Hand `unit` straight to this call (`here: None`); it returns into `here` when the call ends.
+        self.x.loads.own.units[f] = Some(Box::new(OwnEntry {
+            here: None,
+            again: Shared::clone(&unit),
+        }));
         Ok(unit)
     }
 }

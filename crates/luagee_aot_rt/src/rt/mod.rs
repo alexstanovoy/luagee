@@ -357,7 +357,7 @@ pub enum UserData {
     None,
     Buffer(Box<lib::buffer::Buffer>),
     /// Code that was loaded at run time.
-    Unit(share::Shared<dynamic::Unit>),
+    Unit(share::Shared<dynamic::Unit>, dynamic::Spares),
     Host(Box<dyn std::any::Any + Send>),
 }
 
@@ -377,7 +377,7 @@ impl User {
         match &self.data {
             UserData::Host(_) => self.held,
             UserData::Buffer(buffer) => buffer.size(),
-            UserData::None | UserData::Unit(_) => 0,
+            UserData::None | UserData::Unit(..) => 0,
         }
     }
 }
@@ -386,7 +386,7 @@ impl UserData {
     fn children(&self, gray: &mut Vec<Value>) {
         match self {
             UserData::Buffer(buffer) => gray.extend(buffer.children()),
-            UserData::Unit(unit) => gray.extend(unit.children()),
+            UserData::Unit(unit, _) => gray.extend(unit.children()),
             UserData::None | UserData::Host(_) => {}
         }
     }
@@ -405,6 +405,7 @@ const _: () = {
     assert!(size_of::<Table>() as isize == TABLE_SIZE);
     assert!(size_of::<Func>() as isize == FUNC_SIZE);
     assert!(size_of::<string::Str>() as isize == STR_SIZE);
+    assert!(size_of::<User>() as isize <= USER_SIZE);
     assert!(size_of::<Vm>() == 192, "a switch moves whole cache lines");
 };
 

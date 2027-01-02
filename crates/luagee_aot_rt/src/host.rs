@@ -181,10 +181,18 @@ struct HostScope<'a> {
     depth: u32,
     stack_depth: u32,
     prev_here: rt::Site,
+    /// The function that runs, and whether it was taken from its place.
+    at: usize,
+    lent: bool,
+    function: Option<HostFunction>,
 }
 
 impl Drop for HostScope<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
+        if self.lent {
+            self.vm.x.hosted.give_back(self.at, self.function.take());
+        }
         self.vm.x.hosting = self.vm.x.hosting.saturating_sub(1);
         self.vm.depth = self.depth;
         self.vm.stack_depth = self.stack_depth;
@@ -287,7 +295,6 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
         return Err(vm.end(Limit::FuelPerCall));
     }
     let at = vm.funcs[me.at()].up[0].f() as usize;
-    let function = vm.x.hosted.get(at);
     let (depth, stack_depth) = (vm.depth, vm.stack_depth);
     if stack_depth >= STACK_LIMIT || vm.stack_below_floor() {
         return Err(rt::Thrown);
@@ -298,13 +305,21 @@ fn enter(vm: &mut rt::Vm, me: rt::Value, a: Args) -> R<usize> {
     vm.enter_c()?;
     let prev_here = vm.save_here();
     vm.x.hosting += 1;
+    let (function, lent) = vm.x.hosted.lend(at);
     let n = {
         let scope = HostScope {
             vm,
             depth,
             stack_depth,
             prev_here,
+            at,
+            lent,
+            function: Some(function),
         };
+        let function = scope
+            .function
+            .as_ref()
+            .expect("given back only when dropped");
         function(
             &mut Vm {
                 vm: scope.vm,
@@ -969,33 +984,74 @@ impl Vm<'_> {
 /// The functions of a host, by the numbers their values capture. The collector removes one with its value.
 #[derive(Default)]
 pub(crate) struct Hosted {
-    functions: Vec<Option<HostFunction>>,
+    functions: Vec<Hosting>,
+    /// The same once more, for a call of one within a call of it.
+    again: Vec<Option<HostFunction>>,
     free: Vec<usize>,
+}
+
+/// The place of a host's function.
+#[derive(Default)]
+enum Hosting {
+    #[default]
+    Free,
+    Here(HostFunction),
+    /// A call has it. Counting one more user of it would take longer than most of what such functions do.
+    Lent,
 }
 
 impl Hosted {
     fn add(&mut self, f: HostFunction) -> usize {
         let at = self.free.pop().unwrap_or(self.functions.len());
         if at == self.functions.len() {
-            self.functions.push(None);
+            self.functions.push(Hosting::Free);
+            self.again.push(None);
         }
-        self.functions[at] = Some(f);
+        self.again[at] = Some(Arc::clone(&f));
+        self.functions[at] = Hosting::Here(f);
         at
     }
 
     /// The bytes of the list; what a function holds only the host knows.
     pub(crate) fn size(&self) -> usize {
-        self.functions.capacity() * size_of::<Option<HostFunction>>()
+        self.functions.capacity() * size_of::<Hosting>()
+            + self.again.capacity() * size_of::<Option<HostFunction>>()
             + self.free.capacity() * size_of::<usize>()
     }
 
-    fn get(&self, at: usize) -> HostFunction {
-        let function = self.functions[at].as_ref();
+    /// The function, and whether it is to be given back: within a call of it, it is shared.
+    #[inline(always)]
+    fn lend(&mut self, at: usize) -> (HostFunction, bool) {
+        match std::mem::replace(&mut self.functions[at], Hosting::Lent) {
+            Hosting::Here(function) => (function, true),
+            _ => (self.share(at), false),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn share(&self, at: usize) -> HostFunction {
+        let function = self.again[at].as_ref();
         Arc::clone(function.expect("it stays for as long as its value"))
     }
 
+    #[inline(always)]
+    fn give_back(&mut self, at: usize, function: Option<HostFunction>) {
+        // The collector may have removed it meanwhile, and another may have its place.
+        if let (Hosting::Lent, Some(function)) = (&self.functions[at], function) {
+            debug_assert!(
+                self.again[at]
+                    .as_ref()
+                    .is_some_and(|same| Arc::ptr_eq(same, &function)),
+                "lent host function slot still belongs to the same function"
+            );
+            self.functions[at] = Hosting::Here(function);
+        }
+    }
+
     pub(crate) fn remove(&mut self, at: usize) {
-        self.functions[at] = None;
+        self.functions[at] = Hosting::Free;
+        self.again[at] = None;
         self.free.push(at);
     }
 }
