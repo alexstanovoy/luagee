@@ -51,7 +51,7 @@ pub const ALLOWED_INTERP_TESTS: &[(&str, usize)] = &[
     ("p0_security.rs", 31),
     ("p2_conformance.rs", 10),
     ("pointer_process.rs", 1),
-    ("profile.rs", 10),
+    ("profile.rs", 15),
     ("public_api_lock.rs", 4),
     ("readme_example.rs", 2),
     ("sandbox.rs", 13),

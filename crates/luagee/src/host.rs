@@ -555,6 +555,9 @@ impl Vm {
     }
 
     /// Resets all accumulated per-function fuel counters on this VM to zero.
+    ///
+    /// Call between top-level host calls; calling during a host callback leaves the enclosing
+    /// instruction's in-flight fuel attributed to its caller when that instruction completes.
     #[cfg(feature = "profile")]
     pub fn reset_fuel_profile(&mut self) {
         self.fuel_profile.reset();
