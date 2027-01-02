@@ -62,10 +62,9 @@ impl KeyHasher {
         let mut v1 = self.k1 ^ 0x646f_7261_6e64_6f6d;
         let mut v2 = self.k0 ^ 0x6c79_6765_6e65_7261;
         let mut v3 = self.k1 ^ 0x7465_6462_7974_6573;
-        let chunks = data.chunks_exact(8);
-        let remainder = chunks.remainder();
-        for chunk in chunks {
-            let m = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        let (chunks, remainder) = data.as_chunks::<8>();
+        for &chunk in chunks {
+            let m = u64::from_le_bytes(chunk);
             v3 ^= m;
             sip_round!(v0, v1, v2, v3);
             v0 ^= m;
@@ -3521,10 +3520,9 @@ impl Heap {
             array: Some(from),
             ..
         }) = &mut self.partial
+            && *id == t
         {
-            if *id == t {
-                *from = from.saturating_add(gap);
-            }
+            *from = from.saturating_add(gap);
         }
     }
 
@@ -3778,10 +3776,10 @@ impl Heap {
 
     /// The interned string with these bytes, made if needed.
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<LocalHandle, LuaError> {
-        if bytes.is_empty() {
-            if let Some(id) = self.empty_string {
-                return Ok(id);
-            }
+        if bytes.is_empty()
+            && let Some(id) = self.empty_string
+        {
+            return Ok(id);
         }
         let hash = self.hasher.bytes(bytes);
         let mask = self.intern.len() - 1;
@@ -4695,10 +4693,10 @@ impl Heap {
     pub(crate) fn raw_get(&self, t: LocalHandle, key: SlotVal) -> SlotVal {
         let table = self.tables.get(t);
         if let Some(n) = key.as_number() {
-            if let Some(idx) = crate::number::to_array_index(n) {
-                if let Some(&value) = table.array().get(idx) {
-                    return value;
-                }
+            if let Some(idx) = crate::number::to_array_index(n)
+                && let Some(&value) = table.array().get(idx)
+            {
+                return value;
             }
             if !table.has_hash() {
                 return SlotVal::NIL;
@@ -4840,11 +4838,10 @@ impl Heap {
                     array,
                     mode: WeakMode::Strong | WeakMode::Values,
                 }) = &mut self.partial
+                    && *id == t
                 {
-                    if *id == t {
-                        *entries = self.tables.get(t).entry_count();
-                        *array = None;
-                    }
+                    *entries = self.tables.get(t).entry_count();
+                    *array = None;
                 }
             }
         }

@@ -308,11 +308,11 @@ impl TclRunner<'_> {
             "return" => EvalFlow::Return(args.last().cloned().unwrap_or_default()),
             "catch" => self.cmd_catch(args),
             "after" => {
-                if let Some(ms) = args.first().and_then(|s| s.parse::<i64>().ok()) {
-                    if let Ok(srv) = self.server_mut(0) {
-                        let mut kv = srv.engine.kv.lock().unwrap();
-                        kv.now_ms = kv.now_ms.saturating_add(ms);
-                    }
+                if let Some(ms) = args.first().and_then(|s| s.parse::<i64>().ok())
+                    && let Ok(srv) = self.server_mut(0)
+                {
+                    let mut kv = srv.engine.kv.lock().unwrap();
+                    kv.now_ms = kv.now_ms.saturating_add(ms);
                 }
                 EvalFlow::Ok(String::new())
             }
@@ -565,10 +565,10 @@ impl TclRunner<'_> {
                 Err(e) => return EvalFlow::Err(e),
             }
         }
-        if args.get(3).map(String::as_str) == Some("else") {
-            if let Some(body) = args.get(4) {
-                return self.eval_script(body);
-            }
+        if args.get(3).map(String::as_str) == Some("else")
+            && let Some(body) = args.get(4)
+        {
+            return self.eval_script(body);
         }
         EvalFlow::Err("wait_for_condition timed out".to_owned())
     }
@@ -660,12 +660,12 @@ impl TclRunner<'_> {
             }
         };
 
-        if outcome.is_err() {
-            if let Ok(srv) = self.server_mut(0) {
-                let mut kv = srv.engine.kv.lock().unwrap();
-                kv.readraw = false;
-                kv.raw_queue.clear();
-            }
+        if outcome.is_err()
+            && let Ok(srv) = self.server_mut(0)
+        {
+            let mut kv = srv.engine.kv.lock().unwrap();
+            kv.readraw = false;
+            kv.raw_queue.clear();
         }
 
         match (action, outcome) {
@@ -784,10 +784,10 @@ impl TclRunner<'_> {
             _ => {
                 let raw_args: Vec<Vec<u8>> = args.iter().map(|s| tcl_string_to_bytes(s)).collect();
                 let res = self.run_server_cmd(0, &raw_args);
-                if let Ok(srv) = self.server_mut(0) {
-                    if let Some(q) = srv.deferred.get_mut(id) {
-                        q.push_back(res);
-                    }
+                if let Ok(srv) = self.server_mut(0)
+                    && let Some(q) = srv.deferred.get_mut(id)
+                {
+                    q.push_back(res);
                 }
                 EvalFlow::Ok(String::new())
             }
@@ -1238,12 +1238,12 @@ impl ExprParser<'_> {
     }
 
     fn match_op(&mut self, ops: &[&str]) -> Option<String> {
-        if let Some(ExprTok::Op(op)) = self.peek() {
-            if ops.contains(&op.as_str()) {
-                let res = op.clone();
-                self.pos += 1;
-                return Some(res);
-            }
+        if let Some(ExprTok::Op(op)) = self.peek()
+            && ops.contains(&op.as_str())
+        {
+            let res = op.clone();
+            self.pos += 1;
+            return Some(res);
         }
         None
     }

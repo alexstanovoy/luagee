@@ -3,7 +3,7 @@
 Lua 5.1 C-API (`cdylib` + `staticlib` + `rlib`, **126 exported C symbols**) over the `#![forbid(unsafe_code)]`, zero-dependency, sandboxed, deterministic [`luagee`](https://crates.io/crates/luagee) interpreter.
 
 - **Strict safety boundary:** all `unsafe` FFI code is isolated inside `crates/luagee_capi`; `crates/luagee` remains `#![forbid(unsafe_code)]` with zero external runtime dependencies.
-- **Zero external Rust dependencies:** depends only on `luagee` and Rust's `core`/`std` (building requires Rust 1.88+ and a C89-capable C compiler `cc` for the variadic shim `src/varargs.c`).
+- **Zero external Rust dependencies:** depends only on `luagee` and Rust's `core`/`std` (building requires Rust 1.101+ and a C89-capable C compiler `cc` for the variadic shim `src/varargs.c`).
 - **Deterministic by default:** `lua_newstate()` and `luaL_newstate()` start with `Limits::DEFAULT` and `MathMode::Deterministic` (bit-exact IEEE 754 binary64 transcendentals, insertion-ordered `pairs()`, seeded `math.random`). For untrusted scripts, pass secret SipHash keys via `luagee_newstate_with_limits` or `luagee_set_keys`.
 - **Sandboxed:** no `io`, `os`, `ffi`, `jit`, `string.dump`, or bytecode loading; hard fuel, memory, string, and recursion bounds enforced on every call.
 - **Real-world verified:** tested across GCC and Clang, `.so` and `.a`, `-fno-exceptions` and `-fexceptions`, strict C89 headers, and 5 upstream C-host suites (**OpenRA**, **Aergo**, **Luanti**, **RecoilEngine**, and **mpv**) with bit-identical golden SHA-256 parity against LuaJIT `-joff` and PUC Lua 5.1.5.

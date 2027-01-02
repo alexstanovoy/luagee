@@ -325,15 +325,16 @@ pub(crate) fn compile_pattern_cached(
     anchors: bool,
 ) -> Result<Option<Arc<AnalyzedPattern>>, LuaError> {
     let slot = pattern_cache_slot(pattern_id, anchors);
-    if let Some((id, cached_anchors, ref cached)) = vm.pattern_cache[slot] {
-        if id == pattern_id && cached_anchors == anchors {
-            let parse_fuel = cached.parse_fuel;
-            let cloned = Arc::clone(cached);
-            if parse_fuel > 0 {
-                vm.charge_fuel(parse_fuel)?;
-            }
-            return Ok(Some(cloned));
+    if let Some((id, cached_anchors, ref cached)) = vm.pattern_cache[slot]
+        && id == pattern_id
+        && cached_anchors == anchors
+    {
+        let parse_fuel = cached.parse_fuel;
+        let cloned = Arc::clone(cached);
+        if parse_fuel > 0 {
+            vm.charge_fuel(parse_fuel)?;
         }
+        return Ok(Some(cloned));
     }
     let mut fuel = vm.heap.fuel.left;
     let limit = vm.heap.fuel.limit;
@@ -388,26 +389,27 @@ fn find_with_ids(
     check_captures: bool,
 ) -> Result<Option<(usize, usize, CaptureBuf)>, LuaError> {
     let slot = pattern_cache_slot(pattern_id, anchors);
-    if let Some((id, cached_anchors, ref cached)) = vm.pattern_cache[slot] {
-        if id == pattern_id && cached_anchors == anchors {
-            let parse_fuel = cached.parse_fuel;
-            if parse_fuel > 0 {
-                vm.heap.fuel.spend(parse_fuel).map_err(LuaError::Limit)?;
-            }
-            let mut fuel = vm.heap.fuel.left;
-            let limit = vm.heap.fuel.limit;
-            let max_depth = vm.limits.pattern_depth;
-            let outcome = cached.search(
-                vm.heap.string(source_id),
-                init,
-                max_depth,
-                &mut fuel,
-                limit,
-                &mut WorkRecorder,
-            );
-            vm.heap.fuel.left = fuel;
-            return outcome.map_err(|e| pattern_error_to_lua(vm, e));
+    if let Some((id, cached_anchors, ref cached)) = vm.pattern_cache[slot]
+        && id == pattern_id
+        && cached_anchors == anchors
+    {
+        let parse_fuel = cached.parse_fuel;
+        if parse_fuel > 0 {
+            vm.heap.fuel.spend(parse_fuel).map_err(LuaError::Limit)?;
         }
+        let mut fuel = vm.heap.fuel.left;
+        let limit = vm.heap.fuel.limit;
+        let max_depth = vm.limits.pattern_depth;
+        let outcome = cached.search(
+            vm.heap.string(source_id),
+            init,
+            max_depth,
+            &mut fuel,
+            limit,
+            &mut WorkRecorder,
+        );
+        vm.heap.fuel.left = fuel;
+        return outcome.map_err(|e| pattern_error_to_lua(vm, e));
     }
     let mut fuel = vm.heap.fuel.left;
     let limit = vm.heap.fuel.limit;
@@ -525,11 +527,11 @@ fn gmatch_step(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 }
 
 fn set_upvalue(vm: &mut Vm, args: Args, i: usize, value: SlotVal) {
-    if let Some(f) = vm.stack[args.base - 1].as_function() {
-        if let Function::Native { upvalues, .. } = vm.heap.functions.get_mut(f) {
-            upvalues[i] = value;
-            vm.heap.barrier(value);
-        }
+    if let Some(f) = vm.stack[args.base - 1].as_function()
+        && let Function::Native { upvalues, .. } = vm.heap.functions.get_mut(f)
+    {
+        upvalues[i] = value;
+        vm.heap.barrier(value);
     }
 }
 

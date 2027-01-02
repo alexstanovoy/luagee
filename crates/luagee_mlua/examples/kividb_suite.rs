@@ -266,10 +266,10 @@ fn parse_str_consts(src: &str) -> BTreeMap<String, String> {
             if bytes.get(j) == Some(&b'=') {
                 j += 1;
                 skip_ws_and_comments(bytes, &mut j);
-                if let Some(val) = parse_rust_str_lit(bytes, &mut j) {
-                    if !val.starts_with("@env:") {
-                        map.insert(name, val);
-                    }
+                if let Some(val) = parse_rust_str_lit(bytes, &mut j)
+                    && !val.starts_with("@env:")
+                {
+                    map.insert(name, val);
                 }
             }
         }
@@ -831,10 +831,10 @@ impl KvDb {
                         );
                     }
                 };
-                if let Some(KvEntry::List(list)) = db.get(&args[0]) {
-                    if list.is_empty() {
-                        db.remove(&args[0]);
-                    }
+                if let Some(KvEntry::List(list)) = db.get(&args[0])
+                    && list.is_empty()
+                {
+                    db.remove(&args[0]);
                 }
                 match popped {
                     Some(b) => Resp::Bulk(b),
@@ -852,7 +852,7 @@ impl KvDb {
                 match entry {
                     KvEntry::Hash(map) => {
                         let mut added = 0i64;
-                        for pair in args[1..].chunks_exact(2) {
+                        for pair in args[1..].as_chunks::<2>().0 {
                             if map.insert(pair[0].clone(), pair[1].clone()).is_none() {
                                 added += 1;
                             }
@@ -973,7 +973,7 @@ impl KvDb {
                 match entry {
                     KvEntry::ZSet(zset) => {
                         let mut added = 0i64;
-                        for pair in args[1..].chunks_exact(2) {
+                        for pair in args[1..].as_chunks::<2>().0 {
                             let Ok(s) = std::str::from_utf8(&pair[0]) else {
                                 return Resp::Error("ERR value is not a valid float".to_owned());
                             };
@@ -1312,10 +1312,10 @@ impl KiviHost {
 
         // Check for duplicate function names across other libraries before committing atomically.
         for (fname, _, _) in &pending {
-            if let Some(existing) = self.functions.get(fname) {
-                if existing.library != lib_name {
-                    return Resp::Error(format!("ERR Function {fname} already exists"));
-                }
+            if let Some(existing) = self.functions.get(fname)
+                && existing.library != lib_name
+            {
+                return Resp::Error(format!("ERR Function {fname} already exists"));
             }
         }
 
@@ -1418,18 +1418,18 @@ impl KiviHost {
                 let tb = err_tb.unwrap_or_default();
                 let line_num = extract_line_from_tb(&tb).unwrap_or(1);
                 // Case 1: `error({ err = "..." })` table error object (Redis/Valkey/KiviDB convention).
-                if let LuaValue::Table(ref tbl) = err_val {
-                    if let Ok(LuaValue::String(es)) = tbl.raw_get::<_, LuaValue>("err") {
-                        let msg = sanitize_single_line(&es.to_string_lossy());
-                        let with_code = if has_redis_err_code(&msg) {
-                            msg
-                        } else {
-                            format!("ERR {msg}")
-                        };
-                        return Resp::Error(format!(
-                            "{with_code} script: {script_id}, on @user_script:{line_num}."
-                        ));
-                    }
+                if let LuaValue::Table(ref tbl) = err_val
+                    && let Ok(LuaValue::String(es)) = tbl.raw_get::<_, LuaValue>("err")
+                {
+                    let msg = sanitize_single_line(&es.to_string_lossy());
+                    let with_code = if has_redis_err_code(&msg) {
+                        msg
+                    } else {
+                        format!("ERR {msg}")
+                    };
+                    return Resp::Error(format!(
+                        "{with_code} script: {script_id}, on @user_script:{line_num}."
+                    ));
                 }
                 // Case 2: String error (either direct redis.call error or Lua runtime error).
                 let raw = match &err_val {
@@ -1442,10 +1442,10 @@ impl KiviHost {
                     ),
                 };
                 let first_line = raw.lines().next().unwrap_or(&raw).trim();
-                if let Some(idx) = first_line.find("ERR ") {
-                    if !first_line.contains("Script attempted") {
-                        return Resp::Error(first_line[idx..].to_owned());
-                    }
+                if let Some(idx) = first_line.find("ERR ")
+                    && !first_line.contains("Script attempted")
+                {
+                    return Resp::Error(first_line[idx..].to_owned());
                 }
                 if let Some(idx) = first_line.find("WRONGTYPE ") {
                     return Resp::Error(first_line[idx..].to_owned());
@@ -1551,10 +1551,10 @@ fn table_to_resp(t: &LuaTable, resp_ver: u8) -> Result<Resp, String> {
         }
         return Ok(Resp::Set(items));
     }
-    if let Ok(val) = t.raw_get::<_, LuaValue>("double") {
-        if let Some(d) = val.as_number() {
-            return Ok(Resp::Double(d));
-        }
+    if let Ok(val) = t.raw_get::<_, LuaValue>("double")
+        && let Some(d) = val.as_number()
+    {
+        return Ok(Resp::Double(d));
     }
     if let Ok(LuaValue::String(bn)) = t.raw_get::<_, LuaValue>("big_number") {
         return Ok(Resp::BigNumber(bn.to_string_lossy().into_owned()));
@@ -1734,10 +1734,10 @@ fn install_redis_api(lua: &Lua) -> LuaResult<()> {
             let r = db.exec_command(&mut active_db, read_only, &cmd_bytes, &arg_bytes);
             (r, ver)
         };
-        if let Resp::Error(ref msg) = reply {
-            if raise_on_err {
-                return Err(LuaError::runtime(msg.clone()));
-            }
+        if let Resp::Error(ref msg) = reply
+            && raise_on_err
+        {
+            return Err(LuaError::runtime(msg.clone()));
         }
         resp_to_lua(lua, &reply, resp_ver)
     };
@@ -1924,11 +1924,11 @@ fn json_encode(val: &LuaValue, out: &mut String) -> LuaResult<()> {
             for pair in t.pairs::<LuaValue, LuaValue>() {
                 let (k, _) = pair?;
                 count += 1;
-                if let Some(i) = k.as_integer() {
-                    if i >= 1 {
-                        max_idx = max_idx.max(i);
-                        continue;
-                    }
+                if let Some(i) = k.as_integer()
+                    && i >= 1
+                {
+                    max_idx = max_idx.max(i);
+                    continue;
                 }
                 is_array = false;
                 break;
@@ -3012,7 +3012,7 @@ fn sha1_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -3183,7 +3183,7 @@ impl Sha256 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {

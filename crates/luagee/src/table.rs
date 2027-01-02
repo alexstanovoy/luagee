@@ -562,11 +562,11 @@ impl Table {
 
     /// Rollback of an existing entry cannot allocate, migrate or rebuild, and must work with exhausted fuel.
     pub(crate) fn clear_existing(&mut self, key: SlotVal, hash: u64) {
-        if let Some(index) = self.array_slot(key) {
-            if index < self.array.len() {
-                self.array[index] = SlotVal::NIL;
-                return;
-            }
+        if let Some(index) = self.array_slot(key)
+            && index < self.array.len()
+        {
+            self.array[index] = SlotVal::NIL;
+            return;
         }
         if let Some(index) = self.find(key, hash) {
             self.entries[index].value = SlotVal::NIL;
@@ -1040,12 +1040,11 @@ impl Table {
             }
             visited += 1;
             crate::work::visit(crate::work::Work::Slots, 1);
-            if !e.value.is_nil() {
-                if let Some(n) = e.key.as_number() {
-                    if n > most {
-                        most = n;
-                    }
-                }
+            if !e.value.is_nil()
+                && let Some(n) = e.key.as_number()
+                && n > most
+            {
+                most = n;
             }
         }
         Some((most, visited))
@@ -1210,9 +1209,9 @@ fn first_live_slot(array: &[SlotVal]) -> Option<usize> {
     if !first.is_nil() {
         return Some(0);
     }
-    let mut chunks = rest.chunks_exact(4);
+    let (chunks, remainder) = rest.as_chunks::<4>();
     let mut base = 1;
-    for chunk in chunks.by_ref() {
+    for chunk in chunks {
         if !(chunk[0].is_nil() & chunk[1].is_nil() & chunk[2].is_nil() & chunk[3].is_nil()) {
             return chunk
                 .iter()
@@ -1221,8 +1220,7 @@ fn first_live_slot(array: &[SlotVal]) -> Option<usize> {
         }
         base += 4;
     }
-    chunks
-        .remainder()
+    remainder
         .iter()
         .position(|value| !value.is_nil())
         .map(|offset| base + offset)

@@ -589,10 +589,10 @@ impl Vm {
         let top = match kind {
             ContKind::MetaAssign { top, dst, missing } => {
                 let value = self.stack[call_slot];
-                if let Some((table, key)) = missing {
-                    if value.is_nil() {
-                        self.report_missing(Some(table), SlotVal::string(key));
-                    }
+                if let Some((table, key)) = missing
+                    && value.is_nil()
+                {
+                    self.report_missing(Some(table), SlotVal::string(key));
                 }
                 let caller = *self.frames.last().expect("caller frame");
                 self.stack[caller.base + usize::from(dst)] = value;
@@ -605,10 +605,10 @@ impl Vm {
                 missing,
             } => {
                 let method = self.stack[call_slot];
-                if let Some((table, key)) = missing {
-                    if method.is_nil() {
-                        self.report_missing(Some(table), SlotVal::string(key));
-                    }
+                if let Some((table, key)) = missing
+                    && method.is_nil()
+                {
+                    self.report_missing(Some(table), SlotVal::string(key));
                 }
                 let caller = *self.frames.last().expect("caller frame");
                 self.stack[caller.base + usize::from(dst) + 1] = receiver;

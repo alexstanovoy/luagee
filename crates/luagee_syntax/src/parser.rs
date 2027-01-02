@@ -141,10 +141,10 @@ impl CaptureTracker {
     fn reference(&mut self, name: &Name, work: &mut impl WorkSink) {
         let current = self.functions.len() - 1;
         work.visit(Work::Names, 1);
-        if let Some(&(function, id)) = self.scope.innermost(name) {
-            if function != current {
-                self.captured[id] = true;
-            }
+        if let Some(&(function, id)) = self.scope.innermost(name)
+            && function != current
+        {
+            self.captured[id] = true;
         }
     }
 
@@ -483,10 +483,10 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                 message: "chunk has too many syntax levels".into(),
             }));
         }
-        if let Some((floor, below)) = self.stack_guard {
-            if below(floor) {
-                return Err(ParseError::StackOverflow);
-            }
+        if let Some((floor, below)) = self.stack_guard
+            && below(floor)
+        {
+            return Err(ParseError::StackOverflow);
         }
         Ok(())
     }

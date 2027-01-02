@@ -44,12 +44,11 @@ impl Vm {
     }
     #[inline]
     pub(crate) fn report_missing(&self, table: Option<TableId>, key: SlotVal) {
-        if let (Some(table), Some(reads)) = (table, &self.table_reads) {
-            if reads.tables.contains(&table) {
-                if let Some(s) = key.as_string() {
-                    (reads.observer)(table, self.heap.string(s));
-                }
-            }
+        if let (Some(table), Some(reads)) = (table, &self.table_reads)
+            && reads.tables.contains(&table)
+            && let Some(s) = key.as_string()
+        {
+            (reads.observer)(table, self.heap.string(s));
         }
     }
 }

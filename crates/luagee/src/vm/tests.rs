@@ -2384,13 +2384,12 @@ fn ephemeron_cursor_paused_by_fuel_must_reconverge_after_strong_table_write_barr
         let vm = lua.vm();
         vm.heap.fuel.left = 10;
         let _ = vm.gc_advance(usize::MAX);
-        if vm.heap.phase == Phase::Marking {
-            if let Some(cur) = vm.gc_ephemeron {
-                if cur.weak_index == 1 {
-                    paused_in_wk2 = true;
-                    break;
-                }
-            }
+        if vm.heap.phase == Phase::Marking
+            && let Some(cur) = vm.gc_ephemeron
+            && cur.weak_index == 1
+        {
+            paused_in_wk2 = true;
+            break;
         }
     }
     assert!(paused_in_wk2, "must pause converge_ephemerons in wk2");
@@ -2465,13 +2464,14 @@ fn weak_clear_cursor_paused_by_fuel_must_reconverge_and_clear_revived_weak_table
         let vm = lua.vm();
         vm.heap.fuel.left = 10;
         let _ = vm.gc_advance(usize::MAX);
-        if vm.heap.phase == Phase::Marking {
-            if let Some(cur) = vm.gc_weak_clear {
-                if cur.list == 1 && !cur.in_entries && cur.slot_index < 199 {
-                    paused_in_wv = true;
-                    break;
-                }
-            }
+        if vm.heap.phase == Phase::Marking
+            && let Some(cur) = vm.gc_weak_clear
+            && cur.list == 1
+            && !cur.in_entries
+            && cur.slot_index < 199
+        {
+            paused_in_wv = true;
+            break;
         }
     }
     assert!(

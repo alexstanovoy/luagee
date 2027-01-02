@@ -762,12 +762,12 @@ impl AnalyzedPattern {
         for read in 0..slice.len() {
             let op = slice[read];
             if let AnalyzedOp::Literal { start: byte, .. } = op {
-                if write > 0 {
-                    if let AnalyzedOp::Literal { len, .. } = &mut slice[write - 1] {
-                        literals.push_checked(byte);
-                        *len += 1;
-                        continue;
-                    }
+                if write > 0
+                    && let AnalyzedOp::Literal { len, .. } = &mut slice[write - 1]
+                {
+                    literals.push_checked(byte);
+                    *len += 1;
+                    continue;
                 }
                 let start = literals.len() as u8;
                 literals.push_checked(byte);

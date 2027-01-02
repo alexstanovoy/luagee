@@ -1,6 +1,6 @@
 # Embedding `luagee`
 
-How a host creates an interpreter, configures bounds, executes scripts, and exposes trusted Rust functions and typed userdata. Every fuel price and memory accounting rule is documented in [fuel.md](fuel.md). For dialect scope and non-goals see [features.md](features.md); for determinism pins see [determinism.md](determinism.md). For alternative embedding layers, see [`luagee_mlua`](../crates/luagee_mlua/README.md) (`mlua` 0.10–0.12 compatible `Send + Sync` facade, MSRV Rust 1.85) and [`luagee_capi`](../crates/luagee_capi/README.md) (Lua 5.1 C API `cdylib` + `staticlib`, MSRV Rust 1.88 + C89 compiler). Core `luagee` builds on Rust 1.85 with zero runtime dependencies and implements `Send`.
+How a host creates an interpreter, configures bounds, executes scripts, and exposes trusted Rust functions and typed userdata. Every fuel price and memory accounting rule is documented in [fuel.md](fuel.md). For dialect scope and non-goals see [features.md](features.md); for determinism pins see [determinism.md](determinism.md). For alternative embedding layers, see [`luagee_mlua`](../crates/luagee_mlua/README.md) (`mlua` 0.10–0.12 compatible `Send + Sync` facade, MSRV Rust 1.101) and [`luagee_capi`](../crates/luagee_capi/README.md) (Lua 5.1 C API `cdylib` + `staticlib`, MSRV Rust 1.101 + C89 compiler). Core `luagee` builds on Rust 1.101 with zero runtime dependencies and implements `Send`.
 
 ## Limits, errors, and `MathMode`
 

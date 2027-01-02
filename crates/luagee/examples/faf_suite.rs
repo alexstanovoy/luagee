@@ -667,13 +667,13 @@ fn normalize_moho_lua50(src: &[u8]) -> Vec<u8> {
             continue;
         }
         // Long string
-        if b == b'[' {
-            if let Some(eqs) = long_bracket_open(src, i) {
-                let end = find_long_bracket_close(src, i + 2 + eqs, eqs);
-                toks.push(Tok::Other(src[i..end].to_vec()));
-                i = end;
-                continue;
-            }
+        if b == b'['
+            && let Some(eqs) = long_bracket_open(src, i)
+        {
+            let end = find_long_bracket_close(src, i + 2 + eqs, eqs);
+            toks.push(Tok::Other(src[i..end].to_vec()));
+            i = end;
+            continue;
         }
         // Comments
         if b == b'-' && src.get(i + 1) == Some(&b'-') {
@@ -691,12 +691,13 @@ fn normalize_moho_lua50(src: &[u8]) -> Vec<u8> {
             continue;
         }
         // FA-Binary-Patches table prealloc `{&H &A}` -> `table.new(A, H)`
-        if b == b'{' && src.get(i + 1) == Some(&b'&') {
-            if let Some((end, h, a)) = parse_prealloc_table(src, i) {
-                toks.push(Tok::Other(format!("table.new({a}, {h})").into_bytes()));
-                i = end;
-                continue;
-            }
+        if b == b'{'
+            && src.get(i + 1) == Some(&b'&')
+            && let Some((end, h, a)) = parse_prealloc_table(src, i)
+        {
+            toks.push(Tok::Other(format!("table.new({a}, {h})").into_bytes()));
+            i = end;
+            continue;
         }
         // Vararg `...`
         if b == b'.' && src.get(i + 1) == Some(&b'.') && src.get(i + 2) == Some(&b'.') {
@@ -1475,7 +1476,7 @@ impl Sha256 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {

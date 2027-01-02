@@ -296,10 +296,11 @@ fn pic_get_entry_poly(tbl: &crate::table::Table, ks: LocalHandle, packed: u64) -
         if s == 0xffff {
             break;
         }
-        if let Some(entry) = tbl.entries_get(s) {
-            if entry.key.eq_handle(ks) && !entry.value.is_nil() {
-                return Some(entry.value);
-            }
+        if let Some(entry) = tbl.entries_get(s)
+            && entry.key.eq_handle(ks)
+            && !entry.value.is_nil()
+        {
+            return Some(entry.value);
         }
         rest >>= 16;
     }
@@ -309,10 +310,11 @@ fn pic_get_entry_poly(tbl: &crate::table::Table, ks: LocalHandle, packed: u64) -
 #[inline(always)]
 fn pic_get_entry(tbl: &crate::table::Table, ks: LocalHandle, packed: u64) -> Option<SlotVal> {
     let s0 = (packed & 0xffff) as usize;
-    if let Some(entry) = tbl.entries_get(s0) {
-        if entry.key.eq_handle(ks) && !entry.value.is_nil() {
-            return Some(entry.value);
-        }
+    if let Some(entry) = tbl.entries_get(s0)
+        && entry.key.eq_handle(ks)
+        && !entry.value.is_nil()
+    {
+        return Some(entry.value);
     }
     if (packed >> 16) as u16 != u16::MAX {
         return pic_get_entry_poly(tbl, ks, packed);
@@ -329,15 +331,16 @@ fn pic_set_entry(
     allow_nil: bool,
 ) -> bool {
     let s0 = (packed & 0xffff) as usize;
-    if let Some(entry) = tbl.entries_get_mut(s0) {
-        if entry.key.eq_handle(ks) && (!entry.value.is_nil() || allow_nil) {
-            let was_nil = entry.value.is_nil();
-            entry.value = value;
-            if was_nil {
-                tbl.clear_tmcache();
-            }
-            return true;
+    if let Some(entry) = tbl.entries_get_mut(s0)
+        && entry.key.eq_handle(ks)
+        && (!entry.value.is_nil() || allow_nil)
+    {
+        let was_nil = entry.value.is_nil();
+        entry.value = value;
+        if was_nil {
+            tbl.clear_tmcache();
         }
+        return true;
     }
     let mut rest = packed >> 16;
     if (rest as u16) != u16::MAX {
@@ -346,15 +349,16 @@ fn pic_set_entry(
             if s == 0xffff {
                 break;
             }
-            if let Some(entry) = tbl.entries_get_mut(s) {
-                if entry.key.eq_handle(ks) && (!entry.value.is_nil() || allow_nil) {
-                    let was_nil = entry.value.is_nil();
-                    entry.value = value;
-                    if was_nil {
-                        tbl.clear_tmcache();
-                    }
-                    return true;
+            if let Some(entry) = tbl.entries_get_mut(s)
+                && entry.key.eq_handle(ks)
+                && (!entry.value.is_nil() || allow_nil)
+            {
+                let was_nil = entry.value.is_nil();
+                entry.value = value;
+                if was_nil {
+                    tbl.clear_tmcache();
                 }
+                return true;
             }
             rest >>= 16;
         }
@@ -374,16 +378,15 @@ fn hot_field_lookup<const FLAT: bool>(
     let s0 = (packed & 0xffff) as usize;
     if let Some(t) = object.as_table() {
         let tbl = heap.tables.get_mode::<FLAT>(t);
-        if let Some(entry) = tbl.entries_get(s0) {
-            if entry.key.eq_handle(ks) && !entry.value.is_nil() {
-                return Some(entry.value);
-            }
+        if let Some(entry) = tbl.entries_get(s0)
+            && entry.key.eq_handle(ks)
+            && !entry.value.is_nil()
+        {
+            return Some(entry.value);
         }
         let poly = (packed >> 16) as u16 != u16::MAX;
-        if poly {
-            if let Some(val) = pic_get_entry_poly(tbl, ks, packed) {
-                return Some(val);
-            }
+        if poly && let Some(val) = pic_get_entry_poly(tbl, ks, packed) {
+            return Some(val);
         }
         let mt = tbl.metatable?;
         if *fuel < 1 {
@@ -398,17 +401,16 @@ fn hot_field_lookup<const FLAT: bool>(
             .get_mode::<FLAT>(mt)
             .get_index_table_fast(index_name)?;
         let mtbl = heap.tables.get_mode::<FLAT>(methods);
-        if let Some(entry) = mtbl.entries_get(s0) {
-            if entry.key.eq_handle(ks) && !entry.value.is_nil() {
-                *fuel -= 1;
-                return Some(entry.value);
-            }
+        if let Some(entry) = mtbl.entries_get(s0)
+            && entry.key.eq_handle(ks)
+            && !entry.value.is_nil()
+        {
+            *fuel -= 1;
+            return Some(entry.value);
         }
-        if poly {
-            if let Some(val) = pic_get_entry_poly(mtbl, ks, packed) {
-                *fuel -= 1;
-                return Some(val);
-            }
+        if poly && let Some(val) = pic_get_entry_poly(mtbl, ks, packed) {
+            *fuel -= 1;
+            return Some(val);
         }
         let mt2 = mtbl.metatable?;
         if *fuel < 2 || !mtbl.lacks_string_fast(ks, k_hash) {
@@ -824,12 +826,13 @@ fn run_hot_loop<const FLAT: bool>(
                         let ks = site.key;
                         let tbl = heap.tables.get_mode::<FLAT>(frame_env);
                         let hint = (site.pic.load(Ordering::Relaxed) & 0xffff) as usize;
-                        if let Some(entry) = tbl.entries_get(hint) {
-                            if entry.key.eq_handle(ks) && !entry.value.is_nil() {
-                                regs[usize::from(op.a())] = entry.value;
-                                pc += 1;
-                                continue;
-                            }
+                        if let Some(entry) = tbl.entries_get(hint)
+                            && entry.key.eq_handle(ks)
+                            && !entry.value.is_nil()
+                        {
+                            regs[usize::from(op.a())] = entry.value;
+                            pc += 1;
+                            continue;
                         }
                         break 'hot_frame;
                     }
@@ -844,12 +847,12 @@ fn run_hot_loop<const FLAT: bool>(
                             .tables
                             .get_mode_mut::<FLAT>(frame_env)
                             .entries_get_mut(hint)
+                            && entry.key.eq_handle(ks)
+                            && !entry.value.is_nil()
                         {
-                            if entry.key.eq_handle(ks) && !entry.value.is_nil() {
-                                entry.value = regs[usize::from(op.a())];
-                                pc += 1;
-                                continue;
-                            }
+                            entry.value = regs[usize::from(op.a())];
+                            pc += 1;
+                            continue;
                         }
                         break 'hot_frame;
                     }
@@ -886,18 +889,18 @@ fn run_hot_loop<const FLAT: bool>(
                             pc += 1;
                             continue;
                         }
-                        if ctx.quiet {
-                            if let Some(val) = hot_field_chain(
+                        if ctx.quiet
+                            && let Some(val) = hot_field_chain(
                                 heap,
                                 regs[usize::from(op.b())],
                                 site,
                                 ctx.index_name,
                                 &mut fuel,
-                            ) {
-                                regs[usize::from(op.a())] = val;
-                                pc += 1;
-                                continue;
-                            }
+                            )
+                        {
+                            regs[usize::from(op.a())] = val;
+                            pc += 1;
+                            continue;
                         }
                         break 'hot_frame;
                     }
@@ -2063,10 +2066,10 @@ impl Vm {
         let mut cur = t;
         for hops in 0..3u64 {
             let (value, found) = self.heap.tables.get(cur).get_string_with_slot(key, hash);
-            if hops == 0 {
-                if let Some(slot) = found {
-                    pic_record(&site.pic, slot);
-                }
+            if hops == 0
+                && let Some(slot) = found
+            {
+                pic_record(&site.pic, slot);
             }
             if !value.is_nil() {
                 if hops > 0 {
@@ -3236,15 +3239,13 @@ impl Vm {
                         };
                         let object = self.stack[base + usize::from(table)];
                         if let Some(t) = object.as_table() {
-                            if let Some(n) = key.as_number() {
-                                if let Some(idx) = number::to_array_index(n) {
-                                    if let Some(&val) = self.heap.tables.get(t).array().get(idx) {
-                                        if !val.is_nil() {
-                                            self.stack[base + usize::from(a)] = val;
-                                            continue;
-                                        }
-                                    }
-                                }
+                            if let Some(n) = key.as_number()
+                                && let Some(idx) = number::to_array_index(n)
+                                && let Some(&val) = self.heap.tables.get(t).array().get(idx)
+                                && !val.is_nil()
+                            {
+                                self.stack[base + usize::from(a)] = val;
+                                continue;
                             }
                             let value = self.heap.raw_get(t, key);
                             if !value.is_nil() {
@@ -3283,30 +3284,29 @@ impl Vm {
                             }
                         };
                         let object = self.stack[base + usize::from(table)];
-                        if let (Some(t), Some(n)) = (object.as_table(), key.as_number()) {
-                            if let Some(idx) = number::to_array_index(n) {
-                                let tbl = self.heap.tables.get_mut(t);
-                                let has_meta = tbl.metatable.is_some();
-                                if let Some(slot) = tbl.array_mut().get_mut(idx) {
-                                    if !has_meta || !slot.is_nil() {
-                                        *slot = value;
-                                        self.heap.barrier(value);
-                                        if self.heap.phase == crate::heap::Phase::Marking
-                                            && has_meta
-                                            && self.heap.weak_mode(t)
-                                                != crate::table::WeakMode::Strong
-                                        {
-                                            self.heap.weak_dirty = true;
-                                        }
-                                        continue;
-                                    }
-                                } else if !has_meta
-                                    && !value.is_nil()
-                                    && tbl.try_append_fast(idx, value)
-                                {
+                        if let (Some(t), Some(n)) = (object.as_table(), key.as_number())
+                            && let Some(idx) = number::to_array_index(n)
+                        {
+                            let tbl = self.heap.tables.get_mut(t);
+                            let has_meta = tbl.metatable.is_some();
+                            if let Some(slot) = tbl.array_mut().get_mut(idx) {
+                                if !has_meta || !slot.is_nil() {
+                                    *slot = value;
                                     self.heap.barrier(value);
+                                    if self.heap.phase == crate::heap::Phase::Marking
+                                        && has_meta
+                                        && self.heap.weak_mode(t) != crate::table::WeakMode::Strong
+                                    {
+                                        self.heap.weak_dirty = true;
+                                    }
                                     continue;
                                 }
+                            } else if !has_meta
+                                && !value.is_nil()
+                                && tbl.try_append_fast(idx, value)
+                            {
+                                self.heap.barrier(value);
+                                continue;
                             }
                         }
                         meta_step!(self.exec_set_table_slow(proto, pc, object, key, value, table));

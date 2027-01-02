@@ -4,8 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# `api.rs` and `auxlib.rs` use Rust 1.88 let-chains; `fmt.rs` uses Rust 1.88 `naked_asm` wrappers.
-rust-version = "1.88"
+rust-version.workspace = true
 authors.workspace = true
 description = "Lua 5.1 C-API (cdylib + staticlib) over the safe, sandboxed, deterministic luagee interpreter."
 readme = "README.md"

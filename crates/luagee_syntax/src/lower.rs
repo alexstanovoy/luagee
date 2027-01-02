@@ -1009,19 +1009,19 @@ impl<'c, B: Backend> Lower<'c, B> {
             match (var, key) {
                 (Var::Local(register, false), None) => overwritten[usize::from(*register)] = true,
                 (_, Some(key)) => {
-                    if let Operand::Reg(register) = *key {
-                        if overwritten[usize::from(register)] {
-                            let copy = match saved_keys[usize::from(register)] {
-                                Some(copy) => copy,
-                                None => {
-                                    let copy = self.alloc(1)?;
-                                    self.emit(Inst::Move(copy, register));
-                                    saved_keys[usize::from(register)] = Some(copy);
-                                    copy
-                                }
-                            };
-                            *key = Operand::Reg(copy);
-                        }
+                    if let Operand::Reg(register) = *key
+                        && overwritten[usize::from(register)]
+                    {
+                        let copy = match saved_keys[usize::from(register)] {
+                            Some(copy) => copy,
+                            None => {
+                                let copy = self.alloc(1)?;
+                                self.emit(Inst::Move(copy, register));
+                                saved_keys[usize::from(register)] = Some(copy);
+                                copy
+                            }
+                        };
+                        *key = Operand::Reg(copy);
                     }
                 }
                 _ => {}
@@ -1054,11 +1054,11 @@ impl<'c, B: Backend> Lower<'c, B> {
                 self.emit(Inst::Return(base, 0));
                 return Ok(());
             }
-            if let ExprKind::Name(name) = &single.kind {
-                if let Var::Local(register, false) = self.resolve(name)? {
-                    self.emit(Inst::Return(register, 2));
-                    return Ok(());
-                }
+            if let ExprKind::Name(name) = &single.kind
+                && let Var::Local(register, false) = self.resolve(name)?
+            {
+                self.emit(Inst::Return(register, 2));
+                return Ok(());
             }
         }
         let base = self.alloc(0)?;
@@ -1191,10 +1191,10 @@ impl<'c, B: Backend> Lower<'c, B> {
     }
 
     fn expr_to_any(&mut self, e: &Expr) -> LowerResult<u8> {
-        if let ExprKind::Name(name) = &e.kind {
-            if let Var::Local(register, false) = self.resolve(name)? {
-                return Ok(register);
-            }
+        if let ExprKind::Name(name) = &e.kind
+            && let Var::Local(register, false) = self.resolve(name)?
+        {
+            return Ok(register);
         }
         self.expr_to_next(e)
     }
@@ -1281,12 +1281,12 @@ impl<'c, B: Backend> Lower<'c, B> {
                 self.emit(Inst::LoadVar(reg, var));
             }
             ExprKind::Index(table, key) => {
-                if let (ExprKind::Name(obj), ExprKind::String(field)) = (&table.kind, &key.kind) {
-                    if let Var::Upvalue(index, false) = self.resolve(obj)? {
-                        self.set_line(e.line);
-                        if self.backend.emit_get_upval_field(reg, index, field)? {
-                            return Ok(());
-                        }
+                if let (ExprKind::Name(obj), ExprKind::String(field)) = (&table.kind, &key.kind)
+                    && let Var::Upvalue(index, false) = self.resolve(obj)?
+                {
+                    self.set_line(e.line);
+                    if self.backend.emit_get_upval_field(reg, index, field)? {
+                        return Ok(());
                     }
                 }
                 let table = self.expr_to_any(table)?;

@@ -472,7 +472,7 @@ impl ByteSet {
 #[must_use]
 pub fn find_byte(s: &[u8], byte: u8) -> Option<usize> {
     let mut before = 0;
-    for block in s.chunks_exact(32) {
+    for block in s.as_chunks::<32>().0 {
         let mut found = false;
         for &b in block {
             found |= b == byte;
@@ -1011,10 +1011,10 @@ impl<'a, W: WorkSink> Matcher<'a, W> {
                 Some(b'-') => return self.min_expand(s, p, end),
                 Some(b'?') => {
                     let current = self.source.get(s).copied();
-                    if self.item_matches(current, p, end)? {
-                        if let Some(result) = self.do_match(s + 1, end + 1)? {
-                            return Ok(Some(result));
-                        }
+                    if self.item_matches(current, p, end)?
+                        && let Some(result) = self.do_match(s + 1, end + 1)?
+                    {
+                        return Ok(Some(result));
                     }
                     p = end + 1;
                 }

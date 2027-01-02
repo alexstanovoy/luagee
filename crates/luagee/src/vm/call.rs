@@ -591,13 +591,13 @@ impl Vm {
                 other => break other,
             }
         };
-        if let Some(mut cache) = cache {
-            if !self.retired {
-                if cache.epoch != self.gc_epoch {
-                    cache.clear(self.gc_epoch);
-                }
-                self.run_cache = Some(cache);
+        if let Some(mut cache) = cache
+            && !self.retired
+        {
+            if cache.epoch != self.gc_epoch {
+                cache.clear(self.gc_epoch);
             }
+            self.run_cache = Some(cache);
         }
         outcome
     }

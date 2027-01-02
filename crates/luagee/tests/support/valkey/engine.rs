@@ -1046,17 +1046,15 @@ fn lua_redis_call(
         let ver = state.script_resp;
         (reply, ver)
     };
-    if raise_on_error {
-        if let RespValue::Error(msg) = reply {
-            let err_tbl = vm.new_table()?;
-            let err_str = vm.new_string(&msg)?;
-            vm.raw_set_field(err_tbl, b"err", err_str)?;
-            return Err(LuaError::runtime(
-                Value::Table(err_tbl),
-                luagee::Traceback::default(),
-                true,
-            ));
-        }
+    if raise_on_error && let RespValue::Error(msg) = reply {
+        let err_tbl = vm.new_table()?;
+        let err_str = vm.new_string(&msg)?;
+        vm.raw_set_field(err_tbl, b"err", err_str)?;
+        return Err(LuaError::runtime(
+            Value::Table(err_tbl),
+            luagee::Traceback::default(),
+            true,
+        ));
     }
     let lua_val = resp_to_lua(vm, &reply, resp_ver)?;
     vm.results(&[lua_val])

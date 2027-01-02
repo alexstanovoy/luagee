@@ -284,11 +284,11 @@ impl FactorioLoader {
 impl Loader for FactorioLoader {
     fn load(&mut self, module: &ModuleName) -> Option<Vec<u8>> {
         let name = module.to_string();
-        if let Some((rel, path)) = self.resolve_file(&name) {
-            if let Ok(bytes) = std::fs::read(&path) {
-                self.files_loaded.lock().unwrap().insert(rel);
-                return Some(normalize_lua52_call_newlines(&bytes));
-            }
+        if let Some((rel, path)) = self.resolve_file(&name)
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            self.files_loaded.lock().unwrap().insert(rel);
+            return Some(normalize_lua52_call_newlines(&bytes));
         }
         // `wube/factorio-data` publishes Lua prototypes without binary graphics / menu-simulation assets.
         if name.contains("/graphics/") || name.starts_with("graphics/") {
@@ -336,23 +336,23 @@ fn normalize_lua52_call_newlines(src: &[u8]) -> Vec<u8> {
             continue;
         }
         // Long string literal: [=[...]=]
-        if b == b'[' {
-            if let Some(eqs) = long_bracket_open(src, i) {
-                let end = find_long_bracket_close(src, i + 2 + eqs, eqs);
-                out.extend_from_slice(&src[i..end]);
-                i = end;
-                callable_at = None;
-                continue;
-            }
+        if b == b'['
+            && let Some(eqs) = long_bracket_open(src, i)
+        {
+            let end = find_long_bracket_close(src, i + 2 + eqs, eqs);
+            out.extend_from_slice(&src[i..end]);
+            i = end;
+            callable_at = None;
+            continue;
         }
         // Comments: --[[...]] or --...\n (do not clear `callable_at`).
         if b == b'-' && src.get(i + 1) == Some(&b'-') {
             if let Some(eqs) = long_bracket_open(src, i + 2) {
                 let end = find_long_bracket_close(src, i + 4 + eqs, eqs);
-                if src[i..end].contains(&b'\n') {
-                    if let Some((_, ref mut has_nl)) = callable_at {
-                        *has_nl = true;
-                    }
+                if src[i..end].contains(&b'\n')
+                    && let Some((_, ref mut has_nl)) = callable_at
+                {
+                    *has_nl = true;
                 }
                 out.extend_from_slice(&src[i..end]);
                 i = end;
@@ -366,10 +366,10 @@ fn normalize_lua52_call_newlines(src: &[u8]) -> Vec<u8> {
         }
         // Whitespace (do not clear `callable_at`, just record if a newline passed).
         if b.is_ascii_whitespace() {
-            if b == b'\n' {
-                if let Some((_, ref mut has_nl)) = callable_at {
-                    *has_nl = true;
-                }
+            if b == b'\n'
+                && let Some((_, ref mut has_nl)) = callable_at
+            {
+                *has_nl = true;
             }
             out.push(b);
             i += 1;
@@ -1129,7 +1129,7 @@ impl Sha256 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {

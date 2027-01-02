@@ -71,19 +71,19 @@ Correctness and containment are continuously enforced across unit tests, upstrea
 
 | Crate | Interface | Safety | Targets & MSRV | Docs |
 |---|---|---|---|---|
-| `luagee_core` | Shared foundational types, limits, errors, keys, deterministic math, patterns, formatting, UTF-8, wire codec, loaders | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.85 | `crates/luagee_core` |
-| `luagee_syntax` | Shared Lua 5.1 / LuaJIT-dialect lexer, parser, AST, and single-pass static validator | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.85 | `crates/luagee_syntax` |
-| `luagee` | Native Rust VM, host callbacks, typed userdata, `Loader` | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.85 | [Embedding guide](docs/embedding.md) |
-| `luagee_mlua` | `mlua` 0.10–0.12 compatible `Send + Sync` facade | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.85 | [crates/luagee_mlua/README.md](crates/luagee_mlua/README.md) |
-| `luagee_capi` | Lua 5.1 C API (`cdylib` + `staticlib` + `rlib`), 126 exported symbols | FFI isolated in `luagee_capi`; `luagee` stays safe | Native C89/C11, Rust 1.88 + C compiler | [crates/luagee_capi/README.md](crates/luagee_capi/README.md) |
-| `luagee_aot_rt` | Ahead-of-time runtime and host embedding API (`default` closed mode depends only on `luagee_core`; feature `open` adds `luagee_syntax`) | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.88 | [crates/luagee_aot/README.md](crates/luagee_aot/README.md) |
-| `luagee_aot` | Ahead-of-time compiler (`luagee-aot`): compiles Lua programs to safe Rust modules targeting `luagee_aot_rt` | `#![forbid(unsafe_code)]`, generated code included; fuel and memory limits | Programs for native + `wasm32`, Rust 1.88 | [crates/luagee_aot/README.md](crates/luagee_aot/README.md) |
+| `luagee_core` | Shared foundational types, limits, errors, keys, deterministic math, patterns, formatting, UTF-8, wire codec, loaders | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.101 | `crates/luagee_core` |
+| `luagee_syntax` | Shared Lua 5.1 / LuaJIT-dialect lexer, parser, AST, and single-pass static validator | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.101 | `crates/luagee_syntax` |
+| `luagee` | Native Rust VM, host callbacks, typed userdata, `Loader` | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.101 | [Embedding guide](docs/embedding.md) |
+| `luagee_mlua` | `mlua` 0.10–0.12 compatible `Send + Sync` facade | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.101 | [crates/luagee_mlua/README.md](crates/luagee_mlua/README.md) |
+| `luagee_capi` | Lua 5.1 C API (`cdylib` + `staticlib` + `rlib`), 126 exported symbols | FFI isolated in `luagee_capi`; `luagee` stays safe | Native C89/C11, Rust 1.101 + C compiler | [crates/luagee_capi/README.md](crates/luagee_capi/README.md) |
+| `luagee_aot_rt` | Ahead-of-time runtime and host embedding API (`default` closed mode depends only on `luagee_core`; feature `open` adds `luagee_syntax`) | `#![forbid(unsafe_code)]`, 0 external deps | Native + `wasm32`, Rust 1.101 | [crates/luagee_aot/README.md](crates/luagee_aot/README.md) |
+| `luagee_aot` | Ahead-of-time compiler (`luagee-aot`): compiles Lua programs to safe Rust modules targeting `luagee_aot_rt` | `#![forbid(unsafe_code)]`, generated code included; fuel and memory limits | Programs for native + `wasm32`, Rust 1.101 | [crates/luagee_aot/README.md](crates/luagee_aot/README.md) |
 
 ---
 
 ## Quick Start
 
-Add `luagee` with `cargo add luagee` (MSRV: Rust 1.85 for `luagee` and `luagee_mlua`; Rust 1.88 for `luagee_aot`; Rust 1.88 + C89 compiler for `luagee_capi`):
+Add `luagee` with `cargo add luagee` (MSRV: Rust 1.101 across all crates; `luagee_capi` also requires a C89 compiler):
 
 ```rust
 use luagee::{Error, Keys, Limits, Lua};

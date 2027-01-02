@@ -274,10 +274,10 @@ impl FnCode {
     }
 
     fn emit_get_table(&mut self, dst: u8, table: u8, key: Operand<u16>) {
-        if let Some(k) = self.string_key_index(key) {
-            if self.try_emit_field_site(OP_GETFIELD, OP_GETFIELD_LONG, dst, table, k) {
-                return;
-            }
+        if let Some(k) = self.string_key_index(key)
+            && self.try_emit_field_site(OP_GETFIELD, OP_GETFIELD_LONG, dst, table, k)
+        {
+            return;
         }
         match key {
             Operand::Reg(r) => {
@@ -293,12 +293,11 @@ impl FnCode {
     }
 
     fn emit_set_table(&mut self, table: u8, key: Operand<u16>, value: Operand<u16>) {
-        if let Operand::Reg(vr) = value {
-            if let Some(k) = self.string_key_index(key) {
-                if self.try_emit_field_site(OP_SETFIELD, OP_SETFIELD_LONG, table, vr, k) {
-                    return;
-                }
-            }
+        if let Operand::Reg(vr) = value
+            && let Some(k) = self.string_key_index(key)
+            && self.try_emit_field_site(OP_SETFIELD, OP_SETFIELD_LONG, table, vr, k)
+        {
+            return;
         }
         match (key, value) {
             (Operand::Reg(kr), Operand::Reg(vr)) => {

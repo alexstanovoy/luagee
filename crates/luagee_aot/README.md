@@ -47,7 +47,7 @@ Generated crates link the runtime crate [`luagee_aot_rt`](../luagee_aot_rt) dire
 
 `luagee_aot` enables `compiler` and `fs` by default and forwards `fs`, `fuel`, `open`, and `send` to `luagee_aot_rt`.
 
-Requires Rust 1.88.
+Requires Rust 1.101.
 
 ## Code that shows only when the program runs
 

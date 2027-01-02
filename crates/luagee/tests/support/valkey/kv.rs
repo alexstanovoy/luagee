@@ -308,10 +308,10 @@ impl KvState {
         if !user.allows_cmd(&cmd) {
             return Ok(false);
         }
-        if let Some(key) = command_primary_key(&cmd, args) {
-            if !user.allows_key(key) {
-                return Ok(false);
-            }
+        if let Some(key) = command_primary_key(&cmd, args)
+            && !user.allows_key(key)
+        {
+            return Ok(false);
         }
         Ok(true)
     }
@@ -383,10 +383,10 @@ impl KvState {
 
     fn record_inner_error(&mut self, reply: &RespValue) {
         self.record_error_reply(reply);
-        if self.in_script {
-            if let RespValue::Error(msg) = reply {
-                self.script_counted_errors.push(msg.clone());
-            }
+        if self.in_script
+            && let RespValue::Error(msg) = reply
+        {
+            self.script_counted_errors.push(msg.clone());
         }
     }
 
@@ -685,7 +685,7 @@ impl KvState {
         if args.len() % 2 != 0 {
             return RespValue::err(b"ERR wrong number of arguments for 'mset' command".to_vec());
         }
-        for pair in args.chunks_exact(2) {
+        for pair in args.as_chunks::<2>().0 {
             self.active_db_mut().insert(
                 pair[0].clone(),
                 Entry {
@@ -1106,7 +1106,7 @@ impl KvState {
             return wrongtype_err();
         };
         let mut added = 0i64;
-        for kv in pairs.chunks_exact(2) {
+        for kv in pairs.as_chunks::<2>().0 {
             if let Some(existing) = map.iter_mut().find(|(k, _)| k == &kv[0]) {
                 existing.1 = kv[1].clone();
             } else {
@@ -1438,7 +1438,7 @@ impl KvState {
             return wrongtype_err();
         };
         let mut added = 0i64;
-        for pair in args.chunks_exact(2) {
+        for pair in args.as_chunks::<2>().0 {
             let Some(score) = std::str::from_utf8(&pair[0])
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
@@ -1613,7 +1613,9 @@ impl KvState {
             String::from_utf8_lossy(id_arg).into_owned()
         };
         let fields = kv_args
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| (c[0].clone(), c[1].clone()))
             .collect();
         stream.entries.push((id.clone(), fields));
@@ -1735,10 +1737,10 @@ impl KvState {
 
     fn cmd_geoadd(&mut self, key: &[u8]) -> RespValue {
         self.expire_if_needed(key);
-        if let Some(Entry { value, .. }) = self.active_db().get(key) {
-            if !matches!(value, KvValue::ZSet(_)) {
-                return wrongtype_err();
-            }
+        if let Some(Entry { value, .. }) = self.active_db().get(key)
+            && !matches!(value, KvValue::ZSet(_))
+        {
+            return wrongtype_err();
         }
         RespValue::Integer(1)
     }
@@ -1858,11 +1860,11 @@ impl KvState {
         } else {
             ("default".to_owned(), &args[0])
         };
-        if let Some(user) = self.users.get(&name) {
-            if user.password.as_ref().is_none_or(|p| p == pass) {
-                self.current_user = name;
-                return RespValue::ok();
-            }
+        if let Some(user) = self.users.get(&name)
+            && user.password.as_ref().is_none_or(|p| p == pass)
+        {
+            self.current_user = name;
+            return RespValue::ok();
         }
         RespValue::err(b"WRONGPASS invalid username-password pair".to_vec())
     }

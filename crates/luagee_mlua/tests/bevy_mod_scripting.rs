@@ -560,12 +560,12 @@ impl LuaUserData for ReflectVecInt {
             Ok(this.0.lock().unwrap().len() as i64)
         });
         methods.add_meta_method(LuaMetaMethod::Index, |_, this, key: LuaValue| {
-            if let Some(i) = key.as_usize() {
-                if i >= 1 {
-                    let v = this.0.lock().unwrap();
-                    if let Some(&val) = v.get(i - 1) {
-                        return Ok(LuaValue::Integer(val));
-                    }
+            if let Some(i) = key.as_usize()
+                && i >= 1
+            {
+                let v = this.0.lock().unwrap();
+                if let Some(&val) = v.get(i - 1) {
+                    return Ok(LuaValue::Integer(val));
                 }
             }
             Ok(LuaValue::Nil)
@@ -580,12 +580,12 @@ impl LuaUserData for ReflectVecStr {
     fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("len", |_, this, ()| Ok(this.0.lock().unwrap().len() as i64));
         methods.add_meta_method(LuaMetaMethod::Index, |lua, this, key: LuaValue| {
-            if let Some(i) = key.as_usize() {
-                if i >= 1 {
-                    let v = this.0.lock().unwrap();
-                    if let Some(s) = v.get(i - 1) {
-                        return Ok(LuaValue::String(lua.create_string(s)?));
-                    }
+            if let Some(i) = key.as_usize()
+                && i >= 1
+            {
+                let v = this.0.lock().unwrap();
+                if let Some(s) = v.get(i - 1) {
+                    return Ok(LuaValue::String(lua.create_string(s)?));
                 }
             }
             Ok(LuaValue::Nil)
@@ -716,12 +716,12 @@ struct ReflectTuple(Arc<Mutex<Vec<DynVal>>>);
 impl LuaUserData for ReflectTuple {
     fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(LuaMetaMethod::Index, |lua, this, key: LuaValue| {
-            if let Some(i) = key.as_usize() {
-                if i >= 1 {
-                    let v = this.0.lock().unwrap();
-                    if let Some(item) = v.get(i - 1) {
-                        return item.to_lua(lua);
-                    }
+            if let Some(i) = key.as_usize()
+                && i >= 1
+            {
+                let v = this.0.lock().unwrap();
+                if let Some(item) = v.get(i - 1) {
+                    return item.to_lua(lua);
                 }
             }
             Ok(LuaValue::Nil)
@@ -1008,10 +1008,10 @@ impl EcsWorld {
 
     fn despawn(&mut self, e: Entity) {
         self.entities.remove(&e);
-        if let Some(p) = self.parents.remove(&e) {
-            if let Some(ch) = self.children.get_mut(&p) {
-                ch.retain(|&c| c != e);
-            }
+        if let Some(p) = self.parents.remove(&e)
+            && let Some(ch) = self.children.get_mut(&p)
+        {
+            ch.retain(|&c| c != e);
         }
         if let Some(ch) = self.children.remove(&e) {
             for c in ch {
@@ -1156,13 +1156,13 @@ fn make_bms_lua(
             let ctx = lua.app_data_ref::<ScriptCtx>().expect("ctx");
             let mut w = ctx.world.lock().unwrap();
             let ns_map = w.exports.entry(ns.clone()).or_default();
-            if let Some(existing) = ns_map.get(&name) {
-                if existing.owner_script != ctx.script_id {
-                    return Err(LuaError::runtime(format!(
-                        "'{ns}.{name}' is already exported by script '{}'",
-                        existing.owner_script
-                    )));
-                }
+            if let Some(existing) = ns_map.get(&name)
+                && existing.owner_script != ctx.script_id
+            {
+                return Err(LuaError::runtime(format!(
+                    "'{ns}.{name}' is already exported by script '{}'",
+                    existing.owner_script
+                )));
             }
             ns_map.insert(
                 name,
@@ -2453,7 +2453,7 @@ fn run_multi_script_upstream_scenarios(
               -> Result<(String, u64), String> {
             let mut f_used = 0u64;
             let f: LuaFunction = vm.registry_value(&col_key).map_err(|e| e.to_string())?;
-            for pair in ents.chunks_exact(2) {
+            for pair in ents.as_chunks::<2>().0 {
                 vm.begin_tick();
                 let b0 = vm.tick_fuel_left();
                 let _: () = f
@@ -2752,7 +2752,7 @@ impl Sha256 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {

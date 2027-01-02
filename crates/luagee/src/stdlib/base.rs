@@ -309,14 +309,13 @@ fn setmetatable(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     } else {
         return Err(vm.arg_error(args, 1, core_base::ERR_NIL_OR_TABLE));
     };
-    if let Some(current) = vm.heap.table(table).metatable {
-        if !vm
+    if let Some(current) = vm.heap.table(table).metatable
+        && !vm
             .heap
             .raw_get(current, SlotVal::string(vm.names.metatable))
             .is_nil()
-        {
-            return Err(vm.error(core_base::ERR_PROTECTED_METATABLE));
-        }
+    {
+        return Err(vm.error(core_base::ERR_PROTECTED_METATABLE));
     }
     vm.heap.set_metatable(table, metatable);
     vm.results_slots(&[SlotVal::table(table)])
@@ -407,10 +406,10 @@ fn rawset(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
 
 fn select(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let rest = args.count.saturating_sub(1);
-    if let Some(s) = vm.arg_slot(args, 0).as_string() {
-        if vm.heap.string(s).first() == Some(&b'#') {
-            return vm.results_slots(&[SlotVal::number(rest as f64)]);
-        }
+    if let Some(s) = vm.arg_slot(args, 0).as_string()
+        && vm.heap.string(s).first() == Some(&b'#')
+    {
+        return vm.results_slots(&[SlotVal::number(rest as f64)]);
     }
     let n = i64::from(crate::number::to_int32_indefinite(
         vm.check_number(args, 0)?,

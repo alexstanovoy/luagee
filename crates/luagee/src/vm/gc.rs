@@ -429,7 +429,7 @@ impl Vm {
     pub(crate) fn maybe_force_oom_collect(&mut self, roots: &[SlotVal]) -> Result<(), LuaError> {
         self.gc_force_oom_counter = self.gc_force_oom_counter.wrapping_add(1);
         let stride = self.gc_force_oom_stride.max(1);
-        if self.gc_force_oom_counter % stride != 0 {
+        if !self.gc_force_oom_counter.is_multiple_of(stride) {
             return Ok(());
         }
         let mut guard = self.oom_root_guard(roots);
@@ -845,10 +845,10 @@ impl Vm {
         if work > room.min(SMALL_TABLE) {
             return None;
         }
-        if let Some(mt) = mt {
-            if heap.tables.get_gc(mt).meta_mode != WeakMode::Strong {
-                return None;
-            }
+        if let Some(mt) = mt
+            && heap.tables.get_gc(mt).meta_mode != WeakMode::Strong
+        {
+            return None;
         }
         heap.tables.mark_black(id);
         if let Some(mt) = mt {

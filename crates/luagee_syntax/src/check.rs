@@ -289,10 +289,10 @@ impl Backend for CheckBackend<'_> {
     }
 
     fn on_enter(&mut self, depth: u32, line: u32) -> LowerResult<()> {
-        if let Some((floor, below)) = self.stack_guard {
-            if below(floor) {
-                return Err(ParseError::StackOverflow);
-            }
+        if let Some((floor, below)) = self.stack_guard
+            && below(floor)
+        {
+            return Err(ParseError::StackOverflow);
         }
         let effective = depth.div_ceil(2);
         if effective > self.max_syntax_depth_seen {

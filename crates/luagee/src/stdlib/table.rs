@@ -37,20 +37,20 @@ pub(super) fn register_preloads(vm: &mut Vm, library: LocalHandle) -> Result<(),
     // LuaJIT 2.1 / OpenResty extension modules: `require "table.new"`, `"table.clear"`, `"table.nkeys"`,
     // `"table.isempty"`, `"table.isarray"`, `"table.clone"` return the function and attach it to `table`,
     // registered lazily through `package.preload` so unused extensions keep cold-start memory tiny.
-    if let Some(package) = vm.get_field(vm.loaded, "package")?.as_table() {
-        if let Some(preload) = vm.get_field(package, "preload")?.as_table() {
-            let lib_uv = vec![SlotVal::table(library)];
-            for (module, loader_fn) in [
-                ("table.new", load_new as super::Native),
-                ("table.clear", load_clear),
-                ("table.nkeys", load_nkeys),
-                ("table.isempty", load_isempty),
-                ("table.isarray", load_isarray),
-                ("table.clone", load_clone),
-            ] {
-                let loader = vm.native(module, loader_fn, lib_uv.clone())?;
-                vm.set_field(preload, module, loader)?;
-            }
+    if let Some(package) = vm.get_field(vm.loaded, "package")?.as_table()
+        && let Some(preload) = vm.get_field(package, "preload")?.as_table()
+    {
+        let lib_uv = vec![SlotVal::table(library)];
+        for (module, loader_fn) in [
+            ("table.new", load_new as super::Native),
+            ("table.clear", load_clear),
+            ("table.nkeys", load_nkeys),
+            ("table.isempty", load_isempty),
+            ("table.isarray", load_isarray),
+            ("table.clone", load_clone),
+        ] {
+            let loader = vm.native(module, loader_fn, lib_uv.clone())?;
+            vm.set_field(preload, module, loader)?;
         }
     }
     Ok(())

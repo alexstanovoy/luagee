@@ -447,13 +447,12 @@ impl<T: UserData> UserDataRegistry<T> {
             let index_fn = lua.create_raw_function("__index", move |l, mut args| {
                 let ud_val = args.pop_front().unwrap_or(Value::Nil);
                 let key = args.pop_front().unwrap_or(Value::Nil);
-                if let Value::String(ref key_str) = key {
-                    if let Ok(key_name) = key_str.to_str() {
-                        if let Some(getter) = getters.get(key_name) {
-                            let ud = AnyUserData::from_lua(ud_val, l)?;
-                            return Ok(single_value(getter(l, ud)?));
-                        }
-                    }
+                if let Value::String(ref key_str) = key
+                    && let Ok(key_name) = key_str.to_str()
+                    && let Some(getter) = getters.get(key_name)
+                {
+                    let ud = AnyUserData::from_lua(ud_val, l)?;
+                    return Ok(single_value(getter(l, ud)?));
                 }
                 let raw_key = l.inner().to_luagee_value(&key)?;
                 let method = l.inner().with_lua(|raw_lua| {
@@ -497,14 +496,13 @@ impl<T: UserData> UserDataRegistry<T> {
                 let ud_val = args.pop_front().unwrap_or(Value::Nil);
                 let key = args.pop_front().unwrap_or(Value::Nil);
                 let val = args.pop_front().unwrap_or(Value::Nil);
-                if let Value::String(ref key_str) = key {
-                    if let Ok(key_name) = key_str.to_str() {
-                        if let Some(setter) = setters.get(key_name) {
-                            let ud = AnyUserData::from_lua(ud_val, l)?;
-                            setter(l, ud, val)?;
-                            return Ok(MultiValue::new());
-                        }
-                    }
+                if let Value::String(ref key_str) = key
+                    && let Ok(key_name) = key_str.to_str()
+                    && let Some(setter) = setters.get(key_name)
+                {
+                    let ud = AnyUserData::from_lua(ud_val, l)?;
+                    setter(l, ud, val)?;
+                    return Ok(MultiValue::new());
                 }
                 if let Some(ref custom) = custom_newindex_fn {
                     let mut call_args = MultiValue::with_capacity(3);
