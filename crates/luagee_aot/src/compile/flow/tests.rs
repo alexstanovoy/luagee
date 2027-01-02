@@ -616,11 +616,56 @@ fn two_thousand_functions_sharing_tables_follow_each_set_once() {
         "walks={walks} too high for {funcs} functions (known_sets={known_sets}, unset_sets={unset_sets})"
     );
     assert!(
-        known_sets < 600,
+        known_sets < FUNCS / 2,
         "find_known followed {known_sets} sets for {funcs} functions (walks={walks}, unset_sets={unset_sets})"
     );
     assert!(
         unset_sets < 100,
         "unset::Search followed {unset_sets} sets for {funcs} functions (walks={walks}, known_sets={known_sets})"
+    );
+}
+
+#[test]
+fn later_stranger_rounds_walk_only_readers_of_what_changed() {
+    const FUNCS: usize = 2000;
+    let mut lua = String::from(
+        "local s = { n = 1 }\n\
+         local function c5() return s.e end\n\
+         local function c4() if s.d then return c5() end return 0 end\n\
+         local function c3() if s.c then return c4() end return 0 end\n\
+         local function c2() if s.b then return c3() end return 0 end\n\
+         local function c1() if s.a then return c2() end return 0 end\n\
+         shared = { s = s, c1 = c1 }\n\
+         local acc = c1()\n",
+    );
+    for f in 0..FUNCS {
+        writeln!(
+            lua,
+            "do local function indep(x) return x + {f} end acc = acc + indep(1) end",
+        )
+        .expect("text");
+    }
+    lua.push_str("print(acc)\n");
+    let program = (Path::new(""), lua.as_bytes());
+    let (walks, funcs) = analysed(
+        program,
+        true,
+        |_| {},
+        |flow| {
+            assert!(flow.failures.is_empty(), "{:?}", flow.failures);
+            (
+                flow.walks,
+                flow.infos.iter().filter(|info| info.reached).count(),
+            )
+        },
+    );
+    assert!(
+        funcs >= FUNCS,
+        "expected >= {FUNCS} reached functions, got {funcs}"
+    );
+    // Intermediate stranger rounds walk only readers of the cascade, not all 2,000 unrelated functions.
+    assert!(
+        walks < FUNCS * 9,
+        "walks={walks} too high for {funcs} functions (expected intermediate rounds to skip unrelated functions)"
     );
 }

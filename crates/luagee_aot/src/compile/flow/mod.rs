@@ -21,7 +21,8 @@ mod strangers;
 mod tests;
 mod unset;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::{Add, Div, Mul, Sub};
 use std::rc::Rc;
 
@@ -33,6 +34,28 @@ use super::ty::{self, BUILTIN, FUNC, FUNCTION, HOST, NIL, NUM, Num, Obj, STR, TA
 use crate::rt::lib;
 pub use replay::Repetition;
 use replay::{Deed, Mark, Question, Replay, Rewrite, Visit, short};
+
+/// Functions waiting to be walked, popping the one walked least so far (and lowest id on ties).
+#[derive(Default)]
+struct Worklist {
+    heap: BinaryHeap<Reverse<(u32, FuncId)>>,
+    times: Vec<u32>,
+}
+
+impl Worklist {
+    fn push(&mut self, f: FuncId) {
+        if self.times.len() <= f {
+            self.times.resize(f + 1, 0);
+        }
+        self.heap.push(Reverse((self.times[f], f)));
+    }
+
+    fn pop(&mut self) -> Option<FuncId> {
+        let Reverse((_, f)) = self.heap.pop()?;
+        self.times[f] += 1;
+        Some(f)
+    }
+}
 
 pub type LocId = usize;
 pub type ClassId = usize;
@@ -426,7 +449,7 @@ pub struct Flow<'a> {
     pub repetition: Repetition,
     replay: Replay,
     pub order: order::Order,
-    queue: VecDeque<FuncId>,
+    queue: Worklist,
     /// Places with too many classes, the oldest first.
     crowded: BTreeSet<(Age, LocId)>,
     spare: Spare,
@@ -519,7 +542,7 @@ impl<'a> Flow<'a> {
             repetition: Repetition::default(),
             replay: Replay::default(),
             order: order::Order::default(),
-            queue: VecDeque::new(),
+            queue: Worklist::default(),
             crowded: BTreeSet::new(),
             spare: Spare::default(),
             #[cfg(test)]
@@ -796,7 +819,7 @@ impl<'a> Flow<'a> {
     fn drain(&mut self) {
         loop {
             self.reclaim();
-            while let Some(f) = self.queue.pop_front() {
+            while let Some(f) = self.queue.pop() {
                 self.queued[f] = false;
                 self.walk(f);
                 self.reclaim();
@@ -979,7 +1002,7 @@ impl<'a> Flow<'a> {
 
     fn enqueue(&mut self, f: FuncId) {
         if !self.descending && !std::mem::replace(&mut self.queued[f], true) {
-            self.queue.push_back(f);
+            self.queue.push(f);
         }
     }
 
@@ -1001,6 +1024,9 @@ impl<'a> Flow<'a> {
     }
 
     fn join(&mut self, loc: LocId, ty: &Ty) {
+        if !self.descending && !self.is_wide(loc) && self.locs[loc].ty.covers(ty) {
+            return;
+        }
         // Where strangers can get at a place, even nothing has it take the type its values have in common by now.
         if !ty.is_bottom() || self.widened(loc, ty).is_some() {
             self.record(|types| Deed::Join(short(loc), types.share(ty)));
@@ -1040,7 +1066,7 @@ impl<'a> Flow<'a> {
         if !self.descending {
             for &reader in &self.locs[loc].readers {
                 if !std::mem::replace(&mut self.queued[reader], true) {
-                    self.queue.push_back(reader);
+                    self.queue.push(reader);
                 }
             }
         }
@@ -1049,6 +1075,15 @@ impl<'a> Flow<'a> {
     /// Stores into a place from the expression numbered `site`.
     fn write(&mut self, loc: LocId, ty: &Ty, site: usize) {
         if ty.is_bottom() {
+            return;
+        }
+        let place = &self.locs[loc];
+        if !self.descending
+            && (place.writes == 2 || place.writes == 1 && place.write == site)
+            && !self.is_wide(loc)
+            && place.ty.covers(ty)
+        {
+            self.locs[loc].write = site;
             return;
         }
         self.record(|types| Deed::Write(short(loc), short(site), types.share(ty)));
@@ -1354,7 +1389,7 @@ impl<'a> Flow<'a> {
             if !self.descending {
                 for &reader in &old.readers {
                     if !std::mem::replace(&mut self.queued[reader], true) {
-                        self.queue.push_back(reader);
+                        self.queue.push(reader);
                     }
                 }
             }
@@ -2091,10 +2126,9 @@ impl<'a> Flow<'a> {
             return None;
         }
         let (min, max) = (info.min, info.max);
-        let (locs, rest) = (info.results.clone(), info.rest);
-        let vals = locs[..max.min(RESULTS)]
-            .iter()
-            .map(|loc| self.read(*loc))
+        let rest = info.rest;
+        let vals = (0..max.min(RESULTS))
+            .map(|i| self.read(self.infos[f].results[i]))
             .collect();
         Some(Many {
             vals,

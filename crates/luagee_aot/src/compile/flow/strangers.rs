@@ -893,15 +893,23 @@ impl Flow<'_> {
             info.callers.clear();
             info.once = f == self.main;
         }
+        let mut whole = true;
         loop {
-            for f in 0..self.infos.len() {
-                if self.infos[f].reached {
-                    self.enqueue(f);
+            if whole {
+                for f in 0..self.infos.len() {
+                    if self.infos[f].reached {
+                        self.enqueue(f);
+                    }
                 }
             }
             self.drain();
             if !(self.find_known() | self.widen_known() | self.find_resumed()) {
-                break;
+                if whole {
+                    break;
+                }
+                whole = true;
+            } else {
+                whole = false;
             }
         }
         self.name_callers();
@@ -1061,7 +1069,17 @@ impl Flow<'_> {
             true => u8::MAX,
             false => place.writes,
         };
+        if place.ty.covers(ty) {
+            return Some(in_common(&place.ty, writes));
+        }
         Some(in_common(&place.ty.clone().or(ty), writes))
+    }
+
+    /// Whether strangers can get at a place.
+    pub(super) fn is_wide(&self, loc: LocId) -> bool {
+        self.strangers
+            .as_ref()
+            .is_some_and(|s| s.wide.contains(&loc))
     }
 
     // --- places that vary -----------------------------------------------------------------------------------

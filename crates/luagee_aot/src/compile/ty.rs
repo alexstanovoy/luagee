@@ -796,6 +796,31 @@ impl Ty {
         changed
     }
 
+    /// Whether [`Ty::join`] of `o` would change nothing, as far as that is quick to tell.
+    pub fn covers(&self, o: &Ty) -> bool {
+        if o.tags == 0 {
+            return true;
+        }
+        if o.tags & !self.tags != 0 || o.own_thread && !self.own_thread {
+            return false;
+        }
+        let objs = match (&self.objs, &o.objs) {
+            (_, None) => true,
+            (Some(own), Some(other)) => {
+                own == other || (other.len() < own.len() && own.union(other) == *own)
+            }
+            (None, Some(_)) => false,
+        };
+        let strings = || match (&self.strs, &o.strs) {
+            (Some(own), Some(other)) => {
+                Rc::ptr_eq(own, other) || other.iter().all(|s| own.binary_search(s).is_ok())
+            }
+            (None, _) => self.stems.is_none() && !o.unsure,
+            (Some(_), None) => false,
+        };
+        objs && (!o.has(NUM) || self.num.join(o.num) == self.num) && (!o.has(STR) || strings())
+    }
+
     pub fn or(mut self, o: &Ty) -> Ty {
         self.join(o);
         self
@@ -1031,5 +1056,77 @@ mod tests {
         let r = Num::int(-1e15, 1e15).modulo(Num::of(9.0));
         assert_eq!((r.lo, r.hi, r.is_int()), (0.0, 8.0, true));
         assert!(Num::int(0.0, 9.0).modulo(Num::int(0.0, 9.0)).nan);
+    }
+
+    #[test]
+    fn covers_never_disagrees_with_join_across_lattice_matrix() {
+        Set::forget();
+        let name = |s: &str| Name::from(s.as_bytes());
+        let mut far = Ty::int(0.0, 6.0);
+        far.widen(Num::int(0.0, 5.0));
+        let own_thread = Ty {
+            own_thread: true,
+            ..Ty::tags(THREAD)
+        };
+        let a_str = Ty::string(&name("alpha"));
+        let b_str = Ty::string(&name("beta"));
+        let ab_str = a_str.clone().or(&b_str);
+        let sure_stem = Ty::starting_with(name("mod/"));
+        let unsure_stem = sure_stem.clone().among_others();
+        let t1 = Ty::obj(1);
+        let t2 = Ty::obj(2);
+        let f1 = Ty::obj(FUNCTION + 1);
+        let t12 = Ty::objs(vec![1, 2]);
+        let t12f1 = Ty::objs(vec![1, 2, FUNCTION + 1]);
+        let types = [
+            Ty::BOTTOM,
+            Ty::NIL,
+            Ty::bool(true),
+            Ty::bool(false),
+            Ty::BOOL,
+            Ty::num(Num::of(0.0)),
+            Ty::num(Num::of(-0.0)),
+            Ty::num(Num::of(1.5)),
+            Ty::int(0.0, 10.0),
+            Ty::int(-5.0, 20.0),
+            Ty::num(Num::ANY),
+            far,
+            a_str.clone(),
+            b_str.clone(),
+            ab_str.clone(),
+            sure_stem.clone(),
+            unsure_stem.clone(),
+            Ty::STR,
+            t1.clone(),
+            t2.clone(),
+            f1.clone(),
+            t12.clone(),
+            t12f1.clone(),
+            Ty::tags(THREAD),
+            own_thread.clone(),
+            Ty::NIL.or(&ab_str).or(&t12),
+            Ty::STR.or(&Ty::num(Num::ANY)).or(&t12f1),
+        ];
+        for a in &types {
+            for b in &types {
+                if a.covers(b) {
+                    assert!(
+                        !a.clone().join(b),
+                        "covers returned true when join changed: a={a:?}, b={b:?}"
+                    );
+                }
+            }
+        }
+        // Fast-path sanity: common covered relations return true.
+        assert!(Ty::BOTTOM.covers(&Ty::BOTTOM));
+        assert!(ab_str.covers(&a_str));
+        assert!(Ty::STR.covers(&ab_str));
+        assert!(Ty::STR.covers(&sure_stem));
+        assert!(!Ty::STR.covers(&unsure_stem));
+        assert!(t12f1.covers(&t1));
+        assert!(t12f1.covers(&t12));
+        assert!(!t12.covers(&t12f1));
+        assert!(own_thread.covers(&Ty::tags(THREAD)));
+        assert!(!Ty::tags(THREAD).covers(&own_thread));
     }
 }
