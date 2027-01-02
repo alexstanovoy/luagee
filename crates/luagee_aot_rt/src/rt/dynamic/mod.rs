@@ -208,9 +208,8 @@ pub(super) const MAX_SPARES: usize = 16;
 
 /// Where a lent unit handle returns when an activation finishes.
 #[cfg(feature = "open")]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum Home {
-    Nowhere,
     User(u32),
     Own(u32),
 }
@@ -250,7 +249,6 @@ impl Vm {
                 }
             }
             Home::Own(proto) => self.keep_own_unit(proto, unit),
-            Home::Nowhere => {}
         }
     }
 }

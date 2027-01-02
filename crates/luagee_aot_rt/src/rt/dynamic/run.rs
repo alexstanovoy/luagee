@@ -183,15 +183,13 @@ impl Activation {
     /// The same where the coroutine may be suspended in what is called.
     async fn finish_all_suspendable(mut self, cx: Cx) -> R<usize> {
         let res = self.finish_all_suspendable_inner(&cx).await;
-        if res.is_err() || self.unit_home != Home::Nowhere {
-            cx.with(|vm| {
-                if res.is_err() {
-                    let synced = vm.sync_resumed_depth(self.depth_offset);
-                    vm.note_err_depth(synced);
-                }
-                vm.keep_unit(self.unit, self.unit_home);
-            });
-        }
+        cx.with(|vm| {
+            if res.is_err() {
+                let synced = vm.sync_resumed_depth(self.depth_offset);
+                vm.note_err_depth(synced);
+            }
+            vm.keep_unit(self.unit, self.unit_home);
+        });
         res
     }
 
