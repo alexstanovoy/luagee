@@ -967,28 +967,6 @@ impl Table {
         self.tmcache.set(0);
     }
 
-    /// Releases oversized hash storage when every populated entry has been scrubbed (`key == Nil && value == Nil`)
-    /// by weak-key collection, preventing weak-key tables from permanently retaining dead tombstone storage.
-    pub(crate) fn release_scrubbed_hash(&mut self) -> usize {
-        if self.entries.len() < 128 {
-            return 0;
-        }
-        let used = self.hash_len as usize;
-        if self.entries[..used]
-            .iter()
-            .any(|e| !e.key.is_nil() || !e.value.is_nil())
-        {
-            return 0;
-        }
-        let freed = self.entries.capacity() * ENTRY_BYTES;
-        self.entries = Vec::new();
-        self.hash_len = 0;
-        self.next_hint.set(0);
-        self.index_slot.set(0);
-        self.tmcache.set(0);
-        freed
-    }
-
     /// How many slots the table holds, set or not: the work of clearing it.
     pub(crate) fn slots(&self) -> usize {
         self.array.len() + self.hash_len as usize

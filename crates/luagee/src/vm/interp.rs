@@ -2246,11 +2246,6 @@ impl Vm {
             let packed = site.pic.load(Ordering::Relaxed);
             if pic_set_entry(self.heap.tables.get_mut(t), ks, packed, value, false) {
                 self.heap.barrier(value);
-                if self.heap.phase == crate::heap::Phase::Marking
-                    && self.heap.weak_mode(t) != crate::table::WeakMode::Strong
-                {
-                    self.heap.weak_dirty = true;
-                }
                 return true;
             }
         }
@@ -3293,12 +3288,6 @@ impl Vm {
                                 if !has_meta || !slot.is_nil() {
                                     *slot = value;
                                     self.heap.barrier(value);
-                                    if self.heap.phase == crate::heap::Phase::Marking
-                                        && has_meta
-                                        && self.heap.weak_mode(t) != crate::table::WeakMode::Strong
-                                    {
-                                        self.heap.weak_dirty = true;
-                                    }
                                     continue;
                                 }
                             } else if !has_meta

@@ -30,7 +30,7 @@ use crate::value::{
 use cont::{CONT_BYTES, Continuation};
 #[cfg(test)]
 use gc::TRACE_PIECE;
-use gc::{AtomicStage, EphemeronCursor, GC_STEP, MIN_THRESHOLD, SweepArena, WeakClearCursor};
+use gc::{GC_STEP, MIN_THRESHOLD, SweepArena};
 
 /// Error raised when a coroutine attempts to yield across a non-resumable native/C/finalizer boundary.
 pub(crate) const YIELD_BOUNDARY_ERROR: &str = luagee_core::base::ERR_YIELD_BOUNDARY;
@@ -622,8 +622,6 @@ pub struct Vm {
     oom_roots_len: u8,
     /// Temporary zero-allocation swap buffer for rooting arbitrary-length result slices across stack growth.
     pub(crate) oom_root_vec: Vec<SlotVal>,
-    /// True only while executing explicit `collectgarbage("collect"|"step")`; automatic GC is zero-fuel.
-    pub(crate) gc_charge_fuel: bool,
     /// Test-only switch forcing an emergency collection at OOM-retry allocation sites to catch missing roots.
     #[cfg(test)]
     pub(crate) gc_force_oom_collect: bool,
@@ -638,15 +636,6 @@ pub struct Vm {
     gc_kept: usize,
     /// The bytes of compiled code the current collection found alive.
     pub(crate) gc_protos: usize,
-    /// Current stage inside `gc_end_marking` (atomic mark end, finalizer separation, remark, weak clear).
-    gc_atomic_stage: AtomicStage,
-    /// Resumable cursor for ephemeron convergence inside `gc_end_marking`.
-    gc_ephemeron: Option<EphemeronCursor>,
-    /// Resumable cursor for weak-table clearing inside `gc_end_marking`.
-    gc_weak_clear: Option<WeakClearCursor>,
-    /// Starting index in `heap.finalizers` of the current cycle's unremarked committed batch (excluded from `push_roots`
-    /// until `AtomicStage::RemarkFinalizers` grays the complete batch).
-    gc_commit_base: Option<usize>,
     /// A test mode that collects far more often than needed, to find a root or a barrier missing.
     pub(crate) gc_stress: GcStress,
     pub(crate) cont_extra: usize,
@@ -1253,7 +1242,6 @@ impl Vm {
             oom_roots: [SlotVal::NIL; 16],
             oom_roots_len: 0,
             oom_root_vec: Vec::new(),
-            gc_charge_fuel: false,
             #[cfg(test)]
             gc_force_oom_collect: false,
             #[cfg(test)]
@@ -1263,10 +1251,6 @@ impl Vm {
             gc_arena: SweepArena::Strings,
             gc_kept: 0,
             gc_protos: 0,
-            gc_atomic_stage: AtomicStage::Mark,
-            gc_ephemeron: None,
-            gc_weak_clear: None,
-            gc_commit_base: None,
             gc_stress: GcStress::Off,
             cont_extra: 0,
             exec_frame_base: 0,

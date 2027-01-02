@@ -75,10 +75,7 @@ impl Vm {
         let slots = self.heap.table(local).slots();
         self.charge_fuel(slots as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
         self.heap.tables.get_mut(local).clear();
-        if self.heap.phase == Phase::Marking {
-            self.heap.weak_dirty = true;
-            self.heap.weak_modes_dirty = true;
-        }
+        self.heap.weak_modes_dirty |= self.heap.phase == Phase::Marking;
         Ok(())
     }
 

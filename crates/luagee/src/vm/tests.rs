@@ -186,27 +186,16 @@ fn gc_charges_for_the_pending_gsub_lookup_key() {
             Arc::new(|vm, _| {
                 vm.collect()?;
                 assert_eq!(vm.conts.len(), 1);
-                let roots_without_key = vm.stack.len()
-                    + vm.pinned.len()
-                    + vm.temp_roots.len()
-                    + vm.root_slots.len()
-                    + vm.heap.finalizers.len()
-                    + 2 * vm.frames.len()
-                    + 3
-                    + vm.names.all().len()
-                    + 5;
-                let per_fuel = super::GC_OBJECTS_PER_FUEL;
-                let pad = roots_without_key.next_multiple_of(per_fuel) - roots_without_key;
-                let original_roots = vm.temp_roots.len();
-                vm.temp_roots.resize(original_roots + pad, SlotVal::NIL);
-                let before = vm.heap.fuel.left;
+                // The pending gsub lookup key counts as a 4th continuation work unit and root.
+                assert_eq!(vm.conts[0].gc_work(), 4);
+                let key = vm.conts[0]
+                    .gc_roots()
+                    .into_iter()
+                    .flatten()
+                    .find(|v| v.as_string().is_some())
+                    .expect("pending gsub lookup key must be rooted");
                 vm.gc_start()?;
-                let spent = before - vm.heap.fuel.left;
-                vm.temp_roots.truncate(original_roots);
-                assert_eq!(
-                    spent as usize,
-                    (roots_without_key + pad + 1).div_ceil(per_fuel)
-                );
+                assert!(vm.heap.is_value_marked(key));
                 Ok(0)
             }),
         )
@@ -569,10 +558,13 @@ fn suspended_gsub_table_lookup_pays_for_tracing_its_continuation() {
     let vm = lua.vm();
     vm.gc_start().unwrap();
     assert!(vm.heap.gray_value(SlotVal::thread(thread.to_local())));
-    let before = vm.fuel_left();
-    assert!(!vm.trace_gray(1).unwrap());
     // Trace the thread and its pending substitution key before scanning its stack.
-    assert_eq!(before - vm.fuel_left(), 1);
+    let work = vm.trace(SlotVal::thread(thread.to_local()));
+    assert!(
+        work >= 5,
+        "tracing suspended gsub thread must count its continuation and lookup key: work={work}"
+    );
+    assert!(matches!(vm.heap.partial, Some(Partial::Thread { .. })));
     vm.gc_complete().unwrap();
     let replacement = lua.string(b"b").unwrap();
     let (outcome, _) = lua.resume_thread(thread, None, &[replacement]);
@@ -580,63 +572,6 @@ fn suspended_gsub_table_lookup_pays_for_tracing_its_continuation() {
         outcome.unwrap(),
         crate::ResumeOutcome::Returned(values) if values == [replacement, Value::Number(1.0)]
     ));
-}
-
-#[test]
-fn writing_an_existing_finalizer_keeps_incremental_separation_progress() {
-    let mut lua = fresh_gc_lua();
-    let writer = lua
-        .exec(
-            "finalizer_writes",
-            br#"
-            local anchor = newproxy(true)
-            local metatable = getmetatable(anchor)
-            local finalize = function() end
-            metatable.__gc = finalize
-            for _ = 1, 64 do newproxy(anchor) end
-            return function() metatable.__gc = finalize end
-            "#,
-        )
-        .unwrap()[0];
-    lua.pin(writer).unwrap();
-    lua.call(writer, &[]).unwrap();
-    let vm = lua.vm();
-    vm.gc_start().unwrap();
-    assert!(vm.trace_gray(usize::MAX).unwrap());
-    let mut budget = 1;
-    loop {
-        vm.heap.fuel.left = budget;
-        assert!(matches!(
-            vm.gc_advance(usize::MAX),
-            Err(crate::LuaError::Limit(Limit::FuelPerCall))
-        ));
-        if !vm.heap.staged_finalizers.is_empty() {
-            break;
-        }
-        budget += 1;
-        assert!(
-            budget <= 256,
-            "the collector never reached finalizer separation"
-        );
-    }
-    let staged = vm.heap.staged_finalizers.len();
-    assert!(matches!(
-        vm.gc_atomic_stage,
-        super::AtomicStage::SeparateFinalizers { .. }
-    ));
-
-    // Execute only the writer between two explicitly fueled collector slices.
-    vm.gc_threshold = usize::MAX;
-    lua.call(writer, &[]).unwrap();
-    let vm = lua.vm();
-    vm.heap.fuel.left = budget;
-    assert!(matches!(
-        vm.gc_advance(usize::MAX),
-        Err(crate::LuaError::Limit(Limit::FuelPerCall))
-    ));
-    assert!(vm.heap.staged_finalizers.len() > staged);
-    vm.heap.fuel.left = AMPLE;
-    vm.gc_complete().unwrap();
 }
 
 #[test]
@@ -746,7 +681,7 @@ fn half_traced(count: usize) -> Lua {
         {
             return lua;
         }
-        vm.trace_gray(16).expect("traces");
+        vm.trace_gray(16);
     }
     panic!("the table is never half traced");
 }
@@ -817,7 +752,7 @@ fn a_coroutine_traced_before_it_runs_is_traced_again_when_it_stops() {
     vm.gc_start().expect("marking starts");
     vm.trace(SlotVal::from_validated(co));
     while let Some(Partial::Thread { .. }) = &vm.heap.partial {
-        vm.trace_gray(1).expect("traces the coroutine");
+        vm.trace_gray(1);
     }
     assert_eq!(vm.heap.phase, Phase::Marking);
     lua.exec("move", b"assert(coroutine.resume(co))")
@@ -1040,7 +975,7 @@ fn a_half_traced_table_that_shrank_is_traced_to_its_end() {
         };
         let vm = lua.vm();
         while vm.heap.partial.is_some() {
-            vm.trace_gray(16).expect("ends the object half traced");
+            vm.trace_gray(16);
         }
         // Traced already or not: tracing it again in pieces is what is tested.
         let id = id.to_local();
@@ -1051,7 +986,7 @@ fn a_half_traced_table_that_shrank_is_traced_to_its_end() {
             array,
             mode: crate::table::WeakMode::Strong,
         });
-        vm.trace_gray(AMPLE as usize).expect("traces");
+        vm.trace_gray(AMPLE as usize);
         assert!(vm.heap.partial.is_none(), "the pieces ended");
         lua.collect().expect("collects");
         lua.exec("check", b"assert(u[1] == 1 and u[10] == 3)")
@@ -1098,7 +1033,7 @@ fn values_shifted_past_a_half_traced_array_cursor_are_still_traced() {
                 break;
             }
             _ => {
-                vm.trace_gray(16).expect("traces");
+                vm.trace_gray(16);
             }
         }
     }
@@ -1151,7 +1086,7 @@ fn the_collectors_worklist_counts_as_memory_while_it_grows() {
     let vm = lua.vm();
     let (memory, worklist) = (vm.heap.memory, vm.heap.gray.bytes());
     for _ in 0..64 {
-        vm.trace_gray(super::TRACE_PIECE).expect("traces");
+        vm.trace_gray(super::TRACE_PIECE);
     }
     let grown = vm.heap.gray.bytes() - worklist;
     assert!(grown > 0, "tracing a table of tables grows the worklist");
@@ -1197,8 +1132,6 @@ fn fresh_gc_lua() -> Lua {
     .expect("state");
     lua.set_gc_stress(GcStress::Off);
     lua.collect().expect("baseline collect");
-    // Explicit-GC unit tests advance the collector directly and verify fuel-sliced resumability.
-    lua.vm().gc_charge_fuel = true;
     lua
 }
 
@@ -2181,7 +2114,7 @@ fn weak_table_mode_changes_during_marking_preserve_soundness_and_avoid_uaf() {
         assert!(vm.heap.partial.is_none());
         vm.trace(SlotVal::table(w_local));
         while vm.heap.partial.is_some() {
-            vm.trace_gray(16).expect("finish tracing w");
+            vm.trace_gray(16);
         }
         assert!(
             vm.heap.tables.is_black(w_local),
@@ -2339,240 +2272,8 @@ fn ephemeron_and_weak_collection_stopped_by_fuel_anywhere_resumes_cleanly() {
     }
 }
 
-/// Reviving a `White` ephemeron key from an uncleared weak-value table into a strong table (triggering
-/// `Heap::barrier` without setting `weak_dirty`) while `converge_ephemerons` is paused on fuel past `wk1`
-/// must re-converge `wk1` before `clear_weak_tables` and `Phase::Sweeping` so `wk1[k]` never dangles.
-#[test]
-fn ephemeron_cursor_paused_by_fuel_must_reconverge_after_strong_table_write_barrier() {
-    let mut lua = fresh_gc_lua();
-    lua.exec(
-        "setup",
-        b"wk1 = setmetatable({}, { __mode = 'k' })
-          wk2 = setmetatable({}, { __mode = 'k' })
-          wv = setmetatable({}, { __mode = 'v' })
-          strong = {}
-          do
-              local k = { tag = 'ephem_k' }
-              local v = { tag = 'ephem_v' }
-              wk1[k] = v
-              wv[1] = k
-          end
-          for i = 1, 200 do
-              wk2[{ i }] = { i }
-          end",
-    )
-    .expect("setup");
-
-    let vm = lua.vm();
-    vm.gc_start().expect("gc_start");
-    while !vm.trace_gray(64).expect("trace") {}
-    assert_eq!(vm.heap.phase, Phase::Marking);
-    assert_eq!(vm.heap.weak.keys.len(), 2);
-
-    // Ensure wk1 is at index 0 and wk2 is at index 1 in discovery order.
-    let wk1_id = match lua.global("wk1").expect("wk1") {
-        Value::Table(t) => t.to_local(),
-        _ => panic!("wk1"),
-    };
-    if lua.vm().heap.weak.keys[0] != wk1_id {
-        lua.vm().heap.weak.keys.swap(0, 1);
-    }
-
-    // Pause converge_ephemerons inside wk2 (weak_index == 1).
-    let mut paused_in_wk2 = false;
-    for _ in 0..200 {
-        let vm = lua.vm();
-        vm.heap.fuel.left = 10;
-        let _ = vm.gc_advance(usize::MAX);
-        if vm.heap.phase == Phase::Marking
-            && let Some(cur) = vm.gc_ephemeron
-            && cur.weak_index == 1
-        {
-            paused_in_wk2 = true;
-            break;
-        }
-    }
-    assert!(paused_in_wk2, "must pause converge_ephemerons in wk2");
-
-    // Revive `k` from `wv[1]` directly into `strong` (as C-API / host callback does between GC steps:
-    // triggers write barrier on strong table without setting weak_dirty!).
-    let (wv, strong) = match (
-        lua.global("wv").expect("wv"),
-        lua.global("strong").expect("strong"),
-    ) {
-        (Value::Table(wv), Value::Table(strong)) => (wv, strong),
-        _ => panic!("expected tables"),
-    };
-    lua.with_host_op(|vm| {
-        let k = vm.raw_get_i(wv, 1)?;
-        vm.raw_set_field(strong, b"rescued", k)?;
-        Ok(())
-    })
-    .expect("revive into strong table");
-    assert_eq!(
-        lua.vm().heap.phase,
-        Phase::Marking,
-        "must remain in Phase::Marking across revive"
-    );
-
-    // Finish the cycle and access wk1[strong.rescued] — must not panic with UAF / dead handle!
-    let vm = lua.vm();
-    vm.heap.fuel.left = AMPLE;
-    while vm.heap.phase != Phase::Idle {
-        vm.gc_advance(usize::MAX).expect("finish cycle");
-    }
-    lua.exec(
-        "verify",
-        b"local v = wk1[strong.rescued]
-          assert(v ~= nil and v.tag == 'ephem_v', tostring(v))",
-    )
-    .expect("revived ephemeron value must be traced and live");
-    lua.collect().expect("post collect");
-}
-
-/// Reviving a `White` object referencing an undiscovered weak-key table into a strong table while
-/// `clear_weak_tables` is paused in `weak.values` (list 1, past list 0) must re-run ephemeron
-/// convergence and weak clearing for list 0 so the newly discovered weak table never retains dead entries.
-#[test]
-fn weak_clear_cursor_paused_by_fuel_must_reconverge_and_clear_revived_weak_table() {
-    let mut lua = fresh_gc_lua();
-    lua.exec(
-        "setup",
-        b"wk1 = setmetatable({}, { __mode = 'k' })
-          wv = setmetatable({}, { __mode = 'v' })
-          strong = {}
-          for i = 1, 199 do
-              wv[i] = { i }
-          end
-          do
-              local inner_wk = setmetatable({}, { __mode = 'k' })
-              inner_wk[{ tag = 'dead_inner_k' }] = { tag = 'dead_inner_v' }
-              wv[200] = { inner = inner_wk }
-          end",
-    )
-    .expect("setup");
-
-    let vm = lua.vm();
-    vm.gc_start().expect("gc_start");
-    while !vm.trace_gray(64).expect("trace") {}
-    assert_eq!(vm.heap.phase, Phase::Marking);
-
-    // Advance gc_end_marking with small fuel until clear_weak_tables is paused in list 1 (`weak.values`)
-    // before index 199 (`wv[200]`).
-    let mut paused_in_wv = false;
-    for _ in 0..200 {
-        let vm = lua.vm();
-        vm.heap.fuel.left = 10;
-        let _ = vm.gc_advance(usize::MAX);
-        if vm.heap.phase == Phase::Marking
-            && let Some(cur) = vm.gc_weak_clear
-            && cur.list == 1
-            && !cur.in_entries
-            && cur.slot_index < 199
-        {
-            paused_in_wv = true;
-            break;
-        }
-    }
-    assert!(
-        paused_in_wv,
-        "must pause clear_weak_tables inside weak.values before wv[200]"
-    );
-
-    // Revive holder + inner_wk into strong table (barrier grays holder; weak_dirty stays false).
-    let (wv, strong) = match (
-        lua.global("wv").expect("wv"),
-        lua.global("strong").expect("strong"),
-    ) {
-        (Value::Table(wv), Value::Table(strong)) => (wv, strong),
-        _ => panic!("expected tables"),
-    };
-    lua.with_host_op(|vm| {
-        let holder = vm.raw_get_i(wv, 200)?;
-        vm.raw_set_field(strong, b"rescued", holder)?;
-        Ok(())
-    })
-    .expect("revive holder");
-    assert_eq!(lua.vm().heap.phase, Phase::Marking);
-
-    // Finish the GC cycle.
-    let vm = lua.vm();
-    vm.heap.fuel.left = AMPLE;
-    while vm.heap.phase != Phase::Idle {
-        vm.gc_advance(usize::MAX).expect("finish cycle");
-    }
-
-    // `inner_wk`'s dead entry must have been cleared before sweeping; reading it must not UAF/panic!
-    lua.exec(
-        "verify",
-        b"local inner = strong.rescued.inner
-          assert(type(inner) == 'table')
-          local k, v = next(inner)
-          assert(k == nil and v == nil, 'dead weak key must be cleared before sweeping')",
-    )
-    .expect("revived weak table must have dead entries cleared");
-    lua.collect().expect("post collect");
-}
-
-/// Chained 1-entry ephemeron tables must accumulate `walked` across `trace_gray` calls rather than
-/// resetting `walked = 0` on every link (which allowed O(N) ephemeron convergence for 0 fuel).
-#[test]
-fn converge_ephemerons_charges_fuel_across_chained_single_entry_tables() {
-    let mut lua = fresh_gc_lua();
-    lua.exec(
-        "setup",
-        b"chain_tables = {}
-          local prev = {}
-          head = prev
-          for i = 1, 200 do
-              local nxt = {}
-              local e = setmetatable({}, { __mode = 'k' })
-              e[prev] = nxt
-              chain_tables[i] = e
-              prev = nxt
-          end",
-    )
-    .expect("setup");
-
-    // Extract the exact ordered handles of chain_tables[1..=200].
-    let chain_tbl = match lua.global("chain_tables").expect("chain_tables") {
-        Value::Table(t) => t,
-        _ => panic!("expected table"),
-    };
-    let ordered: Vec<_> = (1..=200i64)
-        .map(|i| match lua.vm().raw_get_i(chain_tbl, i).expect("get") {
-            Value::Table(t) => t.to_local(),
-            _ => panic!("expected table"),
-        })
-        .collect();
-
-    let vm = lua.vm();
-    vm.gc_start().expect("gc_start");
-    while !vm.trace_gray(64).expect("trace") {}
-    assert_eq!(vm.heap.phase, Phase::Marking);
-    assert_eq!(vm.heap.weak.keys.len(), 200);
-    // Order weak.keys in forward chain order so every single 1-entry table triggers `newly_grayed = true`.
-    vm.heap.weak.keys = ordered;
-
-    // Give enough fuel for push_roots + ~56 ephemeron links (20 fuel total), far below 200 links.
-    // With the `walked = 0` bug, all 200 links of pass 1 completed for 0 fuel!
-    vm.heap.fuel.left = 20;
-    let res = vm.gc_advance(usize::MAX);
-    assert!(
-        matches!(res, Err(crate::LuaError::Limit(Limit::FuelPerCall))),
-        "200 chained 1-entry ephemeron tables must exhaust 20 fuel, got {res:?}"
-    );
-    let cur = vm
-        .gc_ephemeron
-        .expect("must still be in converge_ephemerons");
-    assert!(
-        cur.weak_index > 0 && cur.weak_index < 100,
-        "20 fuel must stop pass 1 well before link 100 (walked=0 bypass ran all 200 links for 0 fuel!): cursor={cur:?}"
-    );
-}
-
 /// `Heap::rekey` (`set_keys`) must remain 100% sound when weak tables exist across `Idle`, `Marking`,
-/// paused `converge_ephemerons`, paused `clear_weak_tables`, and `Sweeping`, including weak-key tables
+/// and `Sweeping`, including weak-key tables
 /// whose cleared entries were scrubbed to `SlotVal::Nil` keys.
 #[test]
 fn rekey_across_all_gc_phases_with_weak_tables_and_scrubbed_nil_keys() {
@@ -2601,7 +2302,7 @@ fn rekey_across_all_gc_phases_with_weak_tables_and_scrubbed_nil_keys() {
         hash: [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
         random: 1,
     });
-    // Add more weak entries so the next cycle exercises Marking, Ephemeron, WeakClear, and Sweeping.
+    // Add more weak entries so the next cycle exercises Marking and Sweeping.
     lua.exec(
         "refill",
         b"for i = 1, 150 do
@@ -2611,11 +2312,9 @@ fn rekey_across_all_gc_phases_with_weak_tables_and_scrubbed_nil_keys() {
     )
     .expect("refill");
 
-    // 2. Rekey mid-Marking, mid-converge_ephemerons, mid-clear_weak_tables, and mid-Sweeping.
+    // 2. Rekey mid-Marking and mid-Sweeping.
     let mut seed = 10u64;
     let mut saw_marking = false;
-    let mut saw_ephemeron = false;
-    let mut saw_weak_clear = false;
     let mut saw_sweeping = false;
     lua.vm().gc_start().expect("gc_start");
     for _ in 0..5000 {
@@ -2625,12 +2324,6 @@ fn rekey_across_all_gc_phases_with_weak_tables_and_scrubbed_nil_keys() {
         }
         if vm.heap.phase == Phase::Marking {
             saw_marking = true;
-            if vm.gc_ephemeron.is_some() {
-                saw_ephemeron = true;
-            }
-            if vm.gc_weak_clear.is_some() {
-                saw_weak_clear = true;
-            }
         } else if vm.heap.phase == Phase::Sweeping {
             saw_sweeping = true;
         }
@@ -2643,8 +2336,8 @@ fn rekey_across_all_gc_phases_with_weak_tables_and_scrubbed_nil_keys() {
         let _ = vm.gc_advance(16);
     }
     assert!(
-        saw_marking && saw_ephemeron && saw_weak_clear && saw_sweeping,
-        "must hit all phases: marking={saw_marking}, eph={saw_ephemeron}, clear={saw_weak_clear}, sweep={saw_sweeping}"
+        saw_marking && saw_sweeping,
+        "must hit all phases: marking={saw_marking}, sweep={saw_sweeping}"
     );
     lua.vm().heap.fuel.left = AMPLE;
     lua.collect().expect("final collect");
@@ -2813,19 +2506,26 @@ fn gc_push_roots_charges_fuel_for_all_root_sets() {
         lua.function(
             "probe",
             Arc::new(move |vm, _| {
-                // Populate pinned, temp_roots, and root_slots with non-zero lengths alongside live stack & frames.
+                // Populate pinned, temp_roots, and root_slots with live tables alongside stack & frames.
                 let mut pins = Vec::new();
-                for i in 0..8 {
-                    let v = Value::Number(f64::from(i));
-                    vm.pin(v)?;
-                    pins.push(v);
-                }
                 for _ in 0..8 {
-                    vm.temp_roots.push(SlotVal::NIL);
+                    let t = Value::Table(vm.new_table()?);
+                    vm.pin(t)?;
+                    pins.push(t);
+                }
+                let mut temps = Vec::new();
+                for _ in 0..8 {
+                    let t = vm.new_table()?;
+                    let slot = SlotVal::table(t.to_local());
+                    vm.temp_roots.push(slot);
+                    temps.push(slot);
                 }
                 let mut roots = Vec::new();
-                for i in 0..8 {
-                    roots.push(vm.alloc_root(Value::Number(f64::from(i)))?);
+                let mut root_vals = Vec::new();
+                for _ in 0..8 {
+                    let t = vm.new_table()?;
+                    roots.push(vm.alloc_root(Value::Table(t))?);
+                    root_vals.push(SlotVal::table(t.to_local()));
                 }
                 assert!(vm.stack.len() >= 4);
                 assert!(vm.frames.len() >= 8);
@@ -2833,19 +2533,22 @@ fn gc_push_roots_charges_fuel_for_all_root_sets() {
                 assert_eq!(vm.temp_roots.len(), 8);
                 assert_eq!(vm.root_slots.len(), 8);
 
-                let expected_roots = vm.stack.len()
-                    + vm.pinned.len()
-                    + vm.temp_roots.len()
-                    + vm.root_slots.len()
-                    + 2 * vm.frames.len()
-                    + vm.names.all().len()
-                    + 5;
-                let expected_fuel = expected_roots.div_ceil(super::GC_OBJECTS_PER_FUEL) as u64;
-
                 let before = vm.heap.fuel.left;
                 vm.gc_start()?;
-                let spent = before - vm.heap.fuel.left;
-                assert_eq!(spent, expected_fuel);
+                // Individual collector steps do not bill fuel; explicit collections pay upfront.
+                assert_eq!(vm.heap.fuel.left, before);
+                for &v in &pins {
+                    assert!(vm.heap.is_value_marked(SlotVal::from_validated(v)));
+                }
+                for &v in &temps {
+                    assert!(vm.heap.is_value_marked(v));
+                }
+                for &v in &root_vals {
+                    assert!(vm.heap.is_value_marked(v));
+                }
+                for frame in &vm.frames {
+                    assert!(vm.heap.is_value_marked(SlotVal::function(frame.function)));
+                }
 
                 // Clean up synthetic temp_roots, root_slots, and pins and finish GC cleanly.
                 vm.temp_roots.clear();
@@ -2876,68 +2579,6 @@ fn gc_push_roots_charges_fuel_for_all_root_sets() {
 }
 
 #[test]
-fn gc_restarts_ephemerons_when_a_new_stack_root_is_marked_with_finalizers_pending() {
-    let mut lua = fresh_gc_lua();
-    lua.exec(
-        "setup",
-        br#"
-        local proxy = newproxy(true)
-        getmetatable(proxy).__gc = function() end
-        proxy = nil
-        keys = setmetatable({}, { __mode = "k" })
-        "#,
-    )
-    .expect("setup");
-    lua.vm()
-        .gc_collect_without_finalizers()
-        .expect("queue finalizer");
-    lua.exec("entries", b"for i = 1, 500 do keys[{i}] = i end")
-        .expect("weak entries");
-    let late_root = lua.new_table().expect("initially unrooted table");
-
-    let vm = lua.vm();
-    assert_eq!(vm.heap.finalizers.len(), 1);
-    vm.gc_start().expect("start marking");
-    let previous = (0..1_000)
-        .find_map(|_| {
-            vm.heap.fuel.left = 26;
-            assert!(matches!(
-                vm.gc_advance(usize::MAX),
-                Err(crate::LuaError::Limit(Limit::FuelPerCall))
-            ));
-            vm.gc_ephemeron.filter(|cursor| cursor.entry_index >= 64)
-        })
-        .expect("paused inside weak-key scan");
-    assert!(vm.heap.gray.is_empty());
-    assert!(!vm.heap.weak_dirty);
-    let late_root = late_root.to_local();
-    assert!(!vm.heap.tables.is_marked(late_root));
-
-    // Stack stores are found by the root rescan even when no write barrier has run.
-    vm.push(SlotVal::table(late_root)).expect("add stack root");
-    let roots = vm.stack.len()
-        + vm.pinned.len()
-        + vm.temp_roots.len()
-        + vm.root_slots.len()
-        + vm.heap.finalizers.len()
-        + 2 * vm.frames.len()
-        + vm.names.all().len()
-        + 5;
-    vm.heap.fuel.left = roots.div_ceil(super::GC_OBJECTS_PER_FUEL) as u64 + 2;
-    assert!(matches!(
-        vm.gc_advance(usize::MAX),
-        Err(crate::LuaError::Limit(Limit::FuelPerCall))
-    ));
-    let resumed = vm
-        .gc_ephemeron
-        .expect("paused after restarting the weak scan");
-    assert!(
-        resumed.entry_index < previous.entry_index,
-        "weak scan must restart: {previous:?} -> {resumed:?}"
-    );
-}
-
-#[test]
 fn gc_is_traced_skips_already_marked_gray_entries_without_budget() {
     let mut lua = fresh_gc_lua();
     lua.set_gc_stress(GcStress::Off);
@@ -2954,14 +2595,14 @@ fn gc_is_traced_skips_already_marked_gray_entries_without_budget() {
     vm.heap.partial = None;
     vm.heap.gray.push(SlotVal::table(globals));
     vm.heap.fuel.left = 0;
-    let done = vm.trace_gray(0).expect("trace_gray(0) on Gray entry");
+    let done = vm.trace_gray(0);
     assert!(!done);
     assert_eq!(vm.heap.gray.last(), Some(&SlotVal::table(globals)));
 
     // Once Black, already-traced and non-GC entries must drain as done with zero budget and zero fuel.
     assert!(vm.heap.tables.mark_black(globals));
     vm.heap.gray.push(SlotVal::number(1.0));
-    let done = vm.trace_gray(0).expect("trace_gray(0) on Black entry");
+    let done = vm.trace_gray(0);
     assert!(done);
     assert!(vm.heap.gray.last().is_none());
 }
@@ -3088,7 +2729,7 @@ fn gc_trace_and_trace_piece_account_exact_work() {
     assert_eq!(vm.trace(SlotVal::thread(fresh_tid.to_local())), 1);
     vm.heap.partial = None;
 
-    // 5) Partial::Thread tracing must charge exact (end - from) work, not (end + from).
+    // 5) Partial::Thread tracing must account for exact (end - from) work, not (end + from).
     let Value::Thread(big_tid) = big_co else {
         panic!("expected thread");
     };
@@ -3103,11 +2744,12 @@ fn gc_trace_and_trace_piece_account_exact_work() {
         stack: stack_len,
     });
     vm.heap.gray.clear();
-    let before = vm.heap.fuel.left;
-    let done = vm.trace_gray(16).expect("partial thread trace");
-    let spent = before - vm.heap.fuel.left;
+    let done = vm.trace_gray(16);
     assert!(!done);
-    assert_eq!(spent, (16 / super::GC_OBJECTS_PER_FUEL) as u64);
+    assert!(matches!(
+        vm.heap.partial,
+        Some(Partial::Thread { id, stack }) if id == big_local && stack == stack_len - 16
+    ));
 }
 
 #[test]
@@ -3351,60 +2993,6 @@ fn gc_sweep_and_arena_swept_account_userdata_intern_pinned_and_temp_roots_memory
 }
 
 #[test]
-fn gc_shrink_swept_arena_succeeds_at_exact_payable_fuel_boundary() {
-    // Find a small number of pinned live tables (0..4) so shrinkable work == 3 (mod GC_OBJECTS_PER_FUEL),
-    // allowing payable_work(0) == left * 4 + 3 == work exactly.
-    let mut hit = false;
-    for extra_live in 0..4usize {
-        let mut lua = fresh_gc_lua();
-        lua.set_gc_stress(GcStress::Off);
-        for _ in 0..extra_live {
-            let t = lua.vm().new_table().expect("live table");
-            lua.pin(Value::Table(t)).expect("pin live table");
-        }
-        lua.exec(
-            "many_tables",
-            b"local t = {} for i = 1, 600 do t[i] = {} end",
-        )
-        .expect("allocate tables");
-        enter_sweeping(&mut lua);
-        sweep_until_arena(&mut lua, super::SweepArena::Tables);
-
-        let vm = lua.vm();
-        vm.heap.fuel.left = 1 << 30;
-        let unswept = vm.heap.tables.unswept();
-        vm.heap
-            .tables
-            .sweep(unswept, crate::table::Table::bytes, |_, _| ());
-        vm.heap.refresh_arena_slack();
-        assert!(vm.heap.tables.is_swept());
-        let work = vm
-            .heap
-            .tables
-            .reclaim_work(false)
-            .expect("tables arena shrinkable");
-        if work % super::GC_OBJECTS_PER_FUEL != super::GC_OBJECTS_PER_FUEL - 1 {
-            continue;
-        }
-        // payable_work(0) == left * 4 + 3 == work exactly.
-        vm.heap.fuel.left = (work / super::GC_OBJECTS_PER_FUEL) as u64;
-        vm.gc_shrink = true;
-        // Budget 0 runs gc_arena_swept(&mut walked) with walked == 0, then stops before sweeping Functions.
-        vm.gc_advance(0).expect("gc_advance(0) at exact boundary");
-        assert!(
-            vm.heap.tables.reclaim_work(false).is_none(),
-            "arena must shrink when work == payable_work(0)"
-        );
-        hit = true;
-        break;
-    }
-    assert!(
-        hit,
-        "expected one extra_live in 0..4 to align work mod 4 == 3"
-    );
-}
-
-#[test]
 fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
     let mut lua = fresh_gc_lua();
     lua.set_gc_stress(GcStress::Off);
@@ -3456,113 +3044,6 @@ fn gc_end_sweep_enforces_exact_cap_and_transient_ceiling() {
         run_end_sweep(&mut lua, cap, max_transient + 100, true),
         Err(crate::LuaError::Limit(Limit::Memory))
     ));
-}
-
-#[test]
-fn gc_resumes_fuel_sliced_finalizer_separation_and_commit_in_lifo_order() {
-    // Repeated fuel-sliced resumption inside `gc_end_marking` across SeparateFinalizers,
-    //    CommitFinalizers, RemarkFinalizers, and ClearWeak (step_fuel must exceed peak `push_roots` cost).
-    for step_fuel in [26u64, 27, 30, 40] {
-        let mut lua = fresh_gc_lua();
-        lua.set_gc_stress(GcStress::Off);
-        lua.exec(
-            "setup",
-            br#"
-            fin_log = {}
-            wk = setmetatable({}, { __mode = "k" })
-            wv = setmetatable({}, { __mode = "v" })
-            local base = newproxy(true)
-            -- Make `base`'s metatable hold a table referencing all proxies (like lua-5.1-tests/gc.lua:213)
-            -- so premature rooting mid-separation would incorrectly prevent earlier proxies from finalizing!
-            local all = {}
-            getmetatable(base).all = all
-            getmetatable(base).__gc = function(o)
-                local id = wk[o]
-                assert(id ~= nil, "wk[o] missing for finalized userdata")
-                assert(wv[id] == nil, "wv[id] must be cleared before __gc")
-                fin_log[#fin_log + 1] = id
-            end
-            for i = 1, 60 do
-                local p = newproxy(base)
-                wk[p] = i
-                wv[i] = p
-                all[p] = i
-                -- Interleave non-finalizable proxies too.
-                local _ = newproxy(false)
-            end
-            wk[base] = 0
-            wv[0] = base
-            all[base] = 0
-            all, base = nil
-            "#,
-        )
-        .expect("setup");
-
-        // Start a collection and advance with tiny fuel slices so `gc_end_marking` pauses repeatedly
-        // across Mark, SeparateFinalizers, CommitFinalizers, RemarkFinalizers, and ClearWeak.
-        let vm = lua.vm();
-        vm.heap.fuel.left = 10_000;
-        vm.gc_start().expect("gc_start");
-        let mut saw_separate = false;
-        let mut saw_commit = false;
-        let mut saw_remark_or_clear = false;
-        let mut ticks = 0usize;
-        while vm.heap.phase != Phase::Idle {
-            ticks += 1;
-            assert!(ticks < 20_000, "step_fuel={step_fuel} stalled");
-            vm.heap.fuel.left = step_fuel;
-            match vm.gc_advance(usize::MAX) {
-                Ok(()) => {}
-                Err(crate::LuaError::Limit(Limit::FuelPerCall)) => match vm.gc_atomic_stage {
-                    super::AtomicStage::SeparateFinalizers { .. } => saw_separate = true,
-                    super::AtomicStage::CommitFinalizers { .. } => saw_commit = true,
-                    super::AtomicStage::RemarkFinalizers { .. } | super::AtomicStage::ClearWeak => {
-                        saw_remark_or_clear = true;
-                    }
-                    super::AtomicStage::Mark => {}
-                },
-                Err(other) => panic!("unexpected error: {other:?}"),
-            }
-        }
-        assert!(
-            step_fuel > 27 || saw_separate,
-            "step_fuel={step_fuel} should pause inside SeparateFinalizers"
-        );
-        assert!(
-            step_fuel > 26 || saw_commit,
-            "step_fuel={step_fuel} should pause inside CommitFinalizers"
-        );
-        assert!(
-            step_fuel > 27 || saw_remark_or_clear,
-            "step_fuel={step_fuel} should pause inside RemarkFinalizers/ClearWeak"
-        );
-        assert_eq!(vm.heap.finalizers.len(), 61, "all 61 proxies separated");
-
-        // Now run the pending finalizers and verify exact LIFO order [60, 59, ..., 1, 0].
-        lua.run_finalizers().expect("run_finalizers");
-        assert_eq!(lua.vm().heap.finalizers.len(), 0);
-        assert_eq!(lua.vm().heap.finalizers.bytes(), 0);
-        assert_eq!(lua.vm().heap.staged_finalizers.bytes(), 0);
-
-        let out = lua
-            .exec("check", b"return table.concat(fin_log, ',')")
-            .expect("check");
-        let expected: String = (0..=60)
-            .rev()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        assert_eq!(
-            lua.bytes(out[0]),
-            Some(expected.as_bytes()),
-            "step_fuel={step_fuel}"
-        );
-
-        // Next collect clears wk entries completely.
-        lua.collect().expect("second collect");
-        let empty = lua.exec("wk_empty", b"return next(wk) == nil").expect("wk");
-        assert_eq!(empty, vec![Value::Boolean(true)]);
-    }
 }
 
 #[test]
@@ -3747,158 +3228,6 @@ fn close_finalizers_flushes_incremental_sweep_between_passes_without_uaf() {
     assert_eq!(lua.vm().heap.phase, Phase::Idle);
 }
 
-fn pause_gc_marking(lua: &mut Lua, stop: impl Fn(super::AtomicStage) -> bool) -> bool {
-    let vm = lua.vm();
-    vm.heap.fuel.left = 10_000;
-    vm.gc_start().expect("gc_start");
-    for _ in 0..20_000 {
-        if vm.heap.phase != Phase::Marking {
-            break;
-        }
-        vm.heap.fuel.left = 26;
-        match vm.gc_advance(usize::MAX) {
-            Ok(()) => {}
-            Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
-                if stop(vm.gc_atomic_stage) {
-                    return true;
-                }
-            }
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-    }
-    false
-}
-
-#[test]
-fn attaching_gc_metamethod_while_paused_mid_atomic_stage_does_not_drop_finalizers() {
-    for target_stage in ["separate", "commit", "clear_weak"] {
-        let mut lua = fresh_gc_lua();
-        lua.set_gc_stress(GcStress::Off);
-        lua.exec(
-            "setup",
-            br#"
-            fin_count = 0
-            black_fn = function() fin_count = fin_count + 1 end
-            local seed = newproxy(true)
-            late_mt = getmetatable(seed)
-            -- Dead proxies with no `__gc` yet on `late_mt`, interleaved with active finalizers
-            -- and weak tables so SeparateFinalizers and ClearWeak both have work to pause on.
-            wk = setmetatable({}, { __mode = "k" })
-            wv = setmetatable({}, { __mode = "v" })
-            for i = 1, 120 do
-                local t = { i }
-                wk[t] = i
-                wv[i] = t
-            end
-            for i = 1, 40 do
-                local _ = newproxy(seed)
-            end
-            seed = nil
-            local active = newproxy(true)
-            getmetatable(active).__gc = function() end
-            for i = 1, 60 do
-                local _ = newproxy(active)
-            end
-            active = nil
-            "#,
-        )
-        .expect("setup");
-
-        let late_mt = match lua.global("late_mt").expect("late_mt") {
-            Value::Table(t) => t,
-            other => panic!("expected table, got {other:?}"),
-        };
-        let black_fn = lua.global("black_fn").expect("black_fn");
-        let gc_key = lua.string(b"__gc").expect("gc_key");
-
-        let paused = pause_gc_marking(&mut lua, |stage| match target_stage {
-            "separate" => matches!(stage, super::AtomicStage::SeparateFinalizers { .. }),
-            "commit" => matches!(stage, super::AtomicStage::CommitFinalizers { .. }),
-            "clear_weak" => stage == super::AtomicStage::ClearWeak,
-            _ => unreachable!(),
-        });
-        assert!(paused, "failed to pause inside {target_stage}");
-
-        // Attach an already-Black function to `late_mt.__gc` WITHOUT pushing any new roots or
-        // graying any White object.
-        lua.raw_set_unmetered(late_mt, gc_key, black_fn)
-            .expect("attach __gc");
-
-        // Finish marking + sweeping and run pending finalizers.
-        {
-            let vm = lua.vm();
-            vm.heap.fuel.left = 100_000;
-            vm.gc_complete().expect("gc_complete");
-        }
-        lua.run_finalizers().expect("run_finalizers");
-
-        let count = lua.exec("check", b"return fin_count").expect("check");
-        assert_eq!(
-            count,
-            vec![Value::Number(41.0)],
-            "all 41 dead proxies (seed + 40) sharing late_mt must finalize after attaching __gc mid-{target_stage}"
-        );
-    }
-}
-
-#[test]
-fn gc_commit_respects_userdata_metatable_attachment_and_metamethod_removal() {
-    for attach in [true, false] {
-        let mut lua = fresh_gc_lua();
-        let targets = lua
-            .exec(
-                "setup",
-                br#"
-                late_count = 0
-                late_meta = { __gc = function() late_count = late_count + 1 end }
-                late_keys = setmetatable({}, { __mode = "k" })
-                local target = newproxy(false)
-                late_keys[target] = true
-                local active = newproxy(true)
-                getmetatable(active).__gc = function() end
-                for i = 1, 60 do local _ = newproxy(active) end
-                return target
-                "#,
-            )
-            .expect("setup");
-        let target = targets[0];
-        let Value::Table(meta) = lua.global("late_meta").expect("metatable") else {
-            panic!("expected a table");
-        };
-        let key = lua.string(b"__gc").expect("key");
-        if !attach {
-            lua.vm()
-                .set_value_metatable(target, Some(meta))
-                .expect("make the target initially finalizable");
-        }
-        assert!(pause_gc_marking(&mut lua, |stage| matches!(
-            stage,
-            super::AtomicStage::CommitFinalizers { .. }
-        )));
-        let vm = lua.vm();
-        vm.heap.fuel.left = 100_000;
-        if attach {
-            vm.set_value_metatable(target, Some(meta))
-                .expect("attach the already marked metatable to the target");
-        } else {
-            vm.raw_set(meta, key, Value::Nil)
-                .expect("remove the staged target's metamethod");
-        }
-        vm.gc_complete().expect("finish collection");
-        lua.run_finalizers().expect("run finalizers");
-        let result = lua
-            .exec("check", b"return late_count, next(late_keys) == nil")
-            .expect("check finalizer and weak key");
-        assert_eq!(
-            result,
-            [
-                Value::Number(if attach { 1.0 } else { 0.0 }),
-                Value::Boolean(!attach)
-            ]
-        );
-    }
-}
-
 #[test]
 fn gc_skips_separate_finalizers_when_no_gc_metamethod_exists_and_handles_late_attachment() {
     let mut lua = fresh_gc_lua();
@@ -3923,23 +3252,17 @@ fn gc_skips_separate_finalizers_when_no_gc_metamethod_exists_and_handles_late_at
         "has_any_gc must stay false until a non-nil __gc field is written"
     );
 
-    // Complete a metered collection and verify `SeparateFinalizers` was skipped (zero extra fuel).
-    let fuel_without_gc = {
+    // Complete a collection while `has_any_gc` is false: no finalizer separation runs.
+    {
         let vm = lua.vm();
         vm.heap.fuel.left = 100_000;
         vm.gc_start().expect("gc_start");
         while vm.heap.phase != Phase::Idle {
-            assert!(
-                !matches!(
-                    vm.gc_atomic_stage,
-                    super::AtomicStage::SeparateFinalizers { .. }
-                ),
-                "SeparateFinalizers must be skipped when has_any_gc is false"
-            );
             vm.gc_advance(usize::MAX).expect("gc_advance");
         }
-        100_000 - vm.heap.fuel.left
-    };
+        assert!(vm.heap.finalizers.is_empty());
+        assert!(!vm.heap.has_any_gc);
+    }
 
     // 2. Late-attach `late_mt.__gc` after those 500 userdata were already created: `has_any_gc`
     //    flips to true and dropping `live_proxies` finalizes all 500 in reverse creation order.
@@ -3953,22 +3276,16 @@ fn gc_skips_separate_finalizers_when_no_gc_metamethod_exists_and_handles_late_at
     .expect("attach_late");
     assert!(lua.vm().heap.has_any_gc);
 
-    let fuel_with_gc = {
+    {
         let vm = lua.vm();
         vm.heap.fuel.left = 100_000;
         vm.gc_start().expect("gc_start");
         vm.gc_complete().expect("gc_complete");
-        100_000 - vm.heap.fuel.left
-    };
-    // Walking 500 live userdata in `SeparateFinalizers` costs 500/4 = 125 collector fuel units.
-    assert!(
-        fuel_with_gc >= fuel_without_gc + 100,
-        "fast path must save SeparateFinalizers walk fuel (without={fuel_without_gc}, with={fuel_with_gc})"
-    );
-    assert!(
-        fuel_with_gc <= fuel_without_gc + 160,
-        "marking live userdata must not stage them for a second pass (without={fuel_without_gc}, with={fuel_with_gc})"
-    );
+        assert!(
+            vm.heap.finalizers.is_empty(),
+            "live proxies must not be queued for finalization"
+        );
+    }
 
     lua.exec("drop_all", b"live_proxies = nil; collectgarbage()")
         .expect("drop_all");
@@ -4258,7 +3575,7 @@ fn table_append_migration_barriers_black_partial_and_mode_flipped_weak_tables() 
                 ..
             }) if *id == w_partial
         ));
-        let done = vm.trace_gray(100).expect("partial array trace");
+        let done = vm.trace_gray(100);
         assert!(!done);
         assert!(matches!(
             &vm.heap.partial,
@@ -4340,25 +3657,22 @@ fn trace_proto_is_incremental_across_small_fuel_budgets() {
             "trace(Function) must stage Partial::Proto for large proto"
         );
 
-        vm.heap.fuel.left = 10;
-        let res = vm.trace_gray(usize::MAX);
         assert!(
-            matches!(res, Err(crate::LuaError::Limit(Limit::FuelPerCall))),
-            "expected FuelPerCall, got {res:?}"
+            !vm.trace_gray(40),
+            "a small budget ends before the constants do"
         );
         assert!(
             matches!(
                 &vm.heap.partial,
                 Some(Partial::Proto { const_idx, .. }) if *const_idx > 0 && *const_idx < 200
             ),
-            "trace_proto must pause incrementally via Partial::Proto on 10-fuel budget instead of walking all 4,000 constants"
+            "trace_proto must pause incrementally via Partial::Proto on small work budget instead of walking all 4,000 constants"
         );
 
-        // Resume in small 20-fuel steps until Partial::Proto completes, then finish GC cleanly.
+        // Resume in small 80-unit steps until Partial::Proto completes, then finish GC cleanly.
         let mut steps = 0usize;
         while matches!(&vm.heap.partial, Some(Partial::Proto { .. })) {
-            vm.heap.fuel.left = 20;
-            let _ = vm.trace_gray(usize::MAX);
+            let _ = vm.trace_gray(80);
             steps += 1;
             assert!(steps < 500, "incremental Partial::Proto must make progress");
         }
@@ -4376,188 +3690,6 @@ fn trace_proto_is_incremental_across_small_fuel_budgets() {
     assert_eq!(lua.bytes(check[1]), Some(b"k_3999".as_slice()));
     assert_eq!(lua.bytes(check[2]), Some(b"child_0".as_slice()));
     assert_eq!(lua.bytes(check[3]), Some(b"child_39".as_slice()));
-}
-
-#[test]
-fn commit_finalizers_interrupted_mid_batch_preserves_older_finalizer() {
-    let mut lua = fresh_gc_lua();
-    lua.exec(
-        "setup",
-        b"
-        fin_log = {}
-        weak_poke = setmetatable({}, { __mode = 'v' })
-        local u_old = newproxy(true)
-        getmetatable(u_old).__gc = function()
-            fin_log[#fin_log + 1] = 'u_old'
-        end
-        local filler_mt = { __gc = function() end }
-        local base_filler = newproxy(true)
-        getmetatable(base_filler).__gc = filler_mt.__gc
-        for i = 1, 200 do
-            local _ = newproxy(base_filler)
-        end
-        base_filler = nil
-        local u_new = newproxy(true)
-        local mt_new = getmetatable(u_new)
-        mt_new.keep_old = u_old
-        mt_new.__gc = function()
-            fin_log[#fin_log + 1] = 'u_new'
-        end
-        u_old = nil
-        u_new = nil
-        ",
-    )
-    .expect("setup");
-
-    let weak_poke = match lua.global("weak_poke").unwrap() {
-        Value::Table(t) => t,
-        other => panic!("expected table, got {other:?}"),
-    };
-
-    let paused = {
-        let vm = lua.vm();
-        vm.heap.fuel.left = 100_000;
-        vm.gc_start().expect("gc_start");
-        let mut hit = false;
-        for _ in 0..50_000 {
-            if vm.heap.phase != Phase::Marking {
-                break;
-            }
-            vm.heap.fuel.left = 26;
-            match vm.gc_advance(usize::MAX) {
-                Ok(()) => {}
-                Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
-                    if matches!(
-                        vm.gc_atomic_stage,
-                        super::AtomicStage::CommitFinalizers { next, .. } if next > 0
-                    ) {
-                        hit = true;
-                        break;
-                    }
-                }
-                Err(other) => panic!("unexpected error: {other:?}"),
-            }
-        }
-        hit
-    };
-    assert!(paused, "must pause mid-CommitFinalizers with next > 0");
-
-    // Mutate a weak table during the pause so `gc_end_marking` sees `weak_dirty` and restarts Mark.
-    lua.raw_set_unmetered(weak_poke, Value::Number(1.0), Value::Number(42.0))
-        .expect("poke weak table");
-
-    {
-        let vm = lua.vm();
-        vm.heap.fuel.left = 500_000;
-        vm.gc_complete().expect("gc_complete");
-    }
-    lua.run_finalizers().expect("run_finalizers");
-
-    let out = lua
-        .exec("check", b"return table.concat(fin_log, ',')")
-        .expect("check");
-    assert_eq!(
-        lua.bytes(out[0]),
-        Some(b"u_new,u_old".as_slice()),
-        "older finalizer must not be dropped when CommitFinalizers is interrupted mid-batch"
-    );
-}
-
-#[test]
-fn clear_weak_interrupted_mid_batch_does_not_expose_torn_snapshot() {
-    let mut lua = fresh_gc_lua();
-    lua.exec(
-        "setup",
-        b"
-        w1 = setmetatable({}, { __mode = 'v' })
-        w2 = setmetatable({}, { __mode = 'v' })
-        do
-            local x = { tag = 'shared_target' }
-            w1[1] = x
-            for i = 2, 120 do
-                w1[i] = { i }
-            end
-            w2[1] = x
-        end
-        ",
-    )
-    .expect("setup");
-
-    let w1 = match lua.global("w1").unwrap() {
-        Value::Table(t) => t,
-        other => panic!("expected table, got {other:?}"),
-    };
-    let w2 = match lua.global("w2").unwrap() {
-        Value::Table(t) => t,
-        other => panic!("expected table, got {other:?}"),
-    };
-
-    let paused = {
-        let vm = lua.vm();
-        vm.heap.fuel.left = 100_000;
-        vm.gc_start().expect("gc_start");
-        let mut hit = false;
-        for _ in 0..50_000 {
-            if vm.heap.phase != Phase::Marking {
-                break;
-            }
-            vm.heap.fuel.left = 10;
-            match vm.gc_advance(usize::MAX) {
-                Ok(()) => {}
-                Err(crate::LuaError::Limit(Limit::FuelPerCall)) => {
-                    if vm.gc_atomic_stage == super::AtomicStage::ClearWeak
-                        && vm
-                            .gc_weak_clear
-                            .is_some_and(|c| c.list > 1 || c.table_index > 0 || c.slot_index > 1)
-                    {
-                        hit = true;
-                        break;
-                    }
-                }
-                Err(other) => panic!("unexpected error: {other:?}"),
-            }
-        }
-        hit
-    };
-    assert!(paused, "must pause mid-ClearWeak after scanning w1[1]");
-
-    // Mid-GC snapshot must never be torn: w1[1] and w2[1] must agree.
-    let mid_w1 = lua
-        .raw_get_unmetered(w1, Value::Number(1.0))
-        .expect("w1[1]");
-    let mid_w2 = lua
-        .raw_get_unmetered(w2, Value::Number(1.0))
-        .expect("w2[1]");
-    assert_eq!(
-        mid_w1, mid_w2,
-        "mid-ClearWeak snapshot must not be torn between w1[1] and w2[1]"
-    );
-    assert!(matches!(mid_w1, Value::Table(_)));
-
-    // Rescuing x mid-ClearWeak must keep x consistently in BOTH w1[1] and w2[1] after GC finishes.
-    lua.set_global("rescued", mid_w2).expect("root rescued");
-    {
-        let vm = lua.vm();
-        vm.heap.fuel.left = 500_000;
-        vm.gc_complete().expect("gc_complete");
-    }
-    let after = lua
-        .exec(
-            "check",
-            b"return rescued.tag, w1[1] == rescued, w2[1] == rescued",
-        )
-        .expect("check");
-    assert_eq!(lua.bytes(after[0]), Some(b"shared_target".as_slice()));
-    assert_eq!(
-        after[1],
-        Value::Boolean(true),
-        "w1[1] must keep rescued target"
-    );
-    assert_eq!(
-        after[2],
-        Value::Boolean(true),
-        "w2[1] must keep rescued target"
-    );
 }
 
 #[test]
@@ -4699,14 +3831,14 @@ fn paused_proto_parent_stack_is_counted_until_tracing_finishes() {
     vm.trace(SlotVal::function(f.to_local()));
     vm.heap.count_gray();
     let before = vm.heap.memory;
-    vm.trace_gray(1).unwrap();
+    vm.trace_gray(1);
     let Some(Partial::Proto { parents, .. }) = &vm.heap.partial else {
         panic!("expected paused DFS")
     };
     assert_eq!(parents.len(), 1);
     assert_eq!(vm.heap.memory - before, parents.capacity() * 16);
     while matches!(vm.heap.partial, Some(Partial::Proto { .. })) {
-        vm.trace_gray(1).unwrap();
+        vm.trace_gray(1);
     }
     assert_eq!(vm.heap.memory, before);
 }
@@ -5760,4 +4892,157 @@ fn lua_reentrant_pcall_with_handler_locates_error_and_restores_state() {
         .expect_err("must hit FuelPerCall");
     assert_eq!(err, crate::Error::Limit(Limit::FuelPerCall));
     assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn unaffordable_explicit_collection_leaves_collector_idle_and_heap_untouched() {
+    for option in ["collect", "step"] {
+        let mut lua = fresh_gc_lua();
+        lua.exec(
+            "setup",
+            b"
+            wk = setmetatable({}, { __mode = 'k' })
+            wv = setmetatable({}, { __mode = 'v' })
+            finalized = 0
+            do
+                local k, v = { 1 }, { 2 }
+                wk[k] = 'alive'
+                wv.v = v
+                local p = newproxy(true)
+                getmetatable(p).__gc = function() finalized = finalized + 1 end
+            end
+            local trash = {}
+            for i = 1, 2000 do trash[i] = { i, ('a'):rep(128) .. i } end
+            trash = nil
+            ",
+        )
+        .expect("setup");
+        let code = format!("collectgarbage('{option}')");
+        let func = lua.load("gc_call", code.as_bytes()).expect("load");
+        lua.pin(func).expect("pin");
+
+        let vm = lua.vm();
+        assert_eq!(vm.heap.phase, Phase::Idle);
+        let epoch_before = vm.gc_epoch;
+        let mem_before = vm.heap.total_memory();
+        let needed = luagee_core::fuel::collection(vm.heap.slots(), mem_before);
+        assert!(needed > 50, "heap must need substantial fuel: {needed}");
+
+        // Give strictly less fuel than the collection price (enough to reach collectgarbage, not enough to pay).
+        vm.limits.fuel_per_call = needed / 2;
+        lua.begin_tick();
+        let err = lua.call(func, &[]);
+        assert!(
+            matches!(err, Err(crate::Error::Limit(Limit::FuelPerCall))),
+            "{option}: expected FuelPerCall, got {err:?}"
+        );
+
+        let vm = lua.vm();
+        assert_eq!(
+            vm.heap.phase,
+            Phase::Idle,
+            "{option}: unaffordable collection must leave collector Idle"
+        );
+        assert!(
+            vm.heap.partial.is_none(),
+            "{option}: unaffordable collection must leave no partial trace state"
+        );
+        assert_eq!(
+            vm.gc_epoch, epoch_before,
+            "{option}: unaffordable collection must not start a new GC epoch"
+        );
+        assert!(
+            vm.heap.finalizers.is_empty(),
+            "{option}: unaffordable collection must not stage or queue finalizers"
+        );
+        assert!(
+            vm.heap.total_memory() >= mem_before,
+            "{option}: unaffordable collection must not sweep objects"
+        );
+
+        // Restoring ample fuel confirms weak entries survived and the affordable call collects them.
+        vm.limits.fuel_per_call = AMPLE;
+        lua.begin_tick();
+        let intact = lua
+            .exec("intact", b"return next(wk) ~= nil, wv.v ~= nil, finalized")
+            .expect("intact");
+        assert_eq!(
+            intact,
+            vec![
+                Value::Boolean(true),
+                Value::Boolean(true),
+                Value::Number(0.0)
+            ],
+            "{option}: weak tables and finalizers must remain untouched"
+        );
+        lua.call(func, &[]).expect("affordable collection");
+        let after = lua
+            .exec("after", b"return next(wk) == nil, wv.v == nil, finalized")
+            .expect("after");
+        assert_eq!(
+            after,
+            vec![
+                Value::Boolean(true),
+                Value::Boolean(true),
+                Value::Number(1.0)
+            ],
+            "{option}: affordable collection must complete cleanly"
+        );
+    }
+}
+
+#[test]
+fn scrubbed_weak_table_does_not_change_pairs_order_after_collection() {
+    let run = |mode: &str, collect: bool| -> Vec<u8> {
+        let mut lua = Lua::new(
+            Limits::DEFAULT
+                .with_fuel_per_call(1 << 24)
+                .with_fuel_per_tick(1 << 24),
+            Keys {
+                hash: [193, 271],
+                random: 0,
+            },
+        )
+        .expect("lua");
+        lua.set_gc_stress(GcStress::Off);
+        let script = format!(
+            "
+            local t = setmetatable({{}}, {{ __mode = '{mode}' }})
+            do
+                for i = 1, 200 do
+                    local k = {{ i }}
+                    local v = {{ -i }}
+                    t[k] = v
+                    if '{mode}' == 'v' then t[k] = nil end
+                end
+            end
+            {}
+            t.a = 1; t.b = 2; t.c = 3; t.d = 4; t.e = 5
+            t.a = nil
+            for i = 1, 16 do t['k' .. i] = i end
+            t.a = 99
+            local out = {{}}
+            for k in pairs(t) do
+                if type(k) == 'string' then out[#out + 1] = k end
+            end
+            return table.concat(out, ',')
+            ",
+            if collect {
+                "collectgarbage('collect') collectgarbage('collect')"
+            } else {
+                ""
+            }
+        );
+        let res = lua.exec("order", script.as_bytes()).expect("order");
+        lua.bytes(res[0]).expect("string").to_vec()
+    };
+
+    for mode in ["k", "v", "kv"] {
+        let without_gc = run(mode, false);
+        let with_gc = run(mode, true);
+        assert_eq!(
+            with_gc, without_gc,
+            "mode={mode}: collection changed pairs() order of string keys inserted after dead object keys"
+        );
+    }
 }

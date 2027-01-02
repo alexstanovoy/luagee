@@ -13,10 +13,6 @@ use super::{Cold, Func, GLOBALS, Tm, User, UserData, Vm};
 /// The least allocation between two collections, in bytes.
 pub(super) const FLOOR: isize = 1 << 20;
 
-/// So many objects are swept, and so many bytes marked, for one unit of fuel.
-const OBJECTS: usize = 4;
-const LIVE_BYTES: usize = 256;
-
 /// Two collections in a row mark with one of these bits each; a free place has both. It counts as seen, so a reference
 /// to it that is out of date leads nowhere.
 pub(super) const FREE: u8 = 1 | 2;
@@ -646,13 +642,13 @@ impl Vm {
     }
 
     /// What a collection costs in fuel: it looks at the values in use, and at every object, dead ones too.
-    pub(super) fn collection_work(&self) -> usize {
+    pub(super) fn collection_work(&self) -> u64 {
         let objects = self.tables.len()
             + self.funcs.len()
             + self.strs.len()
             + self.cells.len()
             + self.x.users.len();
-        objects / OBJECTS + usize::try_from(self.memory()).unwrap_or(0) / LIVE_BYTES
+        luagee_core::fuel::collection(objects, usize::try_from(self.memory()).unwrap_or(0))
     }
 
     /// The bytes in use, as `collectgarbage("count")` reports them.

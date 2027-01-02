@@ -2,20 +2,20 @@
 //!
 //! Marking traces a few gray values at each of the collector's points (between two instructions), behind a write
 //! barrier; then the roots are traced once more and the sweep frees what is unmarked, a few slots at each point.
-//! Every step pays fuel as it goes and stops when the fuel is gone, so the collector's work never outruns the
-//! call's fuel; the next point goes on from there. Memory is recounted from what the sweep kept, plus what was
-//! charged in already-swept arenas/slots while it ran.
+//! The interpreter's own collections cost no fuel. One that a script asks for is paid whole before it begins
+//! ([`Vm::collect_explicit`]), so no collection ever stops half way for want of fuel. Memory is recounted from what the
+//! sweep kept, plus what was charged in already-swept arenas/slots while it ran.
 
 use std::sync::atomic::Ordering;
 
 use crate::Limit;
-use crate::heap::{Function, Heap, Partial, Phase, StagedWeakClear};
+use crate::heap::{Function, Partial, Phase};
 use crate::table::{Table, WeakMode};
 use crate::value::{LocalHandle, SLOT_BYTES, SlotKind, SlotVal};
 
 use super::{
-    CONT_BYTES, CallSite, Continuation, FRAME_BYTES, Frame, GC_OBJECTS_PER_FUEL, GcStress,
-    LuaError, THREAD_BYTES, Vm, YIELD_BOUNDARY_ERROR,
+    CONT_BYTES, CallSite, Continuation, FRAME_BYTES, GcStress, LuaError, THREAD_BYTES, Vm,
+    YIELD_BOUNDARY_ERROR,
 };
 
 macro_rules! match_arena {
@@ -74,38 +74,6 @@ impl SweepArena {
             SweepArena::Threads | SweepArena::Done => SweepArena::Done,
         }
     }
-}
-
-/// Resumable stage inside `gc_end_marking`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AtomicStage {
-    /// Root re-scan, gray drain, weak-mode reconciliation, and pre-finalizer ephemeron convergence.
-    Mark,
-    /// Walking `Heap::udata_head` in reverse creation order to stage dead userdata with `__gc`.
-    SeparateFinalizers { cursor: Option<u32> },
-    /// Committing `Heap::staged_finalizers[next..]` in fuel-bounded slices before remarking.
-    CommitFinalizers { next: usize },
-    /// Graying newly committed finalizers from `gray_next..`, tracing their metatables/envs, and re-converging ephemerons.
-    RemarkFinalizers { gray_next: usize },
-    /// Staging dead weak entries before atomically applying them on transition to `Phase::Sweeping`.
-    ClearWeak,
-}
-
-/// Resumable cursor for ephemeron convergence inside `gc_end_marking`.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct EphemeronCursor {
-    pub(super) weak_index: usize,
-    pub(super) entry_index: usize,
-}
-
-/// Resumable cursor for weak-table clearing and strong-tombstone scrubbing inside `gc_end_marking`.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct WeakClearCursor {
-    /// 0 = `weak.keys`, 1 = `weak.values`, 2 = `weak.all`, 3 = `weak.tombstones`.
-    pub(super) list: u8,
-    pub(super) table_index: usize,
-    pub(super) in_entries: bool,
-    pub(super) slot_index: usize,
 }
 
 /// Platform-independent charge for an Arc and a child index kept by incremental prototype tracing.
@@ -192,19 +160,13 @@ impl Vm {
             // the current finalizer with other queued finalizers (keeping execution order identical across stress modes).
             // Test-only `GcStress::Full` forces a whole collection at every instruction and meters that synthetic
             // O(N^2) work so fuzzing/tests stay bounded under `fuel_per_call`; automatic `Off`/`Incremental` GC is zero-fuel.
-            let meter_stress = self.gc_stress == GcStress::Full;
-            if self.finalizer_depth > 0 && !self.gc_requested {
-                return if meter_stress {
-                    self.collect_without_finalizers_explicit()
-                } else {
-                    self.collect_without_finalizers()
-                };
+            if self.gc_stress == GcStress::Full {
+                self.pay_for_collection()?;
             }
-            return if meter_stress {
-                self.collect_explicit()
-            } else {
-                self.collect()
-            };
+            if self.finalizer_depth > 0 && !self.gc_requested {
+                return self.collect_without_finalizers();
+            }
+            return self.collect();
         }
         self.drain_idle_finalizers()?;
         let was_idle = self.heap.phase == Phase::Idle;
@@ -312,68 +274,52 @@ impl Vm {
     }
 
     /// Reclaims empty arena pages, oversized free-list capacity, and string-intern slack after an OOM allocation
-    /// miss (without repeating mark/sweep), returning `Ok(true)` if any bytes were reclaimed.
+    /// miss (without repeating mark/sweep), returning `true` if any bytes were reclaimed.
     ///
     /// Never runs while a GC cycle is open (`phase != Phase::Idle`), because dropping arena pages or shrinking the
     /// intern table mid-cycle would desynchronize `unswept_slots` and swept recount state.
     #[cold]
     #[inline(never)]
-    pub(crate) fn reclaim_slack_for_oom(&mut self) -> Result<bool, LuaError> {
+    pub(crate) fn reclaim_slack_for_oom(&mut self) -> bool {
         if self.heap.phase != Phase::Idle
             || !self.can_oom_recover()
             || self.reclaimable_cap_bytes() == 0
         {
-            return Ok(false);
+            return false;
         }
-        let mut walked = 0usize;
-        let max_call_work = self
-            .limits
-            .fuel_per_call
-            .min(self.limits.fuel_per_tick)
-            .saturating_mul(GC_OBJECTS_PER_FUEL as u64);
-        let mut reclaimed = false;
+        let freed = self.shrink_intern_for_cap();
+        self.heap.memory = self.heap.memory.saturating_sub(freed);
+        self.reclaim_pages(true) || freed > 0
+    }
 
+    /// Shrinks the string index as far as the strings in it allow; the bytes it gave back.
+    fn shrink_intern_for_cap(&mut self) -> usize {
+        let before = self.heap.intern_size();
         if self.heap.cap_intern_reclaim_bytes() > 0 {
-            let size = self.heap.intern_size();
-            if size <= self.payable_work(walked) {
-                let before = self.heap.intern_size() * crate::heap::INTERN_ENTRY;
-                self.pay_work(&mut walked, size);
-                crate::work::visit(crate::work::Work::Collector, size);
-                self.heap.shrink_intern_for_cap();
-                let delta =
-                    before.saturating_sub(self.heap.intern_size() * crate::heap::INTERN_ENTRY);
-                self.heap.memory = self.heap.memory.saturating_sub(delta);
-                reclaimed = true;
-            } else if (size as u64) <= max_call_work {
-                return Err(self.out_of_fuel());
-            }
+            crate::work::visit(crate::work::Work::Collector, before);
+            self.heap.shrink_intern_for_cap();
         }
+        (before - self.heap.intern_size()) * crate::heap::INTERN_ENTRY
+    }
 
-        macro_rules! reclaim_arena {
-            ($arena:expr) => {
-                if let Some(work) = $arena.reclaim_work(true) {
-                    if work <= self.payable_work(walked) {
-                        self.pay_work(&mut walked, work);
-                        crate::work::visit(crate::work::Work::Collector, work);
-                        $arena.reclaim_empty_pages(true);
-                        self.heap.refresh_arena_slack();
-                        self.heap.refresh_hot_arena_mode();
-                        reclaimed = true;
-                    } else if (work as u64) <= max_call_work {
-                        return Err(self.out_of_fuel());
-                    }
+    /// Drops the empty pages of every arena; whether there were any.
+    fn reclaim_pages(&mut self, aggressive: bool) -> bool {
+        let mut reclaimed = false;
+        macro_rules! reclaim {
+            ($($arena:ident),*) => {$(
+                if let Some(work) = self.heap.$arena.reclaim_work(aggressive) {
+                    crate::work::visit(crate::work::Work::Collector, work);
+                    self.heap.$arena.reclaim_empty_pages(aggressive);
+                    reclaimed = true;
                 }
-            };
+            )*};
         }
-
-        reclaim_arena!(self.heap.tables);
-        reclaim_arena!(self.heap.strings);
-        reclaim_arena!(self.heap.functions);
-        reclaim_arena!(self.heap.cells);
-        reclaim_arena!(self.heap.userdata);
-        reclaim_arena!(self.heap.threads);
-
-        Ok(reclaimed)
+        reclaim!(tables, strings, functions, cells, userdata, threads);
+        if reclaimed {
+            self.heap.refresh_arena_slack();
+            self.heap.refresh_hot_arena_mode();
+        }
+        reclaimed
     }
 
     /// Retries a non-mutating Lua allocation after an emergency collection (and empty-page/slack reclaim if needed)
@@ -432,6 +378,8 @@ impl Vm {
         if !self.gc_force_oom_counter.is_multiple_of(stride) {
             return Ok(());
         }
+        // So that a program that collects at every allocation still ends.
+        self.pay_for_collection()?;
         let mut guard = self.oom_root_guard(roots);
         guard.run_in_oom_retry(|vm| vm.collect_without_finalizers_inner(false, false))
     }
@@ -458,7 +406,7 @@ impl Vm {
                         }
                     }
                 }
-                1 => return self.reclaim_slack_for_oom(),
+                1 => return Ok(self.reclaim_slack_for_oom()),
                 _ => return Ok(false),
             }
         }
@@ -519,19 +467,16 @@ impl Vm {
         self.run_finalizers()
     }
 
-    /// Explicit script-requested collection (`collectgarbage("collect"|"step")`) and test-only `GcStress::Full`:
-    /// meters collector mark/sweep work in fuel while keeping automatic `Off`/`Incremental` GC zero-fuel.
-    pub(crate) fn collect_without_finalizers_explicit(&mut self) -> Result<(), LuaError> {
-        let prev = self.gc_charge_fuel;
-        self.gc_charge_fuel = true;
-        let res = self.collect_without_finalizers();
-        self.gc_charge_fuel = prev;
-        res
+    /// A collection that a script asks for (`collectgarbage("collect")`, `"step"`): no allocation paid for it.
+    pub(crate) fn collect_explicit(&mut self) -> Result<(), LuaError> {
+        self.pay_for_collection()?;
+        self.collect()
     }
 
-    pub(crate) fn collect_explicit(&mut self) -> Result<(), LuaError> {
-        self.collect_without_finalizers_explicit()?;
-        self.run_finalizers()
+    /// Pays before a whole collection for all that it looks at: every slot, and the values in the memory in use.
+    fn pay_for_collection(&mut self) -> Result<(), LuaError> {
+        let price = luagee_core::fuel::collection(self.heap.slots(), self.heap.total_memory());
+        self.charge_fuel(price)
     }
 
     /// Runs the collection under way to its end.
@@ -556,26 +501,18 @@ impl Vm {
         match self.heap.phase {
             Phase::Idle => Ok(()),
             Phase::Marking => {
-                // During `CommitFinalizers`, committed finalizers sit in `heap.gray` waiting for the entire
-                // staged batch to finish committing before `RemarkFinalizers` traces their metatables.
-                if matches!(self.gc_atomic_stage, AtomicStage::CommitFinalizers { .. })
-                    || self.trace_gray(budget)?
-                {
-                    self.gc_end_marking()
-                } else {
-                    Ok(())
+                if self.trace_gray(budget) {
+                    self.gc_end_marking();
                 }
+                Ok(())
             }
             Phase::Sweeping => self.gc_sweep(budget),
         }
     }
 
     /// Every root, in one place: the running coroutine's stack and frames, what the host pinned, the registry. A
-    /// suspended coroutine is not a root; it is reached through whatever holds it. Looking at the roots is work in
-    /// their number, nil registers too: paid first, and only what can hold other values is grayed.
-    /// Returns `true` iff at least one non-string object transitioned `White -> Gray`.
-    fn push_roots(&mut self) -> Result<bool, LuaError> {
-        let fixed = self.names.all().map(SlotVal::string);
+    /// suspended coroutine is not a root; it is reached through whatever holds it.
+    fn push_roots(&mut self) {
         let registry = [
             Some(SlotVal::table(self.globals)),
             Some(SlotVal::table(self.loaded)),
@@ -583,74 +520,40 @@ impl Vm {
             Some(SlotVal::thread(self.main)),
             Some(SlotVal::thread(self.current)),
         ];
-        let root_finalizers_len = self.gc_commit_base.unwrap_or(self.heap.finalizers.len());
-        let roots = self.stack.len()
-            + self.pinned.len()
-            + self.temp_roots.len()
-            + usize::from(self.oom_roots_len)
-            + self.oom_root_vec.len()
-            + self.root_slots.len()
-            + root_finalizers_len
-            + 2 * self.frames.len()
-            + self.conts.iter().map(Continuation::gc_work).sum::<usize>()
-            + fixed.len()
-            + registry.len();
-        self.charge_gc_fuel(roots.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
-        crate::work::visit(crate::work::Work::Collector, roots);
-        let mut marked_any = false;
-        for &value in &self.oom_roots[..usize::from(self.oom_roots_len)] {
-            marked_any |= self.heap.gray_value(value);
-        }
-        for &value in &self.oom_root_vec {
-            marked_any |= self.heap.gray_value(value);
-        }
-        for &value in &self.stack {
-            marked_any |= self.heap.gray_value(value);
-        }
-        for &value in &self.pinned {
-            marked_any |= self.heap.gray_value(value);
-        }
-        for &value in &self.temp_roots {
-            marked_any |= self.heap.gray_value(value);
+        let heap = &mut self.heap;
+        let held = (self.oom_roots[..usize::from(self.oom_roots_len)].iter())
+            .chain(&self.oom_root_vec)
+            .chain(&self.stack)
+            .chain(&self.pinned)
+            .chain(&self.temp_roots)
+            .copied()
+            .chain(registry.into_iter().flatten())
+            .chain(self.names.all().map(SlotVal::string))
+            .chain(
+                self.frames
+                    .iter()
+                    .map(|frame| SlotVal::function(frame.function)),
+            )
+            .chain(
+                self.conts
+                    .iter()
+                    .flat_map(|cont| cont.gc_roots().into_iter().flatten()),
+            );
+        let mut looked_at = self.root_slots.len();
+        for value in held {
+            looked_at += 1;
+            heap.gray_value(value);
         }
         for value in self.root_slots.values() {
-            marked_any |= self.heap.gray_value(value);
+            heap.gray_value(value);
         }
-        for idx in 0..root_finalizers_len {
-            if let Some(id) = self.heap.finalizers.get(idx) {
-                marked_any |= self.heap.gray_value(SlotVal::userdata(id));
-            }
+        let finalizers = heap.finalizers.len();
+        for at in 0..finalizers {
+            let userdata = heap.finalizers.get(at).expect("within its length");
+            heap.gray_value(SlotVal::userdata(userdata));
         }
-        marked_any |= Self::push_frames(&self.frames, &mut self.heap);
-        marked_any |= Self::push_conts(&self.conts, &mut self.heap);
-        for value in registry.into_iter().flatten() {
-            marked_any |= self.heap.gray_value(value);
-        }
-        for value in fixed {
-            marked_any |= self.heap.gray_value(value);
-        }
-        self.heap.count_gray();
-        Ok(marked_any)
-    }
-
-    /// What a list of frames holds beyond its stack: the functions running.
-    fn push_frames(frames: &[Frame], heap: &mut Heap) -> bool {
-        let mut marked_any = false;
-        for frame in frames {
-            marked_any |= heap.gray_value(SlotVal::function(frame.function));
-        }
-        marked_any
-    }
-
-    /// What a list of suspended/active continuations holds: handlers, tables, keys, comparators, buffers, etc.
-    fn push_conts(conts: &[Continuation], heap: &mut Heap) -> bool {
-        let mut marked_any = false;
-        for cont in conts {
-            for root in cont.gc_roots().into_iter().flatten() {
-                marked_any |= heap.gray_value(root);
-            }
-        }
-        marked_any
+        crate::work::visit(crate::work::Work::Collector, looked_at + finalizers);
+        heap.count_gray();
     }
 
     pub(crate) fn gc_start(&mut self) -> Result<(), LuaError> {
@@ -658,18 +561,11 @@ impl Vm {
         self.gc_epoch += 1;
         self.gc_protos = 0;
         self.gc_threshold = 0;
-        self.gc_atomic_stage = AtomicStage::Mark;
         self.gc_cleared_weak = false;
-        self.reset_ephemerons();
-        self.gc_weak_clear = None;
-        self.gc_commit_base = None;
-        self.heap.staged_finalizers.clear();
-        self.heap.staged_weak_clears.clear();
+        self.heap.ephemerons.clear();
         self.heap.gray.clear();
         self.heap.weak.clear();
-        self.heap.weak_dirty = false;
         self.heap.weak_modes_dirty = false;
-        self.heap.gc_finalizers_dirty = false;
         assert!(
             self.heap.partial.is_none(),
             "a collection ends with no object half traced"
@@ -682,7 +578,8 @@ impl Vm {
         heap.cells.begin_collection();
         heap.userdata.begin_collection();
         heap.threads.begin_collection();
-        self.push_roots().map(|_| ())
+        self.push_roots();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -750,45 +647,32 @@ impl Vm {
         let released = parent_bytes
             + self.heap.gray.bytes()
             + self.heap.weak.bytes()
-            + self.heap.staged_finalizers.bytes()
-            + self.heap.staged_weak_clears.bytes()
             + self.heap.ephemerons.bytes();
         self.heap.gray.clear();
         self.heap.gray.release();
         self.heap.weak.clear();
         self.heap.weak.release();
-        self.heap.staged_finalizers.clear();
-        self.heap.staged_finalizers.release();
-        self.heap.staged_weak_clears.clear();
-        self.heap.staged_weak_clears.release();
         self.heap.ephemerons.clear();
         self.heap.ephemerons.release();
         self.heap.memory = self.heap.memory.saturating_sub(released);
         self.heap.partial = None;
-        self.heap.weak_dirty = false;
         self.heap.weak_modes_dirty = false;
-        self.heap.gc_finalizers_dirty = false;
         self.heap.swept_delta = 0;
         self.heap.swept_refund = 0;
         self.heap.swept_freed_slots = 0;
         self.heap.gc_alloc = 0;
-        self.gc_atomic_stage = AtomicStage::Mark;
         self.gc_cleared_weak = false;
-        self.reset_ephemerons();
-        self.gc_weak_clear = None;
-        self.gc_commit_base = None;
         self.heap.phase = Phase::Idle;
         self.gc_threshold = self.next_runway(self.heap.memory);
     }
 
-    /// Traces gray values until none is left (true) or `budget` work is done (false), paying fuel as it goes: no work
-    /// is done that the fuel left does not pay for, and a large object is traced in pieces across calls.
-    pub(super) fn trace_gray(&mut self, budget: usize) -> Result<bool, LuaError> {
-        let affordable = self.affordable_work();
+    /// Traces gray values until none is left (true) or `budget` work is done (false): a large object is traced in
+    /// pieces across calls.
+    pub(super) fn trace_gray(&mut self, budget: usize) -> bool {
         let mut traced = 0usize;
         let mut small_refs = [SlotVal::NIL; 2 * SMALL_TABLE];
         let done = loop {
-            let room = budget.min(affordable).saturating_sub(traced);
+            let room = budget.saturating_sub(traced);
             if self.heap.partial.is_some() {
                 if room == 0 {
                     break false;
@@ -801,7 +685,7 @@ impl Vm {
                 break true;
             };
             if self.is_traced(value) {
-                // Grayed again, or a value that refers to nothing: what grayed it paid for it.
+                // Grayed again, or a value that refers to nothing.
                 self.heap.gray.pop();
                 continue;
             }
@@ -809,7 +693,7 @@ impl Vm {
                 break false;
             }
             self.heap.gray.pop();
-            let work = match self.trace_small_table(value, room, &mut small_refs) {
+            traced += match self.trace_small_table(value, room, &mut small_refs) {
                 Some(work) => work,
                 None => {
                     let work = self.trace(value);
@@ -817,14 +701,9 @@ impl Vm {
                     work
                 }
             };
-            traced += work;
         };
         self.heap.count_gray();
-        self.charge_gc_fuel((traced / GC_OBJECTS_PER_FUEL) as u64)?;
-        if !done && traced < budget {
-            return Err(self.out_of_fuel());
-        }
-        Ok(done)
+        done
     }
 
     /// Traces a strong table whole when its total work fits within `room` and [`SMALL_TABLE`],
@@ -870,7 +749,7 @@ impl Vm {
                         nrefs += 1;
                     }
                 } else if key.is_string() {
-                    // It keeps its place: see `dead_entry`.
+                    // It keeps its place: see `Heap::clear_dead`.
                     refs[nrefs] = key;
                     nrefs += 1;
                 } else if key.is_gc_object() {
@@ -918,7 +797,7 @@ impl Vm {
                             let mut has_tombstone = false;
                             for index in (from..entries).rev() {
                                 // A removed name keeps its place, another removed key stays alive for nobody: see
-                                // `dead_entry`.
+                                // `Heap::clear_dead`.
                                 let (key, value) = heap.tables.get_gc(id).entry(index);
                                 if !value.is_nil() || key.is_string() {
                                     heap.gray_value(key);
@@ -1085,163 +964,23 @@ impl Vm {
         work.max(1)
     }
 
-    #[inline]
-    fn charge_gc_fuel(&mut self, cost: u64) -> Result<(), LuaError> {
-        if !self.gc_charge_fuel {
-            return Ok(());
-        }
-        self.charge_fuel(cost)
-    }
-
-    /// The collector work the fuel left pays for.
-    fn affordable_work(&self) -> usize {
-        if !self.gc_charge_fuel {
-            return usize::MAX / 8;
-        }
-        self.heap.fuel.affordable(GC_OBJECTS_PER_FUEL)
-    }
-
-    fn out_of_fuel(&mut self) -> LuaError {
-        LuaError::Limit(self.heap.fuel.exhaust())
-    }
-
-    /// The end of marking: re-scans roots, drains gray objects, reconciles weak tables whose `__mode` changed
-    /// mid-marking, converges ephemerons (`__mode = "k"`) to a deterministic fixed point, separates unreachable
-    /// userdata with `__gc` in reverse creation order, remarks everything transitively reachable from them (and
-    /// re-converges ephemerons so weak-keyed side tables remain intact during `__gc`), and atomically clears all
-    /// dead weak entries BEFORE transitioning to `Phase::Sweeping`. Out of fuel on the way, marking stays unfinished
-    /// with resumable stage/cursors and the next point resumes cleanly.
-    fn gc_end_marking(&mut self) -> Result<(), LuaError> {
-        let marked_roots = self.push_roots()?;
-        let pending_gray = !self.heap.gray.is_empty() || self.heap.partial.is_some();
-        let finalizers_dirty = std::mem::take(&mut self.heap.gc_finalizers_dirty);
-        if finalizers_dirty && self.gc_atomic_stage != AtomicStage::Mark {
-            // A table's `__gc` field or a userdata's metatable was attached after separation started:
-            // discard any uncommitted staged list, reset weak/ephemeron cursors, and re-run separation
-            // over remaining unfinalized userdata in `udata_head` before clearing weak tables.
-            self.reset_ephemerons();
-            self.gc_weak_clear = None;
-            self.heap.staged_weak_clears.clear();
-            self.heap.weak_dirty = false;
-            self.heap.staged_finalizers.clear();
-            if matches!(
-                self.gc_atomic_stage,
-                AtomicStage::RemarkFinalizers { .. } | AtomicStage::ClearWeak
-            ) {
-                self.gc_commit_base = None;
+    /// The end of marking, which nothing interrupts: looks at the roots again, traces what is left, finds what weak keys
+    /// keep alive, takes the dead userdata with `__gc` aside (newest first) and marks what they lead to, and only then
+    /// clears weak tables. So a finalizer still finds its object as a weak key, and no longer as a weak value.
+    fn gc_end_marking(&mut self) {
+        self.push_roots();
+        self.mark_reachable();
+        let pending = self.heap.finalizers.len();
+        self.separate_finalizers();
+        if self.heap.finalizers.len() > pending {
+            // Not before all of them are apart: one that another leads to is finalized in its own turn.
+            for at in pending..self.heap.finalizers.len() {
+                let userdata = self.heap.finalizers.get(at).expect("within its length");
+                self.heap.gray_value(SlotVal::userdata(userdata));
             }
-            self.gc_atomic_stage = AtomicStage::Mark;
-        } else if marked_roots || self.heap.weak_dirty {
-            self.reset_ephemerons();
-            self.gc_weak_clear = None;
-            self.heap.staged_weak_clears.clear();
-            self.heap.weak_dirty = false;
-            match self.gc_atomic_stage {
-                AtomicStage::Mark => {}
-                AtomicStage::SeparateFinalizers { .. } | AtomicStage::CommitFinalizers { .. } => {
-                    // Any entries already committed in earlier slices sit ungrayed in `heap.finalizers[base..]`
-                    // (excluded from `push_roots` by `gc_commit_base`); discard uncommitted staged entries and
-                    // re-mark cleanly without tracing `u_new`'s metatable before `u_old` is separated.
-                    self.heap.staged_finalizers.clear();
-                    self.gc_atomic_stage = AtomicStage::Mark;
-                }
-                AtomicStage::RemarkFinalizers { .. } => {}
-                AtomicStage::ClearWeak => {
-                    self.gc_atomic_stage = AtomicStage::RemarkFinalizers {
-                        gray_next: self.heap.finalizers.len(),
-                    };
-                }
-            }
-        } else if pending_gray {
-            // An external write barrier (or interrupted ephemeron `trace_gray`) left gray work pending:
-            // never resume `clear_weak_tables` past earlier weak lists, and drain woken ephemerons once
-            // `trace_gray` finishes.
-            match self.gc_atomic_stage {
-                AtomicStage::Mark => {
-                    self.gc_weak_clear = None;
-                    self.heap.staged_weak_clears.clear();
-                }
-                AtomicStage::SeparateFinalizers { .. } | AtomicStage::CommitFinalizers { .. } => {
-                    self.gc_weak_clear = None;
-                    self.heap.staged_weak_clears.clear();
-                    self.heap.staged_finalizers.clear();
-                    self.reset_ephemerons();
-                    self.gc_atomic_stage = AtomicStage::Mark;
-                }
-                AtomicStage::RemarkFinalizers { .. } => {
-                    self.gc_weak_clear = None;
-                    self.heap.staged_weak_clears.clear();
-                }
-                AtomicStage::ClearWeak => {
-                    self.gc_weak_clear = None;
-                    self.heap.staged_weak_clears.clear();
-                    self.gc_atomic_stage = AtomicStage::RemarkFinalizers {
-                        gray_next: self.heap.finalizers.len(),
-                    };
-                }
-            }
+            self.mark_reachable();
         }
-
-        if self.gc_atomic_stage == AtomicStage::Mark {
-            self.drain_gray_and_reconcile_weak()?;
-            self.converge_ephemerons()?;
-            if self.heap.has_any_gc && self.heap.udata_head.is_some() {
-                self.heap.staged_finalizers.clear();
-                self.gc_atomic_stage = AtomicStage::SeparateFinalizers {
-                    cursor: self.heap.udata_head,
-                };
-            } else if let Some(base) = self
-                .gc_commit_base
-                .filter(|&b| b < self.heap.finalizers.len())
-            {
-                self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: base };
-            } else {
-                self.gc_commit_base = None;
-                self.gc_atomic_stage = AtomicStage::ClearWeak;
-            }
-        }
-
-        if let AtomicStage::SeparateFinalizers { cursor } = self.gc_atomic_stage {
-            if self.separate_finalizers(cursor)? {
-                self.gc_commit_base
-                    .get_or_insert(self.heap.finalizers.len());
-                self.gc_atomic_stage = AtomicStage::CommitFinalizers { next: 0 };
-            } else if let Some(base) = self
-                .gc_commit_base
-                .filter(|&b| b < self.heap.finalizers.len())
-            {
-                self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: base };
-            } else {
-                self.gc_commit_base = None;
-                self.gc_atomic_stage = AtomicStage::ClearWeak;
-            }
-        }
-
-        if let AtomicStage::CommitFinalizers { next } = self.gc_atomic_stage {
-            self.commit_staged_finalizers(next)?;
-            if let Some(base) = self
-                .gc_commit_base
-                .filter(|&b| b < self.heap.finalizers.len())
-            {
-                self.reset_ephemerons();
-                self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: base };
-            } else {
-                self.gc_commit_base = None;
-                self.gc_atomic_stage = AtomicStage::ClearWeak;
-            }
-        }
-
-        if let AtomicStage::RemarkFinalizers { gray_next } = self.gc_atomic_stage {
-            self.gray_committed_finalizers(gray_next)?;
-            self.gc_commit_base = None;
-            self.drain_gray_and_reconcile_weak()?;
-            self.converge_ephemerons()?;
-            self.gc_atomic_stage = AtomicStage::ClearWeak;
-        }
-
-        debug_assert_eq!(self.gc_atomic_stage, AtomicStage::ClearWeak);
-        self.clear_weak_tables()?;
-        self.gc_cleared_weak = self.heap.apply_staged_weak_clears();
+        self.gc_cleared_weak = self.clear_weak_tables();
         // Sweep untraced internal caches before Phase::Sweeping frees dead slots so stale
         // 16-bit handles can never alias a later generation wraparound.
         for slot in &mut self.pattern_cache {
@@ -1251,27 +990,11 @@ impl Vm {
                 *slot = None;
             }
         }
-        if let Some(id) = self.next_fn
-            && !self.heap.functions.is_live_marked(id)
-        {
-            self.next_fn = None;
-        }
-        if let Some(id) = self.ipairs_fn
-            && !self.heap.functions.is_live_marked(id)
-        {
-            self.ipairs_fn = None;
-        }
+        let functions = &self.heap.functions;
+        self.next_fn = self.next_fn.filter(|id| functions.is_live_marked(*id));
+        self.ipairs_fn = self.ipairs_fn.filter(|id| functions.is_live_marked(*id));
         // The worklists are empty until the next collection: their storage goes back, and out of the count with sweep.
-        self.gc_atomic_stage = AtomicStage::Mark;
-        self.reset_ephemerons();
-        self.gc_weak_clear = None;
-        self.gc_commit_base = None;
-        self.heap.weak_dirty = false;
-        self.heap.weak_modes_dirty = false;
-        self.heap.gc_finalizers_dirty = false;
         self.heap.count_gray();
-        self.heap.staged_finalizers.release();
-        self.heap.staged_weak_clears.release();
         self.heap.ephemerons.release();
         self.heap.gray.release();
         self.heap.weak.release();
@@ -1281,111 +1004,48 @@ impl Vm {
         self.heap.swept_delta = 0;
         self.heap.swept_refund = 0;
         self.heap.swept_freed_slots = 0;
-        Ok(())
     }
 
-    /// Drains all gray objects and reconciles any weak tables whose `__mode` changed mid-marking.
-    fn drain_gray_and_reconcile_weak(&mut self) -> Result<(), LuaError> {
+    /// Traces all gray objects, those of weak tables whose `__mode` changed since they were traced, and all that live
+    /// weak keys keep alive.
+    fn mark_reachable(&mut self) {
         loop {
-            let done = self.trace_gray(usize::MAX)?;
-            assert!(done, "an unbounded trace ends with no gray value left");
-            debug_assert!(
-                self.heap.partial.is_none(),
-                "an unbounded trace ends every partial object"
-            );
-            if !self.reconcile_weak_modes()? {
+            self.trace_all();
+            if !self.reconcile_weak_modes() {
                 break;
             }
-            self.reset_ephemerons();
-            self.gc_weak_clear = None;
-            self.heap.staged_weak_clears.clear();
         }
-        Ok(())
+        self.converge_ephemerons();
     }
 
-    /// Walks live unfinalized userdata in reverse creation order (`udata_head` -> tail), staging unreachable
-    /// userdata with non-nil `__gc` before committing them into `Heap::finalizers`.
-    /// Returns `true` iff at least one finalizable userdata was staged.
-    fn separate_finalizers(&mut self, mut cursor: Option<u32>) -> Result<bool, LuaError> {
-        let mut walked = 0usize;
+    fn trace_all(&mut self) {
+        let done = self.trace_gray(usize::MAX);
+        assert!(done, "an unbounded trace ends with no gray value left");
+    }
+
+    /// Takes the unreachable userdata with a non-nil `__gc` out of the list of those that may be finalized, which has the
+    /// newest first, and into the queue of finalizers.
+    fn separate_finalizers(&mut self) {
+        let mut cursor = self.heap.udata_head.filter(|_| self.heap.has_any_gc);
         while let Some(idx) = cursor {
-            if self.payable_work(walked) == 0 {
-                self.heap.count_gray();
-                self.gc_atomic_stage = AtomicStage::SeparateFinalizers { cursor: Some(idx) };
-                return Err(self.out_of_fuel());
-            }
-            self.pay_work(&mut walked, 1);
             crate::work::visit(crate::work::Work::Collector, 1);
-            let next = self.heap.userdata_next(idx);
-            if !self.heap.userdata_index_is_marked(idx) && self.heap.has_gc_metamethod(idx) {
-                let id = self.heap.userdata.id_at(idx);
-                self.heap.staged_finalizers.push(id);
+            cursor = self.heap.userdata_next(idx);
+            if !self.heap.userdata_index_is_marked(idx) {
+                self.heap.separate_finalizer(idx);
             }
-            cursor = next;
         }
         self.heap.count_gray();
-        Ok(!self.heap.staged_finalizers.is_empty())
-    }
-
-    /// Commits `Heap::staged_finalizers[next..]` in fuel-bounded slices, unlinking each still-unreachable
-    /// userdata from `udata_head`, marking it `finalized = true`, and appending it to `Heap::finalizers`.
-    fn commit_staged_finalizers(&mut self, mut next: usize) -> Result<(), LuaError> {
-        let total = self.heap.staged_finalizers.len();
-        let mut walked = 0usize;
-        while next < total {
-            let remaining = total - next;
-            let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
-            if step == 0 {
-                self.gc_atomic_stage = AtomicStage::CommitFinalizers { next };
-                return Err(self.out_of_fuel());
-            }
-            self.pay_work(&mut walked, step);
-            crate::work::visit(crate::work::Work::Collector, step);
-            let _ = self.heap.commit_staged_finalizers_range(next, next + step);
-            next += step;
-        }
-        self.heap.staged_finalizers.clear();
-        self.heap.count_gray();
-        Ok(())
-    }
-
-    /// Grays all finalizers committed in this cycle (`Heap::finalizers[gray_next..]`) in fuel-bounded slices
-    /// once the entire separation batch has finished committing.
-    fn gray_committed_finalizers(&mut self, mut gray_next: usize) -> Result<(), LuaError> {
-        let total = self.heap.finalizers.len();
-        let mut walked = 0usize;
-        while gray_next < total {
-            let remaining = total - gray_next;
-            let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
-            if step == 0 {
-                self.heap.count_gray();
-                self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next };
-                return Err(self.out_of_fuel());
-            }
-            self.pay_work(&mut walked, step);
-            crate::work::visit(crate::work::Work::Collector, step);
-            for idx in gray_next..gray_next + step {
-                if let Some(id) = self.heap.finalizers.get(idx) {
-                    self.heap.gray_value(SlotVal::userdata(id));
-                }
-            }
-            gray_next += step;
-        }
-        self.heap.count_gray();
-        self.gc_atomic_stage = AtomicStage::RemarkFinalizers { gray_next: total };
-        Ok(())
     }
 
     /// Re-checks the current `__mode` of every weak table registered during marking when metatables or `__mode`
     /// fields were modified mid-marking. Any table whose keys or values became stronger is removed from its old weak
     /// list and re-grayed so `trace_gray` re-traces it under its current mode.
-    fn reconcile_weak_modes(&mut self) -> Result<bool, LuaError> {
+    fn reconcile_weak_modes(&mut self) -> bool {
         if !self.heap.weak_modes_dirty || !self.heap.weak.has_weak() {
             self.heap.weak_modes_dirty = false;
-            return Ok(false);
+            return false;
         }
         let count = self.heap.weak.weak_len();
-        self.charge_gc_fuel(count.div_ceil(GC_OBJECTS_PER_FUEL) as u64)?;
         crate::work::visit(crate::work::Work::Collector, count);
 
         let mut regrayed = false;
@@ -1449,317 +1109,80 @@ impl Vm {
 
         self.heap.count_gray();
         self.heap.weak_modes_dirty = false;
-        Ok(regrayed)
+        regrayed
     }
 
-    /// Clears the ephemeron convergence cursor and waitlist together so no stale waiters persist.
-    fn reset_ephemerons(&mut self) {
-        self.gc_ephemeron = None;
-        self.heap.ephemerons.clear();
-    }
-
-    /// Linear-time fixed-point convergence for ephemerons (`__mode = "k"` only): scans each weak-key table once
-    /// in deterministic discovery and insertion order, indexing unmarked collectable keys in `Heap::ephemerons`
-    /// so waking a key splices its dependent values onto the ready queue in O(1) time. Chains (`k1 -> k2 -> k3`)
-    /// survive when `k1` is reachable; unrooted cycles (`k1 -> k2 -> k1`) remain unmarked and are cleared next.
-    fn converge_ephemerons(&mut self) -> Result<(), LuaError> {
-        if self.heap.weak.keys.is_empty() {
-            self.reset_ephemerons();
-            return Ok(());
-        }
-        let mut cursor = self.gc_ephemeron.unwrap_or(EphemeronCursor {
-            weak_index: 0,
-            entry_index: 0,
-        });
-        let mut walked = 0usize;
-        loop {
-            if self.heap.ephemerons.has_ready() {
-                let mut drained = 0usize;
-                let mut newly_grayed = false;
-                while drained < TRACE_PIECE && self.heap.ephemerons.has_ready() {
-                    if self.payable_work(walked) == 0 {
-                        self.heap.count_gray();
-                        self.gc_ephemeron = Some(cursor);
-                        return Err(self.out_of_fuel());
-                    }
-                    self.pay_work(&mut walked, 1);
-                    crate::work::visit(crate::work::Work::Collector, 1);
-                    drained += 1;
-                    let (tag, idx) = self.heap.ephemerons.pop_ready();
-                    let value = self.heap.unpack_wait_value(tag, idx);
-                    if self.heap.gray_value(value) {
-                        newly_grayed = true;
-                    }
-                }
-                self.heap.count_gray();
-                if newly_grayed {
-                    self.gc_ephemeron = Some(cursor);
-                    let done = self.trace_gray(usize::MAX)?;
-                    assert!(done, "an unbounded trace ends with no gray value left");
-                    walked %= GC_OBJECTS_PER_FUEL;
-                }
-                continue;
-            }
-            if !self.heap.gray.is_empty() || self.heap.partial.is_some() {
-                self.gc_ephemeron = Some(cursor);
-                let done = self.trace_gray(usize::MAX)?;
-                assert!(done, "an unbounded trace ends with no gray value left");
-                walked %= GC_OBJECTS_PER_FUEL;
-                continue;
-            }
-            if self.heap.ephemerons.is_rehashing() {
-                let remaining = self.heap.ephemerons.rehash_step_remaining();
-                let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
-                if step == 0 {
-                    self.heap.count_gray();
-                    self.gc_ephemeron = Some(cursor);
-                    return Err(self.out_of_fuel());
-                }
-                self.pay_work(&mut walked, step);
-                crate::work::visit(crate::work::Work::Collector, step);
-                self.heap.ephemerons.step_rehash(step, &self.heap.hasher);
-                self.heap.count_gray();
-                continue;
-            }
-            if cursor.weak_index >= self.heap.weak.keys.len() {
-                self.reset_ephemerons();
-                return Ok(());
-            }
-            let table_id = self.heap.weak.keys[cursor.weak_index];
-            let total = self.heap.tables.get(table_id).entry_count();
-            if cursor.entry_index >= total {
-                if total == 0 {
-                    if self.payable_work(walked) == 0 {
-                        self.gc_ephemeron = Some(cursor);
-                        return Err(self.out_of_fuel());
-                    }
-                    self.pay_work(&mut walked, 1);
-                    crate::work::visit(crate::work::Work::Collector, 1);
-                }
-                cursor.weak_index += 1;
-                cursor.entry_index = 0;
-                continue;
-            }
-            let mut visited = 0usize;
-            let mut newly_grayed = false;
-            while visited < TRACE_PIECE && cursor.entry_index < total {
-                let (key, value) = self.heap.tables.get(table_id).entry(cursor.entry_index);
-                if !value.is_nil()
-                    && !self.heap.is_weak_key_alive(key)
-                    && !self.heap.is_value_marked(value)
-                    && self.heap.ephemerons.needs_rehash()
-                {
-                    if self.payable_work(walked) == 0 {
-                        self.heap.count_gray();
-                        self.gc_ephemeron = Some(cursor);
-                        return Err(self.out_of_fuel());
-                    }
-                    self.heap.ephemerons.begin_rehash();
-                    self.heap.count_gray();
-                    break;
-                }
-                if self.payable_work(walked) == 0 {
-                    self.heap.count_gray();
-                    self.gc_ephemeron = Some(cursor);
-                    return Err(self.out_of_fuel());
-                }
-                self.pay_work(&mut walked, 1);
-                crate::work::visit(crate::work::Work::Collector, 1);
-                cursor.entry_index += 1;
-                visited += 1;
+    /// Finds what weak keys keep alive (`__mode = "k"`): each table is looked through once, and what a key that is not
+    /// reached would keep alive waits for that key in [`Heap::ephemerons`], which hands it out once the key is marked. So
+    /// chains (`k1 -> k2 -> k3`) survive when `k1` is reachable, and cycles that nothing else reaches do not.
+    fn converge_ephemerons(&mut self) {
+        let mut at = 0;
+        // Tracing may find more such tables.
+        while let Some(&table) = self.heap.weak.keys.get(at) {
+            at += 1;
+            let entries = self.heap.tables.get(table).entry_count();
+            crate::work::visit(crate::work::Work::Collector, entries.max(1));
+            for index in 0..entries {
+                let (key, value) = self.heap.tables.get(table).entry(index);
                 if value.is_nil() {
                     continue;
                 }
                 if self.heap.is_weak_key_alive(key) {
-                    if let Some(ks) = key.as_string() {
-                        self.heap.strings.mark_black(ks);
-                    }
-                    if self.heap.gray_value(value) {
-                        newly_grayed = true;
-                    }
+                    self.heap.gray_value(value);
                 } else if !self.heap.is_value_marked(value) {
-                    self.heap.ephemerons.wait_on(key, value, &self.heap.hasher);
+                    let heap = &mut self.heap;
+                    heap.ephemerons.wait_on(key, value, &heap.hasher);
                 }
             }
             self.heap.count_gray();
-            if newly_grayed {
-                self.gc_ephemeron = Some(cursor);
-                let done = self.trace_gray(usize::MAX)?;
-                assert!(done, "an unbounded trace ends with no gray value left");
-                // Keep sub-fuel remainder across `trace_gray` calls so chains of 1-entry ephemeron
-                // tables cannot reset `walked` and bypass fuel billing.
-                walked %= GC_OBJECTS_PER_FUEL;
-            }
+            self.trace_woken();
         }
+        self.heap.ephemerons.clear();
     }
 
-    /// Clears all dead weak entries from `weak.keys`, `weak.values`, and `weak.all` in deterministic order before
-    /// `Phase::Sweeping` begins, marking surviving string keys/values so `SweepArena::Strings` retains them and
-    /// scrubbing unmarked keys while preserving marked keys for active `next()`/`pairs()` traversals.
-    fn clear_weak_tables(&mut self) -> Result<(), LuaError> {
-        if self.heap.weak.is_empty() {
-            self.gc_weak_clear = None;
-            return Ok(());
-        }
-        let mut cursor = self.gc_weak_clear.unwrap_or(WeakClearCursor {
-            list: 0,
-            table_index: 0,
-            in_entries: false,
-            slot_index: 0,
-        });
-        let mut walked = 0usize;
+    /// Traces all gray objects, and all that waited for one of them.
+    fn trace_woken(&mut self) {
         loop {
-            let (table_id, mode) = match cursor.list {
-                0 => match self.heap.weak.keys.get(cursor.table_index) {
-                    Some(&id) => (id, WeakMode::Keys),
-                    None => {
-                        cursor = WeakClearCursor {
-                            list: 1,
-                            table_index: 0,
-                            in_entries: false,
-                            slot_index: 0,
-                        };
-                        continue;
-                    }
-                },
-                1 => match self.heap.weak.values.get(cursor.table_index) {
-                    Some(&id) => (id, WeakMode::Values),
-                    None => {
-                        cursor = WeakClearCursor {
-                            list: 2,
-                            table_index: 0,
-                            in_entries: false,
-                            slot_index: 0,
-                        };
-                        continue;
-                    }
-                },
-                2 => match self.heap.weak.all.get(cursor.table_index) {
-                    Some(&id) => (id, WeakMode::Both),
-                    None => {
-                        cursor = WeakClearCursor {
-                            list: 3,
-                            table_index: 0,
-                            in_entries: true,
-                            slot_index: 0,
-                        };
-                        continue;
-                    }
-                },
-                3 => match self.heap.weak.tombstones.get(cursor.table_index) {
-                    Some(&id) => (id, WeakMode::Strong),
-                    None => {
-                        self.gc_weak_clear = None;
-                        return Ok(());
-                    }
-                },
-                _ => unreachable!("weak list index is 0, 1, 2, or 3"),
-            };
-            // Weak-key-only and strong tombstone tables only inspect hash entries (never array slots).
-            if matches!(mode, WeakMode::Keys | WeakMode::Strong) && !cursor.in_entries {
-                cursor.in_entries = true;
-                cursor.slot_index = 0;
+            self.trace_all();
+            if !self.heap.ephemerons.has_ready() {
+                return;
             }
-            let total = if cursor.in_entries {
-                self.heap.tables.get(table_id).entry_count()
-            } else {
-                self.heap.tables.get(table_id).array().len()
-            };
-            if cursor.slot_index >= total {
-                if cursor.in_entries {
-                    if total == 0 {
-                        if self.payable_work(walked) == 0 {
-                            self.gc_weak_clear = Some(cursor);
-                            return Err(self.out_of_fuel());
-                        }
-                        self.pay_work(&mut walked, 1);
-                        crate::work::visit(crate::work::Work::Collector, 1);
-                    }
-                    cursor.table_index += 1;
-                    cursor.in_entries = false;
-                    cursor.slot_index = 0;
-                } else {
-                    cursor.in_entries = true;
-                    cursor.slot_index = 0;
-                }
-                continue;
-            }
-            let remaining = total - cursor.slot_index;
-            let step = remaining.min(TRACE_PIECE).min(self.payable_work(walked));
-            if step == 0 {
-                self.gc_weak_clear = Some(cursor);
-                return Err(self.out_of_fuel());
-            }
-            self.pay_work(&mut walked, step);
-            crate::work::visit(crate::work::Work::Collector, step);
-            let end = cursor.slot_index + step;
-            if !cursor.in_entries {
-                for idx in cursor.slot_index..end {
-                    let value = self.heap.tables.get(table_id).array()[idx];
-                    if value.is_nil() {
-                        continue;
-                    }
-                    if !self.heap.is_weak_value_alive(value) {
-                        self.heap.staged_weak_clears.push(StagedWeakClear {
-                            table: table_id,
-                            index: idx as u32,
-                            flags: 0,
-                        });
-                    } else if let Some(s) = value.as_string() {
-                        self.heap.strings.mark_black(s);
-                    }
-                }
-            } else {
-                for idx in cursor.slot_index..end {
-                    if let Some(flags) = self.dead_entry(table_id, mode, idx) {
-                        self.heap.staged_weak_clears.push(StagedWeakClear {
-                            table: table_id,
-                            index: idx as u32,
-                            flags,
-                        });
-                    }
-                }
+            while self.heap.ephemerons.has_ready() {
+                crate::work::visit(crate::work::Work::Collector, 1);
+                let (tag, idx) = self.heap.ephemerons.pop_ready();
+                let value = self.heap.unpack_wait_value(tag, idx);
+                self.heap.gray_value(value);
             }
             self.heap.count_gray();
-            cursor.slot_index = end;
         }
     }
 
-    /// What the end of marking takes from a table's hash entry, as the flags of a [`StagedWeakClear`]; None: nothing.
-    ///
-    /// Strings are values, which no table loses. A removed one keeps its place too, until the table is rebuilt: it may be
-    /// given a value again, and the order of `pairs` must not tell whether a collection ran meanwhile. Any other removed
-    /// key goes with its object, which nobody has any more to give it a value.
-    fn dead_entry(&mut self, table: LocalHandle, mode: WeakMode, index: usize) -> Option<u8> {
-        let heap = &mut self.heap;
-        let (key, value) = heap.tables.get(table).entry(index);
-        let weak_keys = matches!(mode, WeakMode::Keys | WeakMode::Both);
-        let weak_values = matches!(mode, WeakMode::Values | WeakMode::Both);
-        let key_died = !key.is_string() && !heap.is_value_live_marked(key);
-        let dies = (key_died && (weak_keys || value.is_nil()))
-            || (weak_values && !heap.is_weak_value_alive(value));
-        if let Some(name) = key.as_string() {
-            heap.strings.mark_black(name);
+    /// Takes the dead out of weak tables, and dead keys out of the places they once had in any table, before the sweep
+    /// frees them. Whether any weak table lost something.
+    fn clear_weak_tables(&mut self) -> bool {
+        let mut cleared = false;
+        let weak = std::mem::take(&mut self.heap.weak);
+        let lists = [
+            (&weak.keys, WeakMode::Keys),
+            (&weak.values, WeakMode::Values),
+            (&weak.all, WeakMode::Both),
+            (&weak.tombstones, WeakMode::Strong),
+        ];
+        for (tables, mode) in lists {
+            for &table in tables {
+                cleared |= self.heap.clear_dead(table, mode);
+            }
         }
-        if dies {
-            let scrubs = if key_died { 2 } else { 0 };
-            let strong = if mode == WeakMode::Strong { 4 } else { 0 };
-            return Some(1 | scrubs | strong);
-        }
-        if let Some(text) = value.as_string() {
-            heap.strings.mark_black(text);
-        }
-        None
+        self.heap.weak = weak;
+        cleared
     }
 
-    /// Sweeps up to `budget` slots, arena after arena, each step paid before it is walked (4 slots a fuel, rounded
-    /// down over the whole sweep step); ends each arena as soon as its last slot is swept (shrinking the string index
-    /// when that is paid for too), and the sweep with the last. Out of fuel, it stops between two steps, in a state
-    /// the next point resumes.
+    /// Sweeps up to `budget` slots, arena after arena; ends each arena as soon as its last slot is swept, and the sweep
+    /// with the last.
     fn gc_sweep(&mut self, budget: usize) -> Result<(), LuaError> {
         let mut walked = 0usize;
         loop {
-            while self.gc_arena != SweepArena::Done && self.gc_arena_swept(&mut walked) {
+            while self.gc_arena != SweepArena::Done && self.gc_arena_swept() {
                 self.gc_arena = self.gc_arena.next();
             }
             if self.gc_arena == SweepArena::Done {
@@ -1769,13 +1192,8 @@ impl Vm {
                 return Ok(());
             }
             let unswept = match_arena!(self, a => a.unswept(), done => 0);
-            let step = (budget - walked)
-                .min(unswept)
-                .min(self.payable_work(walked));
-            if step == 0 {
-                return Err(self.out_of_fuel());
-            }
-            self.pay_work(&mut walked, step);
+            let step = (budget - walked).min(unswept);
+            walked += step;
             let heap = &mut self.heap;
             let (kept, slots, freed_slot_bytes) = match self.gc_arena {
                 SweepArena::Strings => {
@@ -1844,7 +1262,7 @@ impl Vm {
                 }
                 SweepArena::Done => (0, 0, 0),
             };
-            debug_assert_eq!(slots, step, "a paid step walks every slot it paid for");
+            debug_assert_eq!(slots, step, "a step walks as many slots as it was to");
             crate::work::visit(crate::work::Work::Collector, slots);
             self.heap.swept_freed_slots =
                 self.heap.swept_freed_slots.saturating_add(freed_slot_bytes);
@@ -1852,42 +1270,13 @@ impl Vm {
         }
     }
 
-    /// The collector's units of work (4 a fuel, rounded down over a run of them) the fuel left pays for, after a run
-    /// that already did `done` units and paid for them.
-    fn payable_work(&self, done: usize) -> usize {
-        if !self.gc_charge_fuel {
-            return usize::MAX / 8;
-        }
-        let paid = done / GC_OBJECTS_PER_FUEL;
-        let left = usize::try_from(self.heap.fuel.left).unwrap_or(usize::MAX);
-        left.saturating_add(paid)
-            .saturating_mul(GC_OBJECTS_PER_FUEL)
-            .saturating_add(GC_OBJECTS_PER_FUEL - 1)
-            .saturating_sub(done)
-    }
-
-    /// Pays for `units` more of a run that did `done` units: never fails for `units` up to `payable_work(done)`.
-    fn pay_work(&mut self, done: &mut usize, units: usize) {
-        if !self.gc_charge_fuel {
-            *done += units;
-            return;
-        }
-        let owed = (*done + units) / GC_OBJECTS_PER_FUEL - *done / GC_OBJECTS_PER_FUEL;
-        self.heap.fuel.left -= owed as u64;
-        *done += units;
-    }
-
-    fn shrink_swept_arena(&mut self, walked: &mut usize) {
+    fn shrink_swept_arena(&mut self) {
         if !self.gc_shrink {
             return;
         }
         let Some(work) = match_arena!(self, a => a.reclaim_work(false), done => None) else {
             return;
         };
-        if work > self.payable_work(*walked) {
-            return;
-        }
-        self.pay_work(walked, work);
         crate::work::visit(crate::work::Work::Collector, work);
         let slack_before = self.heap.arena_slack();
         match_arena!(self, a => a.shrink(), done => {});
@@ -1900,22 +1289,20 @@ impl Vm {
             .saturating_sub(slack_before.saturating_sub(slack_after));
     }
 
-    /// When the arena being swept is done: counts its storage (and what goes with it), ends its sweep and returns
-    /// true; false while it has slots left. Shrinking the string index or arena walks it: done, paid before as part of
-    /// the run `walked` counts, when the fuel left pays for it, else left for another collection.
-    fn gc_arena_swept(&mut self, walked: &mut usize) -> bool {
+    /// When the arena being swept is done: shrinks and counts its storage (and what goes with it), ends its sweep and
+    /// returns true; false while it has slots left.
+    fn gc_arena_swept(&mut self) -> bool {
         if !match_arena!(self, a => a.is_swept(), done => false) {
             return false;
         }
         if self.gc_arena == SweepArena::Strings {
             let size = self.heap.intern_size();
-            if self.heap.shrinkable_intern() && size <= self.payable_work(*walked) {
-                self.pay_work(walked, size);
+            if self.heap.shrinkable_intern() {
                 crate::work::visit(crate::work::Work::Collector, size);
                 self.heap.shrink_intern();
             }
         }
-        self.shrink_swept_arena(walked);
+        self.shrink_swept_arena();
         let heap = &mut self.heap;
         let storage = match self.gc_arena {
             SweepArena::Strings => {
@@ -1959,8 +1346,6 @@ impl Vm {
         self.heap.gray.bytes()
             + self.heap.weak.bytes()
             + self.heap.finalizers.bytes()
-            + self.heap.staged_finalizers.bytes()
-            + self.heap.staged_weak_clears.bytes()
             + self.heap.ephemerons.bytes()
             + self.pinned.capacity() * SLOT_BYTES
             + self.temp_roots.capacity() * SLOT_BYTES
@@ -2024,55 +1409,22 @@ impl Vm {
             .saturating_add(self.heap.cap_intern_reclaim_bytes())
     }
 
-    /// Reclaims oversized auxiliary/intern storage and empty arena pages when enforcing `cap` or `ceiling`.
-    ///
-    /// Subtracting reclaimed `aux`/`intern` bytes from `self.gc_kept` keeps recount invariants exact if trimming
-    /// pauses for fuel; empty-page reclamation reduces `heap.arena_slack()` directly.
-    fn reclaim_storage_for_cap(
-        &mut self,
-        mut live: usize,
-        ceiling: usize,
-    ) -> Result<usize, LuaError> {
-        let mut walked = 0usize;
-        let max_call_work = self
-            .limits
-            .fuel_per_call
-            .min(self.limits.fuel_per_tick)
-            .saturating_mul(GC_OBJECTS_PER_FUEL as u64);
-
+    /// Reclaims oversized auxiliary/intern storage and empty arena pages when enforcing `cap` or `ceiling`; the live
+    /// bytes that are left. Empty-page reclamation reduces `heap.arena_slack()` directly.
+    fn reclaim_storage_for_cap(&mut self, mut live: usize, ceiling: usize) -> usize {
         let aux_before = self.gc_auxiliary_storage();
         self.root_slots.shrink_empty();
         if self.heap.finalizers.is_empty() && self.heap.finalizers.bytes() > 0 {
             let _ = self.heap.finalizers.release_bytes();
         }
-        let aux_reclaimed = aux_before.saturating_sub(self.gc_auxiliary_storage());
-        if aux_reclaimed > 0 {
-            self.gc_kept = self.gc_kept.saturating_sub(aux_reclaimed);
-            live = live.saturating_sub(aux_reclaimed);
-        }
-
-        // Shrink the string intern index when oversized (down to minimum legal power of two under cap pressure).
-        let intern_reclaim = self.heap.cap_intern_reclaim_bytes();
+        live = live.saturating_sub(aux_before.saturating_sub(self.gc_auxiliary_storage()));
         let total_now = live.saturating_add(self.heap.arena_slack());
-        if intern_reclaim > 0
-            && (live > self.heap.cap
-                || total_now.saturating_add(self.heap.transient) > ceiling
-                || total_now > self.heap.cap
-                || self.gc_reclaim_slack)
+        if live > self.heap.cap
+            || total_now.saturating_add(self.heap.transient) > ceiling
+            || total_now > self.heap.cap
+            || self.gc_reclaim_slack
         {
-            let size = self.heap.intern_size();
-            if size <= self.payable_work(walked) {
-                let before = self.heap.intern_size() * crate::heap::INTERN_ENTRY;
-                self.pay_work(&mut walked, size);
-                crate::work::visit(crate::work::Work::Collector, size);
-                self.heap.shrink_intern_for_cap();
-                let delta =
-                    before.saturating_sub(self.heap.intern_size() * crate::heap::INTERN_ENTRY);
-                self.gc_kept = self.gc_kept.saturating_sub(delta);
-                live = live.saturating_sub(delta);
-            } else if (size as u64) <= max_call_work {
-                return Err(self.out_of_fuel());
-            }
+            live = live.saturating_sub(self.shrink_intern_for_cap());
         }
 
         // If actual live memory already fails the active cap/ceiling check, reclaiming empty arena pages cannot
@@ -2080,40 +1432,15 @@ impl Vm {
         if live.saturating_add(self.heap.transient) > ceiling
             || (self.gc_strict_cap && live > self.heap.cap)
         {
-            return Ok(live);
+            return live;
         }
-
         let total_now = live.saturating_add(self.heap.arena_slack());
         let aggressive =
             total_now.saturating_add(self.heap.transient) > ceiling || self.gc_reclaim_slack;
-        if !aggressive && total_now <= self.heap.cap {
-            return Ok(live);
+        if aggressive || total_now > self.heap.cap {
+            self.reclaim_pages(aggressive);
         }
-
-        macro_rules! reclaim_arena {
-            ($arena:expr) => {
-                if let Some(work) = $arena.reclaim_work(aggressive) {
-                    if work <= self.payable_work(walked) {
-                        self.pay_work(&mut walked, work);
-                        crate::work::visit(crate::work::Work::Collector, work);
-                        $arena.reclaim_empty_pages(aggressive);
-                        self.heap.refresh_arena_slack();
-                        self.heap.refresh_hot_arena_mode();
-                    } else if (work as u64) <= max_call_work {
-                        return Err(self.out_of_fuel());
-                    }
-                }
-            };
-        }
-
-        reclaim_arena!(self.heap.tables);
-        reclaim_arena!(self.heap.strings);
-        reclaim_arena!(self.heap.functions);
-        reclaim_arena!(self.heap.cells);
-        reclaim_arena!(self.heap.userdata);
-        reclaim_arena!(self.heap.threads);
-
-        Ok(live)
+        live
     }
 
     /// The end of the sweep: live memory is what was kept, plus only what was charged in already-swept arenas/slots.
@@ -2130,7 +1457,7 @@ impl Vm {
             || total > self.heap.cap
             || self.gc_reclaim_slack
         {
-            live = self.reclaim_storage_for_cap(live, ceiling)?;
+            live = self.reclaim_storage_for_cap(live, ceiling);
         }
         let total = live.saturating_add(self.heap.arena_slack());
         let live_objects = live.saturating_sub(self.live_overhead_bytes());
@@ -2225,11 +1552,8 @@ impl Vm {
                 },
             }
             let had_pending = !self.heap.finalizers.is_empty();
-            self.separate_all_unfinalized_for_close()?;
+            self.separate_all_unfinalized_for_close();
             if had_pending && self.heap.finalizers.len() > 1 {
-                let n = self.heap.finalizers.len();
-                let work = n.saturating_mul(usize::BITS as usize - n.leading_zeros() as usize);
-                self.charge_gc_fuel((work / GC_OBJECTS_PER_FUEL) as u64)?;
                 self.heap
                     .finalizers
                     .sort_by_reverse_creation(&self.heap.userdata);
@@ -2244,29 +1568,20 @@ impl Vm {
     }
 
     /// Moves all currently live unfinalized userdata with non-nil `__gc` from `udata_head` into `finalizers`
-    /// in reverse creation order, paying collector fuel per userdata inspected.
-    fn separate_all_unfinalized_for_close(&mut self) -> Result<(), LuaError> {
+    /// in reverse creation order.
+    fn separate_all_unfinalized_for_close(&mut self) {
         debug_assert_eq!(
             self.heap.phase,
             Phase::Idle,
             "close separation must not run while condemned objects or marking cursors exist"
         );
-        if !self.heap.has_any_gc {
-            return Ok(());
-        }
-        let mut cursor = self.heap.udata_head;
-        let mut walked = 0usize;
+        let mut cursor = self.heap.udata_head.filter(|_| self.heap.has_any_gc);
         while let Some(idx) = cursor {
-            if self.payable_work(walked) == 0 {
-                return Err(self.out_of_fuel());
-            }
-            self.pay_work(&mut walked, 1);
             crate::work::visit(crate::work::Work::Collector, 1);
-            let next = self.heap.userdata_next(idx);
-            self.heap.separate_one_for_close(idx);
-            cursor = next;
+            cursor = self.heap.userdata_next(idx);
+            self.heap.separate_finalizer(idx);
         }
-        Ok(())
+        self.heap.count_gray();
     }
 
     /// Drains `self.heap.finalizers` with each finalizer wrapped in `protect` (ignoring runtime errors,
@@ -2316,17 +1631,12 @@ impl Vm {
     /// Pops and executes the next non-nil `__gc` finalizer from `self.heap.finalizers`.
     /// Returns `Ok(true)` if a finalizer was invoked, `Ok(false)` if the queue became empty.
     fn invoke_next_finalizer(&mut self) -> Result<bool, LuaError> {
-        let mut skipped = 0usize;
         let (tm, ud, saved_slot) = loop {
             let Some(&ud) = self.heap.finalizers.front() else {
                 return Ok(false);
             };
             let tm = self.finalizer_metamethod(ud);
             if tm.is_nil() {
-                if self.payable_work(skipped) == 0 {
-                    return Err(self.out_of_fuel());
-                }
-                self.pay_work(&mut skipped, 1);
                 crate::work::visit(crate::work::Work::Collector, 1);
                 let _ = self.heap.finalizers.pop_front();
                 continue;
@@ -2593,58 +1903,8 @@ impl Drop for FinalizerGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Continuation, Frame, SlotVal, Vm};
-    use crate::vm::cont::ContKind;
+    use super::SlotVal;
     use crate::{Keys, Limits, Lua, Value};
-
-    #[test]
-    fn frames_and_continuations_signal_new_gray_functions_once() {
-        let mut lua = Lua::new(
-            Limits::DEFAULT,
-            Keys {
-                hash: [193, 271],
-                random: 0,
-            },
-        )
-        .unwrap();
-        let functions = lua
-            .exec("mark_progress", b"return function() end, function() end")
-            .unwrap();
-        let [Value::Function(body), Value::Function(handler)] = functions.as_slice() else {
-            panic!("expected two Lua functions");
-        };
-        let frame = Frame {
-            function: body.to_local(),
-            pc: 0,
-            base: 1,
-            slot: 0,
-            want: 1,
-            registers: 1,
-            flags: 0,
-            native_c_depth: 0,
-            varargs: (0, 0),
-            metamethod: None,
-            lua_chain: 1,
-            env_level: 1,
-        };
-        let continuations = [Continuation::new(
-            1,
-            ContKind::Protect {
-                slot: 1,
-                want: 1,
-                handler: SlotVal::function(handler.to_local()),
-            },
-        )];
-        let vm = lua.vm();
-        vm.gc_start().unwrap();
-        assert!(Vm::push_frames(&[frame], &mut vm.heap));
-        assert!(!Vm::push_frames(&[frame], &mut vm.heap));
-        assert!(Vm::push_conts(&continuations, &mut vm.heap));
-        assert!(!Vm::push_conts(&continuations, &mut vm.heap));
-        vm.gc_complete().unwrap();
-        assert!(vm.debug_info_of(functions[0]).is_some());
-        assert!(vm.debug_info_of(functions[1]).is_some());
-    }
 
     #[test]
     fn tight_cap_churn_has_guaranteed_runway_with_current_and_zero_gc_fuel() {
@@ -2757,54 +2017,51 @@ mod tests {
                 min_cap <= base_live + base_live * max_pct_above_live / 100,
                 "{name}: tight-cap regression: min_cap={min_cap} > 1.{max_pct_above_live:02}x base_live={base_live}"
             );
-            for zero_fuel in [false, true] {
-                let mut fuel_2x = 0u64;
-                for &pct in &[200usize, 120, 110, 105, 101, 100] {
-                    let cap = min_cap * pct / 100;
-                    let budget = 200_000_000u64;
-                    let mut lua = Lua::new(
-                        Limits::DEFAULT
-                            .with_memory(cap)
-                            .with_fuel_per_call(budget)
-                            .with_fuel_per_tick(budget),
-                        keys,
-                    )
-                    .unwrap();
-                    lua.exec("setup", setup).unwrap();
-                    let func = lua.load("churn", churn).unwrap();
-                    lua.pin(func).unwrap();
-                    lua.collect().unwrap();
-                    lua.begin_tick();
-                    lua.vm().gc_charge_fuel = !zero_fuel;
-                    let epoch_before = lua.vm().gc_epoch;
-                    let fuel_before = lua.tick_fuel_left();
-                    let res = lua.call(func, &[]);
-                    let spent = fuel_before - lua.tick_fuel_left();
-                    let cycles = lua.vm().gc_epoch - epoch_before;
-                    assert!(
-                        res.is_ok(),
-                        "{name} zero_fuel={zero_fuel} pct={pct}% cap={cap} min_cap={min_cap} base={base_live}: {res:?}"
-                    );
-                    if pct == 200 {
-                        fuel_2x = spent;
-                    }
-                    // Every byte allocated must pay proportional fuel even when automatic GC itself costs 0 fuel.
-                    let min_expected_fuel = (allocated / 32) as u64;
-                    assert!(
-                        spent >= min_expected_fuel,
-                        "{name} zero_fuel={zero_fuel} pct={pct}%: spent {spent} < {min_expected_fuel} for {allocated} allocated bytes"
-                    );
-                    let min_runway = (cap / 8).max(1);
-                    let max_cycles = (allocated.div_ceil(min_runway) + 5) as u64;
-                    assert!(
-                        cycles <= max_cycles,
-                        "{name} zero_fuel={zero_fuel} pct={pct}%: {cycles} GC cycles > {max_cycles}"
-                    );
-                    assert!(
-                        spent <= fuel_2x.saturating_mul(3),
-                        "{name} zero_fuel={zero_fuel} pct={pct}%: fuel {spent} > 3x of 2x-cap {fuel_2x}"
-                    );
+            let mut fuel_2x = 0u64;
+            for &pct in &[200usize, 120, 110, 105, 101, 100] {
+                let cap = min_cap * pct / 100;
+                let budget = 200_000_000u64;
+                let mut lua = Lua::new(
+                    Limits::DEFAULT
+                        .with_memory(cap)
+                        .with_fuel_per_call(budget)
+                        .with_fuel_per_tick(budget),
+                    keys,
+                )
+                .unwrap();
+                lua.exec("setup", setup).unwrap();
+                let func = lua.load("churn", churn).unwrap();
+                lua.pin(func).unwrap();
+                lua.collect().unwrap();
+                lua.begin_tick();
+                let epoch_before = lua.vm().gc_epoch;
+                let fuel_before = lua.tick_fuel_left();
+                let res = lua.call(func, &[]);
+                let spent = fuel_before - lua.tick_fuel_left();
+                let cycles = lua.vm().gc_epoch - epoch_before;
+                assert!(
+                    res.is_ok(),
+                    "{name} pct={pct}% cap={cap} min_cap={min_cap} base={base_live}: {res:?}"
+                );
+                if pct == 200 {
+                    fuel_2x = spent;
                 }
+                // Every byte allocated must pay proportional fuel even when automatic GC itself costs 0 fuel.
+                let min_expected_fuel = (allocated / 32) as u64;
+                assert!(
+                    spent >= min_expected_fuel,
+                    "{name} pct={pct}%: spent {spent} < {min_expected_fuel} for {allocated} allocated bytes"
+                );
+                let min_runway = (cap / 8).max(1);
+                let max_cycles = (allocated.div_ceil(min_runway) + 5) as u64;
+                assert!(
+                    cycles <= max_cycles,
+                    "{name} pct={pct}%: {cycles} GC cycles > {max_cycles}"
+                );
+                assert!(
+                    spent <= fuel_2x.saturating_mul(3),
+                    "{name} pct={pct}%: fuel {spent} > 3x of 2x-cap {fuel_2x}"
+                );
             }
         }
     }

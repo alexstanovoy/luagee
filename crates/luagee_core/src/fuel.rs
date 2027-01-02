@@ -447,6 +447,17 @@ pub const fn weak_mode_cost(len: usize) -> u64 {
     copy_bytes(len)
 }
 
+/// Objects swept, and bytes marked, for one unit of fuel.
+const COLLECTED_OBJECTS: usize = 4;
+const COLLECTED_BYTES: usize = 256;
+
+/// A whole collection that a program asks for, before it begins: it looks at every slot and at the values in use.
+#[inline]
+#[must_use]
+pub const fn collection(slots: usize, bytes: usize) -> u64 {
+    (slots / COLLECTED_OBJECTS + bytes / COLLECTED_BYTES) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -553,5 +564,10 @@ mod tests {
         assert_eq!(super::weak_mode_cost(15), 0);
         assert_eq!(super::weak_mode_cost(16), 1);
         assert_eq!(super::weak_mode_cost(48), 3);
+        assert_eq!(super::collection(0, 0), 0);
+        assert_eq!(super::collection(3, 255), 0);
+        assert_eq!(super::collection(4, 0), 1);
+        assert_eq!(super::collection(0, 256), 1);
+        assert_eq!(super::collection(40, 2560), 20);
     }
 }

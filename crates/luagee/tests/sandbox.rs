@@ -113,16 +113,15 @@ fn objects_held_only_by_upvalues_and_userdata_metatables_survive_collection() {
     }
 }
 
-/// A collection of a large heap costs fuel like any work: it runs only as far as the call's fuel goes, and the calls
-/// after it finish it.
+/// A collection of a large heap is priced whole before it begins: a call that cannot pay for it ends by fuel without
+/// collecting objects, clearing weak tables, queuing finalizers, or leaving a partial cycle for later idle calls;
+/// an affordable explicit collection or a host `collect` reclaims it.
 #[test]
 fn a_collection_runs_only_as_far_as_the_fuel_and_later_calls_finish_it() {
     let mut lua = lua(Limits::DEFAULT
         .with_fuel_per_call(40_000)
         .with_fuel_per_tick(40_000)
         .with_memory(128 << 20));
-    // Filling pays for the collections it sets off too, so some calls run out of fuel on the way; what they made
-    // stays.
     let fill = lua
         .load(
             "fill",
@@ -141,6 +140,24 @@ fn a_collection_runs_only_as_far_as_the_fuel_and_later_calls_finish_it() {
         }
     }
     lua.collect().expect("the tables fit the cap");
+    lua.begin_tick();
+    lua.exec(
+        "weak_and_finalizer",
+        b"
+        wk = setmetatable({}, { __mode = 'k' })
+        wv = setmetatable({}, { __mode = 'v' })
+        finalized = 0
+        do
+            local dead_k = { 'dead_k' }
+            local dead_v = { 'dead_v' }
+            wk[dead_k] = 'kept_value'
+            wv.slot = dead_v
+            local p = newproxy(true)
+            getmetatable(p).__gc = function() finalized = finalized + 1 end
+        end
+        ",
+    )
+    .expect("weak and finalizer setup");
     let full = lua.memory();
     lua.begin_tick();
     let dropped = lua.exec("drop", b"kept = nil collectgarbage()");
@@ -150,7 +167,7 @@ fn a_collection_runs_only_as_far_as_the_fuel_and_later_calls_finish_it() {
     );
     assert!(
         lua.memory() >= full,
-        "the sweep did not run past the fuel: {} < {full}",
+        "an unaffordable collection must not start or sweep: {} < {full}",
         lua.memory()
     );
     let idle = lua
@@ -161,11 +178,50 @@ fn a_collection_runs_only_as_far_as_the_fuel_and_later_calls_finish_it() {
         lua.begin_tick();
         let _ = lua.call(idle, &[]);
     }
-    // What stays is the slots the strings were in, and the index of strings.
+    assert!(
+        lua.memory() >= full,
+        "idle calls must not finish a refused explicit collection: {} < {full}",
+        lua.memory()
+    );
+    lua.begin_tick();
+    let intact = lua
+        .exec(
+            "inspect",
+            b"return next(wk) ~= nil, wv.slot ~= nil, finalized",
+        )
+        .expect("inspect");
+    assert_eq!(
+        intact,
+        vec![
+            Value::Boolean(true),
+            Value::Boolean(true),
+            Value::Number(0.0),
+        ],
+        "unaffordable collection must not clear weak tables or queue finalizers"
+    );
+    // The host can always reclaim the garbage directly.
+    lua.begin_tick();
+    lua.collect().expect("host collect succeeds");
     assert!(
         lua.memory() < full / 4,
-        "later calls finished the collection: {} of {full}",
+        "host collect reclaimed the dead strings: {} of {full}",
         lua.memory()
+    );
+    lua.begin_tick();
+    let after = lua
+        .exec(
+            "after",
+            b"return next(wk) == nil, wv.slot == nil, finalized",
+        )
+        .expect("after");
+    assert_eq!(
+        after,
+        vec![
+            Value::Boolean(true),
+            Value::Boolean(true),
+            Value::Number(1.0),
+        ],
+        "host collect must clear weak tables and run finalizers"
     );
 }
 

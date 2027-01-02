@@ -21,7 +21,9 @@ const fn per_fuel(work: Work) -> u64 {
     match work {
         Work::Slots => crate::vm::VALUES_PER_FUEL as u64,
         Work::Bytes => 16,
-        Work::Collector => crate::vm::GC_OBJECTS_PER_FUEL as u64,
+        // Explicit collections pay upfront at `slots / 4 + bytes / 256`; 256 bytes holds 32 8-byte slots,
+        // and roots are scanned at start and end of marking (up to 64 collector units per fuel).
+        Work::Collector => 2 * (256 / crate::value::SLOT_BYTES as u64),
         Work::Steps => 1,
         Work::Cells => crate::vm::VALUES_PER_FUEL as u64,
         // A fuel pays for four source bytes; a name use is two bytes at least and looks its name up four times.

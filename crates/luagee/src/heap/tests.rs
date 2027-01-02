@@ -932,28 +932,22 @@ fn heap_charge_and_add_transient_enforce_exact_ceiling_boundaries() {
 }
 
 #[test]
-fn staged_and_pending_finalizer_storage_is_charged_once_per_growth() {
+fn pending_finalizer_storage_is_charged_once_per_growth() {
     let mut heap = Heap::new(1 << 20, [1, 2], 1);
     let baseline = heap.memory;
     let mut pending_bytes = 0;
-    let mut staged_bytes = 0;
     for index in 0..20 {
         let id = LocalHandle::new(crate::value::TAG_USERDATA, 1, index);
         heap.finalizers.push_back(id);
-        heap.staged_finalizers.push(id);
 
         let pending_capacity = heap.finalizers.items.capacity() * LOCAL_HANDLE_BYTES;
-        let staged_capacity = heap.staged_finalizers.items.capacity() * LOCAL_HANDLE_BYTES;
         assert_eq!(heap.finalizers.bytes(), pending_capacity);
-        assert_eq!(heap.staged_finalizers.bytes(), staged_capacity);
         assert_eq!(heap.finalizers.grown, pending_capacity - pending_bytes);
-        assert_eq!(heap.staged_finalizers.grown, staged_capacity - staged_bytes);
         heap.count_gray();
-        assert_eq!(heap.memory, baseline + pending_capacity + staged_capacity);
+        assert_eq!(heap.memory, baseline + pending_capacity);
         heap.count_gray();
-        assert_eq!(heap.memory, baseline + pending_capacity + staged_capacity);
+        assert_eq!(heap.memory, baseline + pending_capacity);
         pending_bytes = pending_capacity;
-        staged_bytes = staged_capacity;
     }
 
     for index in 0..20 {
@@ -963,12 +957,7 @@ fn staged_and_pending_finalizer_storage_is_charged_once_per_growth() {
         );
     }
     assert_eq!(heap.finalizers.release_bytes(), pending_bytes);
-    heap.staged_finalizers.clear();
-    assert_eq!(heap.staged_finalizers.len(), 0);
-    assert_eq!(heap.staged_finalizers.bytes(), staged_bytes);
-    heap.staged_finalizers.release();
     assert_eq!(heap.finalizers.bytes(), 0);
-    assert_eq!(heap.staged_finalizers.bytes(), 0);
 }
 
 #[test]

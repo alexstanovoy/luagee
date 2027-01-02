@@ -108,10 +108,7 @@ fn clear(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let t = vm.check_table_local(args, 0)?;
     vm.charge_fuel(fuel::table_slots_scan(vm.heap.table(t).slots()))?;
     vm.heap.tables.get_mut(t).clear();
-    if vm.heap.phase == crate::heap::Phase::Marking {
-        vm.heap.weak_dirty = true;
-        vm.heap.weak_modes_dirty = true;
-    }
+    vm.heap.weak_modes_dirty |= vm.heap.phase == crate::heap::Phase::Marking;
     Ok(0)
 }
 
@@ -213,19 +210,9 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
             let tbl = vm.heap.tables.get_mut(t);
             if n_idx < tbl.array().len() {
                 vm.heap.barrier(value);
-                if vm.heap.phase == crate::heap::Phase::Marking
-                    && vm.heap.weak_mode(t) != crate::table::WeakMode::Strong
-                {
-                    vm.heap.weak_dirty = true;
-                }
                 vm.heap.tables.get_mut(t).array_mut()[n_idx] = value;
             } else if !value.is_nil() && tbl.try_append_fast(n_idx, value) {
                 vm.heap.barrier(value);
-                if vm.heap.phase == crate::heap::Phase::Marking
-                    && vm.heap.weak_mode(t) != crate::table::WeakMode::Strong
-                {
-                    vm.heap.weak_dirty = true;
-                }
             } else {
                 vm.raw_set_checked(t, SlotVal::number((n + 1) as f64), value)?;
             }
@@ -248,9 +235,6 @@ fn insert(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
                     if remaining > 0 {
                         if n_idx <= vm.heap.tables.get(t).array().len() {
                             if vm.heap.phase == crate::heap::Phase::Marking {
-                                if vm.heap.weak_mode(t) != crate::table::WeakMode::Strong {
-                                    vm.heap.weak_dirty = true;
-                                }
                                 for idx in pos_idx..n_idx - 1 {
                                     let moved = vm.heap.tables.get(t).array()[idx];
                                     vm.heap.barrier(moved);
@@ -294,9 +278,6 @@ fn remove(vm: &mut Vm, args: Args) -> Result<usize, LuaError> {
     let removed = vm.heap.tables.get(t).array()[plan.pos_idx];
     vm.charge_fuel(plan.fuel)?;
     if vm.heap.phase == crate::heap::Phase::Marking {
-        if vm.heap.weak_mode(t) != crate::table::WeakMode::Strong {
-            vm.heap.weak_dirty = true;
-        }
         for idx in (plan.pos_idx + 1)..plan.n_idx {
             let moved = vm.heap.tables.get(t).array()[idx];
             vm.heap.barrier(moved);

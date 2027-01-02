@@ -321,8 +321,9 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             .is_some_and(|p| p.partial_page.is_some())
     }
 
+    /// How many slots there are, in use or not.
     #[inline(always)]
-    fn total_slots(&self) -> usize {
+    pub(crate) fn slots(&self) -> usize {
         match self.paged.as_deref() {
             None => self.flat.len(),
             Some(p) => p.total_slots,
@@ -1238,7 +1239,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
     /// A collection starts: from now on, objects are born marked until the sweep passes them.
     pub(crate) fn begin_collection(&mut self) {
         self.swept = 0;
-        self.unswept_slots = self.total_slots();
+        self.unswept_slots = self.slots();
         if let Some(q) = self.quarantine.as_deref_mut() {
             q.ready = q.slots.len();
         }
@@ -1457,7 +1458,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
     /// Total allocated slot count across all live pages.
     #[cfg(test)]
     pub(crate) fn slot_capacity(&self) -> usize {
-        self.total_slots()
+        self.slots()
     }
 
     #[cfg(test)]
@@ -1641,7 +1642,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
 
     /// Count of unused capacity entries in the free list beyond the arena's current slot count.
     pub(crate) fn excess_free_capacity(&self) -> usize {
-        self.free.capacity().saturating_sub(self.total_slots())
+        self.free.capacity().saturating_sub(self.slots())
     }
 
     /// Work required to reclaim empty pages and oversized free/page vectors, or `None` if nothing can be reclaimed.
@@ -1650,7 +1651,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             return None;
         }
         let empty_slots = self.reclaimable_empty_slots(!aggressive);
-        let total = self.total_slots();
+        let total = self.slots();
         let free_reclaim = if aggressive {
             self.free.capacity() > total
         } else {
@@ -1842,7 +1843,7 @@ impl<T, const PAGE_SIZE: usize, const TAG: u16> Arena<T, PAGE_SIZE, TAG> {
             self.full_pages = Vec::new();
             self.paged = None;
         }
-        let total = self.total_slots();
+        let total = self.slots();
         let shrink_free = if aggressive {
             self.free.capacity() > total
         } else {
@@ -2166,9 +2167,6 @@ pub(crate) struct Heap {
     pub(crate) gray: Gray,
     /// Weak tables discovered during `Phase::Marking`, split by traced mode in deterministic discovery order.
     pub(crate) weak: WeakLists,
-    /// Set during `Phase::Marking` if a weak table, metatable, or `__mode` field is mutated so `gc_end_marking`
-    /// invalidates any in-progress resumable ephemeron/clear cursor.
-    pub(crate) weak_dirty: bool,
     /// Set during `Phase::Marking` if any metatable or `__mode` field changed, requiring mode reconciliation.
     pub(crate) weak_modes_dirty: bool,
     /// Interned `"__mode"` string handle for O(1) detection of metatable `__mode` writes.
@@ -2183,19 +2181,12 @@ pub(crate) struct Heap {
     pub(crate) has_any_gc: bool,
     /// Whether any table in this heap has ever had a weak-value `"__mode"` (`'v'`) written to it.
     pub(crate) has_any_weak_values: bool,
-    /// Whether any table's `"__gc"` field or a userdata's metatable was attached during `Phase::Marking`
-    /// (requires re-checking `udata_head` if `gc_end_marking` paused past `AtomicStage::Mark`).
-    pub(crate) gc_finalizers_dirty: bool,
     /// Head (most recently created) slot index of the intrusive doubly-linked list of live unfinalized userdata.
     pub(crate) udata_head: Option<u32>,
     /// Monotonic userdata creation counter for preserving strict reverse creation order across `Lua::close`.
     udata_seq: u32,
     /// Committed userdata awaiting `__gc` finalization, in deterministic reverse-creation order; always GC-rooted.
     pub(crate) finalizers: FinalizerQueue,
-    /// Temporary list staging dead finalizable userdata during `AtomicStage::SeparateFinalizers` before commit.
-    pub(crate) staged_finalizers: StagedFinalizers,
-    /// Temporary list staging dead weak-table edits during `AtomicStage::ClearWeak` before atomic commit.
-    pub(crate) staged_weak_clears: StagedWeakClears,
     /// Waitlist indexing unmarked weak-key entries by key object during `converge_ephemerons`.
     pub(crate) ephemerons: EphemeronWaitlist,
     /// The running call's fuel, which the heap's own work spends too.
@@ -2294,10 +2285,6 @@ impl WeakLists {
         !self.keys.is_empty() || !self.values.is_empty() || !self.all.is_empty()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        !self.has_weak() && self.tombstones.is_empty()
-    }
-
     pub(crate) fn weak_len(&self) -> usize {
         self.keys.len() + self.values.len() + self.all.len()
     }
@@ -2348,10 +2335,6 @@ impl Gray {
     pub(crate) fn push(&mut self, value: SlotVal) {
         self.make_room(1);
         self.values.push(value);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty()
     }
 
     pub(crate) fn last(&self) -> Option<&SlotVal> {
@@ -2448,101 +2431,6 @@ impl FinalizerQueue {
                 .created_seq
                 .cmp(&userdata.get(a).created_seq)
         });
-    }
-}
-
-/// Temporary staging list for dead finalizable userdata collected during `SeparateFinalizers` before atomic commit.
-/// Storage is counted in `Heap::memory` and released before sweeping.
-#[derive(Debug, Default)]
-pub(crate) struct StagedFinalizers {
-    items: Vec<LocalHandle>,
-    grown: usize,
-}
-
-impl StagedFinalizers {
-    pub(crate) fn push(&mut self, id: LocalHandle) {
-        if self.items.len() == self.items.capacity() {
-            let before = self.items.capacity();
-            self.items.reserve(1);
-            self.grown = self.grown.saturating_add(
-                (self.items.capacity() - before).saturating_mul(LOCAL_HANDLE_BYTES),
-            );
-        }
-        self.items.push(id);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.items.clear();
-    }
-
-    pub(crate) fn release(&mut self) {
-        debug_assert_eq!(
-            self.grown, 0,
-            "staged finalizer growth must be counted before release"
-        );
-        self.items = Vec::new();
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.items.capacity() * LOCAL_HANDLE_BYTES
-    }
-}
-
-/// One staged dead weak-table or strong-tombstone slot edit collected during `AtomicStage::ClearWeak`
-/// and applied atomically before sweep.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StagedWeakClear {
-    pub(crate) table: LocalHandle,
-    pub(crate) index: u32,
-    /// Bit 0: `in_entries`, bit 1: `clear_key`, bit 2: strong-table tombstone scrub (no hash release).
-    pub(crate) flags: u8,
-}
-
-const STAGED_WEAK_CLEAR_BYTES: usize = 16;
-const _: () = assert!(std::mem::size_of::<StagedWeakClear>() <= STAGED_WEAK_CLEAR_BYTES);
-
-/// Temporary staging list for dead weak-table clears collected during `AtomicStage::ClearWeak` so interrupted
-/// weak clearing never exposes a torn snapshot between weak tables.
-#[derive(Debug, Default)]
-pub(crate) struct StagedWeakClears {
-    items: Vec<StagedWeakClear>,
-    grown: usize,
-}
-
-impl StagedWeakClears {
-    pub(crate) fn push(&mut self, clear: StagedWeakClear) {
-        if self.items.len() == self.items.capacity() {
-            let before = self.items.capacity();
-            self.items.reserve(1);
-            self.grown = self.grown.saturating_add(
-                (self.items.capacity() - before).saturating_mul(STAGED_WEAK_CLEAR_BYTES),
-            );
-        }
-        self.items.push(clear);
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.items.clear();
-    }
-
-    pub(crate) fn release(&mut self) {
-        debug_assert_eq!(
-            self.grown, 0,
-            "staged weak clear growth must be counted before release"
-        );
-        self.items = Vec::new();
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.items.capacity() * STAGED_WEAK_CLEAR_BYTES
     }
 }
 
@@ -2679,14 +2567,6 @@ impl WaitNodes {
     }
 }
 
-#[derive(Debug)]
-struct WaitRehash {
-    target_len: usize,
-    fresh: Vec<WaitBucket>,
-    old_idx: usize,
-    placed: usize,
-}
-
 const WAIT_BUCKET_BYTES: usize = 16;
 const WAIT_CHUNK_HEADER_BYTES: usize = 72;
 const _: () = {
@@ -2701,11 +2581,10 @@ const _: () = {
 /// `converge_ephemerons` drains and traces woken values in fuel-bounded slices.
 ///
 /// Rehashes grow with slack (`3 * (waiting_keys + 1)` rounded up to a power of two) so waking and inserting at
-/// exact power-of-two counts never triggers repeated rebuilds, and run in prepaid incremental steps.
+/// exact power-of-two counts never triggers repeated rebuilds.
 #[derive(Debug)]
 pub(crate) struct EphemeronWaitlist {
     buckets: Vec<WaitBucket>,
-    rehash: Option<WaitRehash>,
     nodes: WaitNodes,
     /// Current valid bucket epoch (`1..=MAX_WAIT_EPOCH`). Bumping it clears `buckets` in O(1).
     epoch: u32,
@@ -2723,7 +2602,6 @@ impl Default for EphemeronWaitlist {
     fn default() -> Self {
         Self {
             buckets: Vec::new(),
-            rehash: None,
             nodes: WaitNodes::default(),
             epoch: 1,
             occupied: 0,
@@ -2784,19 +2662,8 @@ impl EphemeronWaitlist {
         self.ready_head != NO_WAIT
     }
 
-    #[inline]
-    pub(crate) fn is_rehashing(&self) -> bool {
-        self.rehash.is_some()
-    }
-
-    #[inline]
-    pub(crate) fn needs_rehash(&self) -> bool {
-        self.rehash.is_some() || (self.occupied + 1) * 2 > self.buckets.len()
-    }
-
     fn raw_bytes(&self) -> usize {
-        let rehash_cap = self.rehash.as_ref().map_or(0, |rh| rh.fresh.capacity());
-        self.buckets.capacity().max(rehash_cap) * WAIT_BUCKET_BYTES + self.nodes.bytes()
+        self.buckets.capacity() * WAIT_BUCKET_BYTES + self.nodes.bytes()
     }
 
     fn sync_growth(&mut self) {
@@ -2807,83 +2674,31 @@ impl EphemeronWaitlist {
         }
     }
 
-    /// Starts an incremental index rebuild with guaranteed post-rebuild slack (`>= new_len / 6` inserts).
-    pub(crate) fn begin_rehash(&mut self) {
-        if self.rehash.is_some() {
-            return;
-        }
-        let needed = (self.waiting_keys.saturating_add(1).saturating_mul(3))
+    /// Rebuilds the index with room for as many keys again as half of those that wait.
+    fn grow(&mut self, hasher: &KeyHasher) {
+        let size = (self.waiting_keys.saturating_add(1).saturating_mul(3))
             .next_power_of_two()
-            .max(16);
-        let target_len = needed.max(self.buckets.len());
-        self.rehash = Some(WaitRehash {
-            target_len,
-            fresh: Vec::with_capacity(target_len),
-            old_idx: 0,
-            placed: 0,
-        });
+            .max(16)
+            .max(self.buckets.len());
+        let old = std::mem::replace(&mut self.buckets, vec![WaitBucket::EMPTY; size]);
+        self.occupied = 0;
+        for bucket in old {
+            if Self::is_current_epoch(bucket.key, self.epoch) && bucket.head != NO_WAIT {
+                let mut slot = (hasher.word(9, bucket.key & WAIT_KEY_MASK) as usize) & (size - 1);
+                while self.buckets[slot].key != 0 {
+                    slot = (slot + 1) & (size - 1);
+                }
+                self.buckets[slot] = bucket;
+                self.occupied += 1;
+            }
+        }
         self.sync_growth();
     }
 
-    /// Remaining prepaid collector work units for the active incremental rehash phase.
-    pub(crate) fn rehash_step_remaining(&self) -> usize {
-        let Some(rh) = &self.rehash else {
-            return 0;
-        };
-        if rh.fresh.len() < rh.target_len {
-            rh.target_len - rh.fresh.len()
-        } else {
-            self.buckets.len().saturating_sub(rh.old_idx)
-        }
-    }
-
-    /// Advances the active incremental rehash by up to `budget` prepaid bucket units.
-    pub(crate) fn step_rehash(&mut self, budget: usize, hasher: &KeyHasher) {
-        let Some(mut rh) = self.rehash.take() else {
-            return;
-        };
-        if rh.fresh.len() < rh.target_len {
-            let add = budget.min(rh.target_len - rh.fresh.len());
-            rh.fresh.resize(rh.fresh.len() + add, WaitBucket::EMPTY);
-            if rh.fresh.len() == rh.target_len && self.buckets.is_empty() {
-                self.buckets = rh.fresh;
-                self.occupied = 0;
-                self.sync_growth();
-                return;
-            }
-            self.rehash = Some(rh);
-            return;
-        }
-        let end = rh.old_idx.saturating_add(budget).min(self.buckets.len());
-        let mask = rh.target_len - 1;
-        let epoch = self.epoch;
-        for slot_ref in &mut self.buckets[rh.old_idx..end] {
-            let bucket = *slot_ref;
-            if Self::is_current_epoch(bucket.key, epoch) && bucket.head != NO_WAIT {
-                slot_ref.head = NO_WAIT;
-                slot_ref.tail = NO_WAIT;
-                let raw = bucket.key & WAIT_KEY_MASK;
-                let mut slot = (hasher.word(9, raw) as usize) & mask;
-                while rh.fresh[slot].key != 0 {
-                    slot = (slot + 1) & mask;
-                }
-                rh.fresh[slot] = bucket;
-                rh.placed += 1;
-            }
-        }
-        rh.old_idx = end;
-        if rh.old_idx >= self.buckets.len() {
-            self.buckets = rh.fresh;
-            self.occupied = rh.placed;
-            debug_assert!(self.occupied >= self.waiting_keys);
-            self.sync_growth();
-        } else {
-            self.rehash = Some(rh);
-        }
-    }
-
     pub(crate) fn wait_on(&mut self, key: SlotVal, value: SlotVal, hasher: &KeyHasher) {
-        debug_assert!(!self.needs_rehash(), "rehash must complete before wait_on");
+        if (self.occupied + 1) * 2 > self.buckets.len() {
+            self.grow(hasher);
+        }
         let raw = Self::raw_key(key).expect("ephemeron waitlist keys must be collectable objects");
         let (val_tag, val_idx) =
             Self::pack_value(value).expect("ephemeron waitlist values must be collectable objects");
@@ -2985,15 +2800,6 @@ impl EphemeronWaitlist {
         {
             self.waiting_keys -= 1;
             self.splice_ready(head, tail);
-            return;
-        }
-        if let Some(rh) = &mut self.rehash
-            && rh.fresh.len() == rh.target_len
-            && let Some((head, tail)) =
-                Self::wake_in_buckets(&mut rh.fresh, epoch, stamped, raw, hasher)
-        {
-            self.waiting_keys -= 1;
-            self.splice_ready(head, tail);
         }
     }
 
@@ -3009,57 +2815,6 @@ impl EphemeronWaitlist {
         (tag, val_idx)
     }
 
-    /// Rebuilds the waitlist index immediately after a SipHash rekey.
-    pub(crate) fn rehash(&mut self, hasher: &KeyHasher) {
-        if self.waiting_keys == 0 {
-            if self.occupied > 0 {
-                self.bump_epoch();
-            }
-            // Keep any in-progress Phase-1 allocation (`fresh` only holds `EMPTY` buckets so rekeying does
-            // not invalidate it, and dropping it would lose progress under repeated rekeys).
-            if let Some(rh) = &self.rehash
-                && rh.fresh.len() == rh.target_len
-            {
-                self.rehash = None;
-            }
-            return;
-        }
-        // If Phase 1 is still zero-initializing `fresh`, keep it intact and rekey `self.buckets` in place.
-        let phase1 = self.rehash.take_if(|rh| rh.fresh.len() < rh.target_len);
-        let phase2 = self.rehash.take();
-        let target_len = phase2.as_ref().map_or(self.buckets.len(), |rh| {
-            rh.target_len.max(self.buckets.len())
-        });
-        debug_assert!(target_len.is_power_of_two());
-        let mut fresh = Vec::with_capacity(target_len);
-        fresh.resize(target_len, WaitBucket::EMPTY);
-        let old = std::mem::replace(&mut self.buckets, fresh);
-        let mask = target_len - 1;
-        let epoch = self.epoch;
-        let mut placed = 0usize;
-        let mut insert_all = |src: Vec<WaitBucket>| {
-            for bucket in src {
-                if Self::is_current_epoch(bucket.key, epoch) && bucket.head != NO_WAIT {
-                    let raw = bucket.key & WAIT_KEY_MASK;
-                    let mut slot = (hasher.word(9, raw) as usize) & mask;
-                    while self.buckets[slot].key != 0 {
-                        slot = (slot + 1) & mask;
-                    }
-                    self.buckets[slot] = bucket;
-                    placed += 1;
-                }
-            }
-        };
-        insert_all(old);
-        if let Some(rh) = phase2 {
-            insert_all(rh.fresh);
-        }
-        debug_assert_eq!(placed, self.waiting_keys);
-        self.occupied = placed;
-        self.rehash = phase1;
-        self.sync_growth();
-    }
-
     fn bump_epoch(&mut self) {
         self.occupied = 0;
         if self.epoch >= MAX_WAIT_EPOCH {
@@ -3071,7 +2826,6 @@ impl EphemeronWaitlist {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.rehash = None;
         self.nodes.clear();
         self.ready_head = NO_WAIT;
         self.ready_tail = NO_WAIT;
@@ -3347,19 +3101,15 @@ impl Heap {
             phase: Phase::Idle,
             gray: Gray::default(),
             weak: WeakLists::default(),
-            weak_dirty: false,
             weak_modes_dirty: false,
             mode_name: None,
             gc_name: None,
             empty_string: None,
             has_any_gc: false,
             has_any_weak_values: false,
-            gc_finalizers_dirty: false,
             udata_head: None,
             udata_seq: 0,
             finalizers: FinalizerQueue::default(),
-            staged_finalizers: StagedFinalizers::default(),
-            staged_weak_clears: StagedWeakClears::default(),
             ephemerons: EphemeronWaitlist::default(),
             fuel: Fuel {
                 left: fuel_left,
@@ -3703,7 +3453,6 @@ impl Heap {
     pub(crate) fn regray_thread(&mut self, id: LocalHandle) {
         if self.threads.force_gray(id) {
             self.gray.push(SlotVal::thread(id));
-            self.weak_dirty = true;
             self.count_gray();
         }
     }
@@ -3730,14 +3479,12 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn barrier(&mut self, value: SlotVal) {
         if value.is_gc_object() && self.phase == Phase::Marking {
-            if self.gray_value(value) {
-                self.weak_dirty = true;
-            }
+            self.gray_value(value);
             self.count_gray();
         }
     }
 
-    /// Counts what the collector's worklists (`gray`, `weak`, `finalizers`, `staged_finalizers`) grew by.
+    /// Counts what the collector's worklists (`gray`, `weak`, `finalizers`, `ephemerons`) grew by.
     /// They grow with paid work (a store, a trace, separation), so the count may pass the ceiling: the next
     /// check of the cap then collects or refuses.
     #[inline]
@@ -3745,8 +3492,6 @@ impl Heap {
         let grown = std::mem::take(&mut self.gray.grown)
             .saturating_add(std::mem::take(&mut self.weak.grown))
             .saturating_add(std::mem::take(&mut self.finalizers.grown))
-            .saturating_add(std::mem::take(&mut self.staged_finalizers.grown))
-            .saturating_add(std::mem::take(&mut self.staged_weak_clears.grown))
             .saturating_add(std::mem::take(&mut self.ephemerons.grown));
         self.memory = self.memory.saturating_add(grown);
     }
@@ -3977,76 +3722,68 @@ impl Heap {
         !self.raw_get(mt, SlotVal::string(gc_name)).is_nil()
     }
 
-    /// Commits `staged_finalizers[start..end]`: for each entry that is still unmarked, unfinalized, and has `__gc`,
-    /// unlinks it from `udata_unfinalized`, marks `finalized = true`, and appends it to `finalizers` (preserving
-    /// reverse creation order). Graying is deferred until `AtomicStage::RemarkFinalizers` once the entire batch has
-    /// committed so interrupted batches never trace newer finalizers before older ones are separated.
-    pub(crate) fn commit_staged_finalizers_range(&mut self, start: usize, end: usize) -> bool {
-        let mut committed = false;
-        for i in start..end {
-            let id = self.staged_finalizers.items[i];
-            if !self.userdata.is_marked(id)
-                && !self.userdata.get(id).is_finalized(id.index())
-                && self.has_gc_metamethod(id.index())
-            {
-                self.unlink_unfinalized_userdata(id.index());
-                self.finalizers.push_back(id);
-                committed = true;
-            }
-        }
-        self.count_gray();
-        committed
-    }
-
-    /// Atomically applies all staged dead weak-table clears and strong-table tombstone scrubs
-    /// collected during `AtomicStage::ClearWeak`. Returns `true` iff at least one weak-table entry
-    /// (excluding strong-table tombstone scrubs) was cleared.
-    pub(crate) fn apply_staged_weak_clears(&mut self) -> bool {
-        let mut cleared_weak = false;
-        let mut last_hash_table: Option<LocalHandle> = None;
-        let len = self.staged_weak_clears.items.len();
-        for i in 0..len {
-            let clear = self.staged_weak_clears.items[i];
-            let idx = clear.index as usize;
-            if clear.flags & 4 != 0 {
-                // Strong-table dead tombstone scrub: re-verify in case a fuel-paused ClearWeak
-                // resumed after a rehash, and preserve existing hash storage retention.
-                let should_scrub = self
-                    .tables
-                    .get(clear.table)
-                    .entries_get(idx)
-                    .is_some_and(|e| {
-                        e.value.is_nil()
-                            && e.key.is_gc_object()
-                            && !self.is_value_live_marked(e.key)
-                    });
-                if should_scrub {
-                    self.tables.get_mut(clear.table).clear_weak_entry(idx, true);
-                }
+    /// Takes the dead out of a table, whose weak keys or values nothing else may hold; whether any live entry was
+    /// cleared. Strings are values, which no table loses: a removed one keeps its place, where it may come again.
+    /// Any other removed key is forgotten with its object, whose slot another may get.
+    pub(crate) fn clear_dead(&mut self, id: LocalHandle, mode: WeakMode) -> bool {
+        let (weak_keys, weak_values) = match mode {
+            WeakMode::Strong => (false, false),
+            WeakMode::Keys => (true, false),
+            WeakMode::Values => (false, true),
+            WeakMode::Both => (true, true),
+        };
+        let mut cleared = false;
+        let items = if weak_values {
+            self.tables.get(id).array().len()
+        } else {
+            0
+        };
+        for index in 0..items {
+            let value = self.tables.get(id).array()[index];
+            if value.is_nil() {
                 continue;
             }
-            cleared_weak = true;
-            if clear.flags & 1 == 0 {
-                self.tables.get_mut(clear.table).clear_array_slot(idx);
+            if !self.is_weak_value_alive(value) {
+                self.tables.get_mut(id).clear_array_slot(index);
+                cleared = true;
             } else {
-                if let Some(prev) = last_hash_table
-                    && prev != clear.table
-                {
-                    let freed = self.tables.get_mut(prev).release_scrubbed_hash();
-                    self.memory = self.memory.saturating_sub(freed);
-                }
-                self.tables
-                    .get_mut(clear.table)
-                    .clear_weak_entry(idx, clear.flags & 2 != 0);
-                last_hash_table = Some(clear.table);
+                self.keep_string(value);
             }
         }
-        self.staged_weak_clears.items.clear();
-        if let Some(prev) = last_hash_table {
-            let freed = self.tables.get_mut(prev).release_scrubbed_hash();
-            self.memory = self.memory.saturating_sub(freed);
+        let entries = self.tables.get(id).entry_count();
+        crate::work::visit(crate::work::Work::Collector, (items + entries).max(1));
+        for index in 0..entries {
+            let (key, value) = self.tables.get(id).entry(index);
+            let key_died = !key.is_string() && !self.is_value_live_marked(key);
+            let lost = !value.is_nil()
+                && ((weak_keys && key_died) || (weak_values && !self.is_weak_value_alive(value)));
+            let forgotten = key_died && (lost || value.is_nil());
+            self.keep_string(key);
+            if lost || forgotten {
+                self.tables.get_mut(id).clear_weak_entry(index, forgotten);
+                cleared |= lost;
+            }
+            if !lost {
+                self.keep_string(value);
+            }
         }
-        cleared_weak
+        cleared
+    }
+
+    fn keep_string(&mut self, value: SlotVal) {
+        if let Some(string) = value.as_string() {
+            self.strings.mark_black(string);
+        }
+    }
+
+    /// The slots of all arenas, in use or not: a sweep looks at each.
+    pub(crate) fn slots(&self) -> usize {
+        self.strings.slots()
+            + self.tables.slots()
+            + self.functions.slots()
+            + self.cells.slots()
+            + self.userdata.slots()
+            + self.threads.slots()
     }
 
     /// Releases slots quarantined before the just-completed full GC cycle across all arenas.
@@ -4060,13 +3797,12 @@ impl Heap {
         self.refresh_arena_slack();
     }
 
-    /// Separates one live unfinalized userdata during `Lua::close` / `lua_close` if it has a non-nil `__gc` field.
-    pub(crate) fn separate_one_for_close(&mut self, idx: u32) {
+    /// Queues a userdata for its finalizer, if it has one.
+    pub(crate) fn separate_finalizer(&mut self, idx: u32) {
         if self.has_gc_metamethod(idx) {
             let id = self.userdata.id_at(idx);
             self.unlink_unfinalized_userdata(idx);
             self.finalizers.push_back(id);
-            self.count_gray();
         }
     }
 
@@ -4151,10 +3887,7 @@ impl Heap {
         if let Some(mt) = metatable {
             self.barrier(SlotVal::table(mt));
         }
-        if self.phase == Phase::Marking {
-            self.weak_dirty = true;
-            self.weak_modes_dirty = true;
-        }
+        self.weak_modes_dirty |= self.phase == Phase::Marking;
         self.tables.get_mut(id).metatable = metatable;
     }
 
@@ -4166,9 +3899,6 @@ impl Heap {
     ) {
         if let Some(mt) = metatable {
             self.barrier(SlotVal::table(mt));
-            if self.phase == Phase::Marking {
-                self.gc_finalizers_dirty = true;
-            }
         }
         self.userdata.get_mut(id).metatable = metatable;
     }
@@ -4233,8 +3963,7 @@ impl Heap {
                 SlotKind::Nil | SlotKind::Cell(_) => 0,
             });
         });
-        self.ephemerons.rehash(&hasher);
-        self.count_gray();
+        debug_assert_eq!(self.ephemerons.waiting_keys, 0);
     }
 
     /// Sets a cell's value (behind the barrier).
@@ -4414,7 +4143,6 @@ impl Heap {
         if self.phase == Phase::Marking {
             if self.tables.force_gray(id) {
                 self.gray.push(SlotVal::table(id));
-                self.weak_dirty = true;
             }
             self.count_gray();
         }
@@ -4508,7 +4236,6 @@ impl Heap {
         if self.phase == Phase::Marking {
             if self.functions.force_gray(id) {
                 self.gray.push(SlotVal::function(id));
-                self.weak_dirty = true;
             }
             self.count_gray();
         }
@@ -4630,7 +4357,7 @@ impl Heap {
             .ok()
             .filter(|&n| n < u32::MAX)
             .ok_or(LuaError::Limit(crate::Limit::Memory))?;
-        let work = self.userdata.total_slots() as u64
+        let work = self.userdata.slots() as u64
             + u64::from(count) * u64::from(1 + u32::BITS - count.leading_zeros());
         self.fuel
             .spend(1 + work / crate::vm::GC_OBJECTS_PER_FUEL as u64)
@@ -4719,18 +4446,11 @@ impl Heap {
     pub(crate) fn clear_existing(&mut self, table: LocalHandle, key: SlotVal) {
         let hash = self.key_hash(key);
         let cleared_mode = self.mode_name.is_some_and(|mode| key.eq_handle(mode));
-        let mark_weak_dirty = self.phase == Phase::Marking
-            && (cleared_mode || self.weak_mode(table) != WeakMode::Strong);
         let tbl = self.tables.get_mut(table);
         tbl.clear_existing(key, hash);
         if cleared_mode {
             tbl.meta_mode = WeakMode::Strong;
-            if self.phase == Phase::Marking {
-                self.weak_modes_dirty = true;
-            }
-        }
-        if mark_weak_dirty {
-            self.weak_dirty = true;
+            self.weak_modes_dirty |= self.phase == Phase::Marking;
         }
     }
 
@@ -4769,8 +4489,6 @@ impl Heap {
             WriteHash::Ready(self.key_hash(key))
         };
         let hasher = self.hasher;
-        let mark_weak_dirty = self.phase == Phase::Marking
-            && (updating_mode || self.weak_mode(t) != WeakMode::Strong);
         self.barrier(key);
         self.barrier(value);
         let ceiling = self
@@ -4819,15 +4537,9 @@ impl Heap {
         if self.phase == Phase::Marking {
             let new_array_len = self.tables.get(t).array().len();
             if new_array_len > old_array_len + 1 {
-                let mut grayed = false;
                 for idx in (old_array_len + 1)..new_array_len {
                     let migrated = self.tables.get(t).array()[idx];
-                    if migrated.is_gc_object() && self.gray_value(migrated) {
-                        grayed = true;
-                    }
-                }
-                if grayed {
-                    self.weak_dirty = true;
+                    self.gray_value(migrated);
                 }
                 self.count_gray();
             } else if new_array_len == 0 && old_array_len > 0 {
@@ -4850,19 +4562,9 @@ impl Heap {
             if matches!(new_meta_mode, WeakMode::Values | WeakMode::Both) {
                 self.has_any_weak_values = true;
             }
-            if self.phase == Phase::Marking {
-                self.weak_modes_dirty = true;
-            }
+            self.weak_modes_dirty |= self.phase == Phase::Marking;
         }
-        if mark_weak_dirty {
-            self.weak_dirty = true;
-        }
-        if updating_gc {
-            self.has_any_gc = true;
-            if self.phase == Phase::Marking {
-                self.gc_finalizers_dirty = true;
-            }
-        }
+        self.has_any_gc |= updating_gc;
         Ok(slot)
     }
 }
