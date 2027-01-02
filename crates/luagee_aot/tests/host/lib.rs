@@ -3732,8 +3732,8 @@ mod after_a_panic {
     }
 
     /// A lent host function that panics mid-call must be returned cleanly by its drop guard, and one that
-    /// replaces itself, collects, installs a replacement in the freed slot, and then panics must leave the
-    /// replacement intact and drop its own closure.
+    /// clears its global/table bindings, collects, installs and calls a replacement, and then panics must
+    /// leave the replacement intact and drop its own closure once the call unwinds and collects.
     #[test]
     fn a_host_function_that_panics_returns_its_slot_or_preserves_its_replacement() {
         for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
@@ -3756,8 +3756,8 @@ mod after_a_panic {
                     Ok(vec![Value::Number(10.0)])
                 );
 
-                // 2. Self-replacing host function: clears global & table ref, collects, installs a new host
-                //    function (reusing the slot), calls it, and then panics.
+                // 2. Self-replacing host function: clears global & table ref, collects while still rooted on
+                //    the call stack, installs a new host function, calls it, and then panics.
                 let holder = world.lua.vm().new_table().expect("holder");
                 world.lua.pin(Value::Table(holder)).expect("pin holder");
                 let collect = world.lua.global("collectgarbage").expect("collectgarbage");
@@ -3828,8 +3828,9 @@ mod after_a_panic {
     }
 }
 
-/// Self-replacing host functions: unregistering global and table entries, collecting garbage,
-/// and reusing the freed host-function slot mid-call (both directly and recursively).
+/// Self-replacing host functions: clearing global and table bindings, running GC while the active
+/// callee remains rooted on the call stack, installing and calling a replacement (directly and
+/// recursively), and verifying the old closure is collected after return.
 #[test]
 fn a_host_function_that_replaces_itself_and_collects_mid_call_runs_cleanly() {
     for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
@@ -3840,7 +3841,7 @@ fn a_host_function_that_replaces_itself_and_collects_mid_call_runs_cleanly() {
             let collect = world.lua.global("collectgarbage").expect("collectgarbage");
             world.lua.pin(collect).expect("pin collectgarbage");
 
-            // 1. Direct self-replacement + GC + slot reuse + immediate call to replacement.
+            // 1. Direct self-replacement + mid-call GC + immediate call to replacement.
             let sentinel = Arc::new(());
             let keep = sentinel.clone();
             let direct: HostFunction = Arc::new(move |vm, args| {
@@ -4000,7 +4001,7 @@ fn a_self_replacing_host_function_handles_tail_calls_errors_coroutines_and_fuel(
                 sentinel
             };
 
-            // 1. Tail call drops Lua's frame slot BEFORE the host function collects itself.
+            // 1. Tail call invokes the self-replacing host function (still rooted on the call stack until return).
             let s1 = install(world, "ok");
             let out = world
                 .exec(
@@ -4019,7 +4020,7 @@ fn a_self_replacing_host_function_handles_tail_calls_errors_coroutines_and_fuel(
             world.lua.collect().expect("collect");
             assert_eq!(Arc::strong_count(&s1), 1, "tail-called replacer dropped ({stress:?})");
 
-            // 2. Error raised after self-replacement + GC + slot reuse, caught by pcall.
+            // 2. Error raised after self-replacement + mid-call GC, caught by pcall.
             let s2 = install(world, "error");
             let out = world
                 .exec(
@@ -4069,7 +4070,7 @@ fn a_self_replacing_host_function_handles_tail_calls_errors_coroutines_and_fuel(
             world.lua.collect().expect("collect");
             assert_eq!(Arc::strong_count(&s3), 1, "coroutine replacer dropped ({stress:?})");
 
-            // 4. Fuel exhaustion mid-call after self-replacement + GC + slot reuse.
+            // 4. Fuel exhaustion mid-call after self-replacement + mid-call GC.
             #[cfg(feature = "counts")]
             {
                 let s4 = install(world, "fuel");

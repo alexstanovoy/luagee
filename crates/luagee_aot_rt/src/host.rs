@@ -2416,6 +2416,73 @@ mod tests {
         assert_eq!(lua.call(caller, &[]), Ok(vec![Value::Number(7.0)]));
         assert!(lua.tick_fuel_left() < 50_000);
     }
+
+    #[test]
+    fn hosted_give_back_preserves_freed_and_reused_slots() {
+        let mut hosted = Hosted::default();
+
+        // 1. Normal lend, nested (recursive) lend via `share`, and return restores `Hosting::Here`.
+        let first: HostFunction = Arc::new(|_, _| Ok(0));
+        let slot = hosted.add(Arc::clone(&first));
+        let (lent, give_back) = hosted.lend(slot);
+        assert!(give_back);
+        assert!(Arc::ptr_eq(&lent, &first));
+        assert!(matches!(hosted.functions[slot], Hosting::Lent));
+
+        let (nested, nested_give_back) = hosted.lend(slot);
+        assert!(!nested_give_back);
+        assert!(Arc::ptr_eq(&nested, &first));
+        hosted.give_back(slot, None);
+        assert!(matches!(hosted.functions[slot], Hosting::Lent));
+
+        hosted.give_back(slot, Some(lent));
+        assert!(matches!(hosted.functions[slot], Hosting::Here(_)));
+        drop(nested);
+
+        // 2. Removed while lent (`Hosting::Free`): stale `give_back` must not resurrect the old closure.
+        let (lent, give_back) = hosted.lend(slot);
+        assert!(give_back);
+        hosted.remove(slot);
+        assert!(matches!(hosted.functions[slot], Hosting::Free));
+        hosted.give_back(slot, Some(lent));
+        assert!(matches!(hosted.functions[slot], Hosting::Free));
+        assert_eq!(Arc::strong_count(&first), 1);
+
+        // 3. Removed and reused while lent (`Hosting::Here(replacement)`): stale `give_back` must
+        //    preserve the replacement instead of overwriting the slot with the old closure.
+        let old_sentinel = Arc::new(());
+        let old_keep = Arc::clone(&old_sentinel);
+        let old_fn: HostFunction = Arc::new(move |_, _| {
+            let _ = &old_keep;
+            Ok(0)
+        });
+        let replacement: HostFunction = Arc::new(|_, _| Ok(0));
+
+        let reused_slot = hosted.add(old_fn);
+        assert_eq!(reused_slot, slot);
+        let (lent_old, give_back) = hosted.lend(reused_slot);
+        assert!(give_back);
+
+        hosted.remove(reused_slot);
+        let replacement_slot = hosted.add(Arc::clone(&replacement));
+        assert_eq!(replacement_slot, reused_slot);
+
+        // Stale `give_back` sees `Hosting::Here(replacement)` instead of `Hosting::Lent` and drops `lent_old`.
+        hosted.give_back(reused_slot, Some(lent_old));
+        assert_eq!(
+            Arc::strong_count(&old_sentinel),
+            1,
+            "stale lent closure must be dropped instead of overwriting the reused slot"
+        );
+
+        let (current, current_give_back) = hosted.lend(reused_slot);
+        assert!(current_give_back);
+        assert!(
+            Arc::ptr_eq(&current, &replacement),
+            "reused slot must still hold the replacement host function"
+        );
+        hosted.give_back(reused_slot, Some(current));
+    }
 }
 
 #[cfg(test)]
