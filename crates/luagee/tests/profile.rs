@@ -1126,6 +1126,154 @@ return co('x')";
 }
 
 #[test]
+fn profile_metadata_memory_is_bounded_for_large_chunks_and_long_names() {
+    #[cfg(target_os = "linux")]
+    fn rss_kib() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        status
+            .lines()
+            .find(|l| l.starts_with("VmRSS:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+
+    // 1. 2,000 functions in a single 64 KB unnamed loadstring (both unused and executed).
+    for (label, line) in [
+        ("unused_2000", "f=function()end --0123456789012\\n"),
+        ("executed_2000", "(function()end)(); --012345678\\n"),
+    ] {
+        let limits = Limits::DEFAULT
+            .with_memory(8 << 20)
+            .with_fuel_per_call(2_000_000)
+            .with_fuel_per_tick(2_000_000);
+        let mut lua = Lua::new(limits, KEYS).unwrap();
+        let src = format!(
+            "local s = string.rep('{line}', 2000)\nlocal f = assert(loadstring(s))\nf()\nreturn #s"
+        );
+        let chunk = lua.load("nested_chunk", src.as_bytes()).unwrap();
+        #[cfg(target_os = "linux")]
+        let before_rss = rss_kib();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let out = lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        assert!(matches!(out.as_slice(), [Value::Number(n)] if *n > 60_000.0));
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(total_profile_fuel(&profile), spent, "{label}");
+        assert!(
+            profile.iter().all(|(s, _, _, _)| s.len() <= 1024),
+            "{label}: stored source name exceeded bound"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let rss_growth_mib = rss_kib().saturating_sub(before_rss) / 1024;
+            assert!(
+                rss_growth_mib < 24,
+                "{label}: quadratic RSS blowup detected ({rss_growth_mib} MiB)"
+            );
+        }
+    }
+
+    // 2. Repeated 1 MB explicit chunk names (both identical-prefix and distinct-prefix).
+    for (label, name_expr) in [
+        ("same_prefix_1mb", "pad .. i"),
+        ("distinct_prefix_1mb", "i .. pad"),
+    ] {
+        let limits = Limits::DEFAULT
+            .with_memory(8 << 20)
+            .with_fuel_per_call(10_000_000)
+            .with_fuel_per_tick(10_000_000);
+        let mut lua = Lua::new(limits, KEYS).unwrap();
+        let src = format!(
+            "local pad = string.rep('n', 1000000)\nfor i = 1, 60 do assert(loadstring('return 1', {name_expr}))() end"
+        );
+        let chunk = lua.load("long_names", src.as_bytes()).unwrap();
+        #[cfg(target_os = "linux")]
+        let before_rss = rss_kib();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(total_profile_fuel(&profile), spent, "{label}");
+        let total_name_bytes: usize = profile.iter().map(|(s, _, _, _)| s.len()).sum();
+        assert!(
+            total_name_bytes <= 128 * 1024,
+            "{label}: retained source bytes too large: {total_name_bytes}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let rss_growth_mib = rss_kib().saturating_sub(before_rss) / 1024;
+            assert!(
+                rss_growth_mib < 24,
+                "{label}: long chunk names blew up RSS ({rss_growth_mib} MiB)"
+            );
+        }
+    }
+
+    // 3. Sustained churn of thousands of distinct chunk names across ticks stays strictly bounded
+    //    and never misattributes capped chunks' fuel to their tracked caller.
+    let limits = Limits::DEFAULT
+        .with_memory(8 << 20)
+        .with_module_count(20_000)
+        .with_fuel_per_call(5_000_000)
+        .with_fuel_per_tick(5_000_000);
+    let mut lua = Lua::new(limits, KEYS).unwrap();
+    let churn = lua
+        .load(
+            "churn",
+            br#"
+local base = ...
+local pad = string.rep("x", 1024)
+local function run_one(id)
+    local f = assert(loadstring("local s = 0 for k = 1, 40 do s = s + k end return s", id .. ":" .. pad))
+    return f()
+end
+local total = 0
+for i = 1, 1000 do
+    total = total + run_one(base + i)
+end
+return total
+"#,
+        )
+        .unwrap();
+    lua.pin(churn).unwrap();
+    let mut run_one_fuels = Vec::new();
+    for tick in 0..6 {
+        lua.begin_tick();
+        lua.vm().reset_fuel_profile();
+        let out = lua
+            .call(churn, &[Value::Number((tick * 1000) as f64)])
+            .unwrap();
+        assert_eq!(out, vec![Value::Number(820_000.0)]);
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        run_one_fuels.push(fuel_of(&profile, "churn", 4, 7));
+        let total_name_bytes: usize = profile.iter().map(|(s, _, _, _)| s.len()).sum();
+        assert!(
+            total_name_bytes <= 4 << 20,
+            "tick {tick}: retained source bytes exceeded metadata cap: {total_name_bytes}"
+        );
+        if tick == 5 {
+            assert!(
+                profile.len() <= 4,
+                "tick 5 should not allocate new entries after hitting metadata cap: len={}",
+                profile.len()
+            );
+        }
+    }
+    // `run_one` runs identical work on tick 0 (before cap) and tick 5 (after cap); capped dynamic
+    // chunks must not spill their loop fuel onto `run_one`.
+    assert_eq!(
+        run_one_fuels[0], run_one_fuels[5],
+        "capped dynamic chunks polluted caller fuel: {run_one_fuels:?}"
+    );
+}
+
+#[test]
 fn host_pcall_native_handler_tail_error_export_and_host_collect_contract() {
     let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
     let boom = lua

@@ -1249,6 +1249,12 @@ fn run_hot_loop<const FLAT: bool>(
                             if next_proto_id == u32::MAX {
                                 break 'hot_frame;
                             }
+                            #[cfg(feature = "profile")]
+                            if next_proto.profile_id.load(Ordering::Relaxed)
+                                == super::PROFILE_UNREGISTERED
+                            {
+                                break 'hot_frame;
+                            }
                             let next_env = *next_env;
                             fill_uv_inline_mode::<FLAT>(
                                 &mut hot.uv_inline,
@@ -1352,6 +1358,12 @@ fn run_hot_loop<const FLAT: bool>(
                         if id == u32::MAX {
                             break 'hot_frame;
                         }
+                        #[cfg(feature = "profile")]
+                        if next_proto.profile_id.load(Ordering::Relaxed)
+                            == super::PROFILE_UNREGISTERED
+                        {
+                            break 'hot_frame;
+                        }
                         let params = usize::from(next_proto.params);
                         let registers = next_proto.registers;
                         let caller = *frames.last().expect("a running frame");
@@ -1435,6 +1447,10 @@ fn run_hot_loop<const FLAT: bool>(
                         };
                         let pid = cp.pool_id.load(Ordering::Relaxed);
                         if pid == u32::MAX {
+                            break 'hot_frame;
+                        }
+                        #[cfg(feature = "profile")]
+                        if cp.profile_id.load(Ordering::Relaxed) == super::PROFILE_UNREGISTERED {
                             break 'hot_frame;
                         }
                         fill_uv_inline_mode::<FLAT>(&mut hot.uv_inline, cuv, cp, heap);
@@ -2837,6 +2853,10 @@ impl Vm {
             } else {
                 fallback_proto.as_deref().expect("fallback proto")
             };
+            #[cfg(feature = "profile")]
+            if proto.profile_id.load(Ordering::Relaxed) == super::PROFILE_UNREGISTERED {
+                let _ = self.register_profile_slot(proto);
+            }
             let mut code = &proto.code[..];
             macro_rules! synced {
                 ($expr:expr) => {{

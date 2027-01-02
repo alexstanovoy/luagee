@@ -536,15 +536,18 @@ impl Vm {
     /// Cumulative fuel attributed to each executed Lua function on this VM, as
     /// `(source, line, last_line, fuel)`.
     ///
-    /// `source` is the chunk's source name with any leading `@` stripped, `line` is the 1-based
-    /// definition line (`0` for top-level chunks), and `last_line` is the 1-based closing line (or
-    /// the chunk's last line). Entries survive prototype garbage collection, exclude functions with
-    /// zero attributed fuel, and are sorted deterministically by `fuel` descending with ties broken
-    /// by `(source, line, last_line)` ascending.
+    /// `source` is the chunk's source name with any leading `@` stripped (truncated at a UTF-8
+    /// boundary if longer than 1,024 bytes), `line` is the 1-based definition line (`0` for
+    /// top-level chunks), and `last_line` is the 1-based closing line (or the chunk's last line).
+    /// Entries survive prototype garbage collection, exclude functions with zero attributed fuel,
+    /// and are sorted deterministically by `fuel` descending with ties broken by
+    /// `(source, line, last_line)` ascending.
     ///
     /// Fuel spent outside any Lua function (for example, host-triggered [`crate::Lua::collect`]
     /// finalizer entry charges or direct host calls to native functions) is excluded from
-    /// per-function attribution.
+    /// per-function attribution. Profile metadata is bounded to prevent unbounded memory growth
+    /// under dynamic chunk churn; once the metadata cap is reached, newly encountered functions
+    /// are omitted without misattributing their fuel to tracked callers.
     #[cfg(feature = "profile")]
     #[must_use]
     pub fn fuel_by_function(&self) -> Vec<(String, u32, u32, u64)> {

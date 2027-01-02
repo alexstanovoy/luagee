@@ -556,18 +556,57 @@ impl RunCache {
 #[cfg(feature = "profile")]
 pub(crate) const PROFILE_UNREGISTERED: u32 = u32::MAX;
 
+/// Sentinel `Proto::profile_id` value when `FuelProfile` has reached its metadata cap.
+/// Fuel recorded against this slot still advances `FuelProfile::attributed` so capped functions
+/// never spill their fuel onto tracked callers.
+#[cfg(feature = "profile")]
+pub(crate) const PROFILE_UNTRACKED: u32 = u32::MAX - 1;
+
+/// Maximum UTF-8 byte length stored per unique chunk source name in `FuelProfile` (4x
+/// `ModuleName::MAX_LENGTH`, preserving all real module and file names verbatim while preventing
+/// giant unnamed `loadstring` texts or explicit chunk names from inflating profile memory).
+#[cfg(feature = "profile")]
+const PROFILE_MAX_SOURCE_BYTES: usize = 1024;
+
+/// Maximum total metadata bytes retained by `FuelProfile` across sources and function entries.
+#[cfg(feature = "profile")]
+const PROFILE_MAX_METADATA_BYTES: usize = 4 << 20;
+
+/// Conservative per-source overhead (`Arc<str>` header + `BTreeSet` node storage).
+#[cfg(feature = "profile")]
+const PROFILE_SOURCE_OVERHEAD: usize = 64;
+
+/// Conservative per-entry overhead (`FuelEntry` + `BTreeMap` node storage).
+#[cfg(feature = "profile")]
+const PROFILE_ENTRY_OVERHEAD: usize = 96;
+
+#[cfg(feature = "profile")]
+fn truncate_utf8_bytes(bytes: &[u8], max: usize) -> &[u8] {
+    if bytes.len() <= max {
+        return bytes;
+    }
+    let mut cut = max;
+    let floor = max.saturating_sub(3);
+    while cut > floor && (bytes[cut] & 0xc0) == 0x80 {
+        cut -= 1;
+    }
+    &bytes[..cut]
+}
+
 /// Per-VM cumulative fuel totals keyed by `(source, line, last_line)` and indexed by `Proto::profile_id`.
 #[cfg(feature = "profile")]
 pub(crate) struct FuelProfile {
     entries: Vec<FuelEntry>,
-    index: BTreeMap<(String, u32, u32), u32>,
+    index: BTreeMap<(Arc<str>, u32, u32), u32>,
+    sources: std::collections::BTreeSet<Arc<str>>,
+    bytes: usize,
     pub(crate) attributed: u64,
     pub(crate) last_id: u32,
 }
 
 #[cfg(feature = "profile")]
 struct FuelEntry {
-    source: String,
+    source: Arc<str>,
     line: u32,
     last_line: u32,
     fuel: u64,
@@ -579,29 +618,57 @@ impl FuelProfile {
         Self {
             entries: Vec::new(),
             index: BTreeMap::new(),
+            sources: std::collections::BTreeSet::new(),
+            bytes: 0,
             attributed: 0,
             last_id: PROFILE_UNREGISTERED,
         }
     }
 
-    pub(crate) fn intern(&mut self, source: String, line: u32, last_line: u32) -> u32 {
-        let key = (source, line, last_line);
-        if let Some(&id) = self.index.get(&key) {
+    pub(crate) fn intern(&mut self, source: &str, line: u32, last_line: u32) -> u32 {
+        if let Some(shared) = self.sources.get(source).cloned() {
+            let key = (shared, line, last_line);
+            if let Some(&id) = self.index.get(&key) {
+                return id;
+            }
+            let Ok(id) = u32::try_from(self.entries.len()) else {
+                return PROFILE_UNTRACKED;
+            };
+            if id >= PROFILE_UNTRACKED
+                || self.bytes.saturating_add(PROFILE_ENTRY_OVERHEAD) > PROFILE_MAX_METADATA_BYTES
+            {
+                return PROFILE_UNTRACKED;
+            }
+            self.entries.push(FuelEntry {
+                source: Arc::clone(&key.0),
+                line,
+                last_line,
+                fuel: 0,
+            });
+            self.index.insert(key, id);
+            self.bytes += PROFILE_ENTRY_OVERHEAD;
             return id;
         }
         let Ok(id) = u32::try_from(self.entries.len()) else {
-            return PROFILE_UNREGISTERED;
+            return PROFILE_UNTRACKED;
         };
-        if id == PROFILE_UNREGISTERED {
-            return PROFILE_UNREGISTERED;
+        let added = PROFILE_SOURCE_OVERHEAD
+            .saturating_add(source.len())
+            .saturating_add(PROFILE_ENTRY_OVERHEAD);
+        if id >= PROFILE_UNTRACKED || self.bytes.saturating_add(added) > PROFILE_MAX_METADATA_BYTES
+        {
+            return PROFILE_UNTRACKED;
         }
+        let shared: Arc<str> = source.into();
+        self.sources.insert(Arc::clone(&shared));
         self.entries.push(FuelEntry {
-            source: key.0.clone(),
-            line: key.1,
-            last_line: key.2,
+            source: Arc::clone(&shared),
+            line,
+            last_line,
             fuel: 0,
         });
-        self.index.insert(key, id);
+        self.index.insert((shared, line, last_line), id);
+        self.bytes += added;
         id
     }
 
@@ -614,6 +681,9 @@ impl FuelProfile {
             entry.fuel = entry.fuel.saturating_add(amount);
             self.attributed = self.attributed.saturating_add(amount);
             self.last_id = id;
+        } else if id == PROFILE_UNTRACKED {
+            self.attributed = self.attributed.saturating_add(amount);
+            self.last_id = PROFILE_UNTRACKED;
         }
     }
 
@@ -624,7 +694,7 @@ impl FuelProfile {
             .filter(|entry| entry.fuel > 0)
             .map(|entry| {
                 (
-                    entry.source.clone(),
+                    entry.source.to_string(),
                     entry.line,
                     entry.last_line,
                     entry.fuel,
@@ -1424,8 +1494,6 @@ impl Vm {
 
     /// Registers a single compiled prototype in `self.proto_pool`, returning its stable slot ID.
     pub(crate) fn register_proto(&mut self, proto: &Arc<Proto>) -> u32 {
-        #[cfg(feature = "profile")]
-        let _ = self.profile_id_of(proto);
         let existing = proto.pool_id.load(Ordering::Relaxed);
         if existing != u32::MAX {
             return existing;
@@ -1578,10 +1646,16 @@ impl Vm {
     #[cfg(feature = "profile")]
     #[cold]
     #[inline(never)]
-    fn register_profile_slot(&mut self, proto: &Proto) -> u32 {
+    pub(crate) fn register_profile_slot(&mut self, proto: &Proto) -> u32 {
         let raw = self.heap.string(proto.source);
         let bytes = raw.strip_prefix(b"@").unwrap_or(raw);
-        let source = String::from_utf8_lossy(bytes).into_owned();
+        let truncated = truncate_utf8_bytes(bytes, PROFILE_MAX_SOURCE_BYTES);
+        let source = String::from_utf8_lossy(truncated);
+        let source = if source.len() > PROFILE_MAX_SOURCE_BYTES {
+            &source[..source.floor_char_boundary(PROFILE_MAX_SOURCE_BYTES)]
+        } else {
+            &source
+        };
         let id = self.fuel_profile.intern(source, proto.line, proto.end_line);
         proto.profile_id.store(id, Ordering::Relaxed);
         id
