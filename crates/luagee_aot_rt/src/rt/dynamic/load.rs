@@ -22,8 +22,8 @@ use super::{Fault, Loaded, Loader, run};
 fn estimate(source: &[u8], tree: &ParsedChunk) -> usize {
     let count = |word: &[u8]| source.windows(word.len()).filter(|w| *w == word).count();
     tree.size / 2
-        + 128 * (count(b"function") + count(b"for") + count(b"while") + count(b"repeat"))
-        + 64 * (count(b"=") + count(b"if"))
+        + 168 * (count(b"function") + count(b"for") + count(b"while") + count(b"repeat"))
+        + 72 * (count(b"=") + count(b"if"))
 }
 
 /// Puts the two searchers into `package.loaders`.

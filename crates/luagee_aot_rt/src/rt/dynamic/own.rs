@@ -56,11 +56,9 @@ impl Code {
             .sum();
         UNIT.saturating_add(FUNCTION)
             .saturating_add(self.constants.len().saturating_mul(size_of::<Value>()))
-            .saturating_add(
-                self.ops
-                    .len()
-                    .saturating_mul(size_of::<Op>() + size_of::<Site>()),
-            )
+            .saturating_add(self.ops.len().saturating_mul(
+                size_of::<Op>() + size_of::<Site>() + size_of::<std::sync::atomic::AtomicU32>(),
+            ))
             .saturating_add(made)
             .saturating_add(forms)
     }
@@ -239,6 +237,9 @@ fn unit(code: Code, texts: u32, (line, end_line): (u32, u32)) -> Unit {
         ..*site
     };
     let function = Function {
+        hints: std::iter::repeat_with(Default::default)
+            .take(code.ops.len())
+            .collect(),
         sites: code.ops.iter().map(site).collect(),
         ops: code.ops.iter().map(|(op, _)| *op).collect(),
         params: code.params,

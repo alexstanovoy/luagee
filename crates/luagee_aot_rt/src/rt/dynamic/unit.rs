@@ -183,6 +183,8 @@ pub struct Function {
     pub ops: Box<[Op]>,
     /// Where each is, and how its operands are written.
     pub sites: Box<[Site]>,
+    /// Where among a table's hash entries each found its key the last time: most tables one meets are made alike.
+    pub hints: Box<[std::sync::atomic::AtomicU32]>,
     pub params: u32,
     pub vararg: bool,
     /// Strictly frame-blind as an `xpcall` handler: zero calls, globals, metamethods, allocations, or backward jumps.
@@ -214,7 +216,7 @@ pub struct Unit {
 /// What a text takes besides its bytes, and a function besides its instructions: the same on every platform.
 #[cfg(feature = "open")]
 const TEXT: usize = 16;
-pub(super) const FUNCTION: usize = 64;
+pub(super) const FUNCTION: usize = 80;
 /// And one of either kind of what a function makes.
 pub(super) const MADE: usize = 48;
 
@@ -225,6 +227,7 @@ const _: () = {
     assert!(size_of::<Value>() == 8);
     assert!(size_of::<Op>() == 16);
     assert!(size_of::<Site>() == 16);
+    assert!(size_of::<std::sync::atomic::AtomicU32>() == 4);
     assert!(size_of::<Capture>() == 8);
     assert!(size_of::<Other>() == 16);
     assert!(size_of::<Part>() == 1);
@@ -246,7 +249,10 @@ impl Unit {
         let texts = self.texts.iter().map(|text| TEXT + text.len());
         let functions = self.functions.iter().map(|f| {
             FUNCTION
-                + f.ops.len() * (size_of::<Op>() + size_of::<Site>())
+                + f.ops.len()
+                    * (size_of::<Op>()
+                        + size_of::<Site>()
+                        + size_of::<std::sync::atomic::AtomicU32>())
                 + f.captures.len() * size_of::<Capture>()
         });
         UNIT + self.constants.len() * size_of::<Value>()

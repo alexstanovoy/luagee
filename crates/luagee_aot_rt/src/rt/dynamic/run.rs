@@ -14,15 +14,21 @@ use super::super::{CALL, CALL_DEPTH, Func, NATIVE, NIL, STACK_LIMIT, Step, Tm, V
 use super::unit::{Capture, Function, Op, Other, Place, Unit, Want, Whose};
 use super::{LOADED, Rest, unit_of};
 
-/// What an activation asks for.
+/// What an activation asks for. What it is asked with stays in the activation: as a part of this it would be returned through
+/// memory, and the processor waits for that on every call.
+#[derive(Clone, Copy)]
 enum Next {
-    /// It is over, with so many results where its arguments were.
-    Returned(usize),
-    Call(Value, Args),
+    /// It is over, with `given.n` results where its arguments were.
+    Returned,
+    /// `called`, with what is `given`.
+    Call,
     /// The same of a function whose compiled code can surely run.
-    Compiled(Value, Args),
-    Metamethod(Step),
+    Compiled,
+    /// `step`.
+    Metamethod,
 }
+
+const _: () = assert!(size_of::<Next>() == 1);
 
 /// What becomes of what that gives.
 #[derive(Clone, Copy)]
@@ -59,6 +65,10 @@ struct Activation {
     /// Packed `(lua_offset, stack_offset)` above `vm.x.resume_base` (for resyncing across coroutine yields).
     depth_offset: u64,
     after: After,
+    /// What is asked for, or returned.
+    called: Value,
+    given: Args,
+    step: Step,
     /// Of one of the program's own functions: the variables there is one of in the program are others here.
     fresh: bool,
     /// The same: a variable all code knows the value of has another. What is made from here on takes all it uses along.
@@ -126,6 +136,10 @@ pub(super) fn go_on_suspendable(cx: Cx, rest: Rest) -> Body {
 }
 
 /// Outcome of handing a left compiled frame over to the evaluator.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one-shot handoff immediately unwrapped by go_on without heap allocation"
+)]
 enum Resumed {
     Continue(Activation),
     /// Left right after a tail call (`Op::Tail`): its results are already at `rest.base`.
@@ -146,17 +160,17 @@ impl Activation {
         let mut next = self.run(vm)?;
         loop {
             next = match next {
-                Next::Returned(n) => return Ok(n),
-                Next::Call(f, a) => {
-                    let given = vm.call_any(f, a);
+                Next::Returned => return Ok(self.given.n),
+                Next::Call => {
+                    let given = vm.call_any(self.called, self.given);
                     self.returned(vm, given)?
                 }
-                Next::Compiled(f, a) => {
-                    let given = vm.call(f, a);
+                Next::Compiled => {
+                    let given = vm.call(self.called, self.given);
                     self.returned(vm, given)?
                 }
-                Next::Metamethod(step) => {
-                    let value = vm.finish(step, &self.site())?;
+                Next::Metamethod => {
+                    let value = vm.finish(self.step, &self.site())?;
                     self.told(vm, value)?
                 }
             }
@@ -180,9 +194,9 @@ impl Activation {
         let mut next = cx.with(|vm| self.run(vm))?;
         loop {
             next = match next {
-                Next::Returned(n) => return Ok(n),
-                Next::Call(f, a) => {
-                    let given = async_rt::call_any(cx, f, a).await;
+                Next::Returned => return Ok(self.given.n),
+                Next::Call => {
+                    let given = async_rt::call_any(cx, self.called, self.given).await;
                     cx.with(|vm| {
                         let synced = vm.sync_resumed_depth(self.depth_offset);
                         self.depth = synced as u32;
@@ -190,8 +204,8 @@ impl Activation {
                         self.returned(vm, given)
                     })?
                 }
-                Next::Compiled(f, a) => {
-                    let given = async_rt::call(cx, f, a).await;
+                Next::Compiled => {
+                    let given = async_rt::call(cx, self.called, self.given).await;
                     cx.with(|vm| {
                         let synced = vm.sync_resumed_depth(self.depth_offset);
                         self.depth = synced as u32;
@@ -199,9 +213,9 @@ impl Activation {
                         self.returned(vm, given)
                     })?
                 }
-                Next::Metamethod(step) => {
+                Next::Metamethod => {
                     let site = self.site();
-                    let value = async_rt::finish(cx, step, &site).await?;
+                    let value = async_rt::finish(cx, self.step, &site).await?;
                     cx.with(|vm| {
                         let synced = vm.sync_resumed_depth(self.depth_offset);
                         self.depth = synced as u32;
@@ -296,6 +310,9 @@ impl Activation {
             stack_depth,
             depth_offset,
             after: After::Nothing,
+            called: NIL,
+            given: Args { base: 0, n: 0 },
+            step: Step::Value(NIL),
             fresh: way == Way::Afresh,
             odd: false,
             suspends: false,
@@ -320,6 +337,9 @@ impl Activation {
             stack_depth,
             depth_offset,
             after: After::Nothing,
+            called: NIL,
+            given: Args { base: 0, n: 0 },
+            step: Step::Value(NIL),
             fresh: false,
             odd: false,
             suspends: false,
@@ -414,7 +434,10 @@ impl Activation {
             let own = self.is_own();
             let op = self.function().ops[self.at];
             self.at += 1;
-            if !own || vm.x.unordered && self.turns(op) {
+            if match own {
+                false => vm.debt > 0 || self.turns(op),
+                true => vm.x.unordered && self.turns(op),
+            } {
                 vm.poll_openly(&[])?;
             }
             if let Some(next) = self.step(vm, op)? {
@@ -512,6 +535,10 @@ impl Activation {
             }
             Op::Global(name) => {
                 let (globals, name) = (self.globals(vm), self.text(name));
+                if let Some(value) = self.found(vm, globals, name)? {
+                    vm.push(value)?;
+                    return Ok(None);
+                }
                 let step = vm.index_step(globals, name, &self.site())?;
                 return self.finish(vm, step, After::Push);
             }
@@ -523,6 +550,13 @@ impl Activation {
             Op::Rest(want) => self.rest(vm, want)?,
             Op::Index => {
                 let (key, object) = (vm.pop(), vm.pop());
+                if object.is_table()
+                    && let Some(value) = self.found(vm, object, key)?
+                {
+                    vm.stack[vm.top] = value;
+                    vm.top += 1;
+                    return Ok(None);
+                }
                 let step = vm.index_step(object, key, &self.site())?;
                 return self.finish(vm, step, After::Push);
             }
@@ -536,11 +570,23 @@ impl Activation {
                 let object = vm.stack[vm.top - 1];
                 // The function goes below the object, once it is found.
                 vm.push(object)?;
+                if object.is_table()
+                    && let Some(value) = self.found(vm, object, self.text(name))?
+                {
+                    let place = vm.top - 2;
+                    vm.stack[place] = value;
+                    return Ok(None);
+                }
                 let step = vm.index_step(object, self.text(name), &self.site())?;
                 return self.finish(vm, step, After::Place(vm.top - 2));
             }
             Op::Arithmetic(op) => {
                 let (b, a) = (vm.pop(), vm.pop());
+                if a.is_num() && b.is_num() {
+                    vm.stack[vm.top] = Value::num(op.apply(vm.x.math, a.f(), b.f()));
+                    vm.top += 1;
+                    return Ok(None);
+                }
                 let step = vm.arith_step(op, a, b, &self.site())?;
                 return self.finish(vm, step, After::Push);
             }
@@ -560,12 +606,32 @@ impl Activation {
             }
             Op::Equal => {
                 let (b, a) = (vm.pop(), vm.pop());
+                if a.is_num() && b.is_num() || a == NIL || b == NIL {
+                    let equal = if a.is_num() && b.is_num() {
+                        a.f() == b.f()
+                    } else {
+                        a == b
+                    };
+                    vm.stack[vm.top] = Value::bool(equal);
+                    vm.top += 1;
+                    return Ok(None);
+                }
                 let step = vm.eq_step(a, b)?;
                 return self.finish(vm, step, After::Test(true));
             }
             Op::Less { or_equal, swapped } => {
                 let (b, a) = (vm.pop(), vm.pop());
                 let (a, b) = if swapped { (b, a) } else { (a, b) };
+                if a.is_num() && b.is_num() {
+                    let less = if or_equal {
+                        a.f() <= b.f()
+                    } else {
+                        a.f() < b.f()
+                    };
+                    vm.stack[vm.top] = Value::bool(less);
+                    vm.top += 1;
+                    return Ok(None);
+                }
                 let (step, inverted) = match or_equal {
                     true => vm.le_step(a, b, &self.site())?,
                     false => (vm.lt_step(a, b, &self.site())?, false),
@@ -662,6 +728,35 @@ impl Activation {
         Ok(None)
     }
 
+    /// A field a table has, or the one its `__index` is, looked for first where the last one like it was. None leaves
+    /// everything as it was, for the whole way.
+    #[inline(always)]
+    fn found(&self, vm: &mut Vm, object: Value, key: Value) -> R<Option<Value>> {
+        if key.is_num() {
+            let value = vm.get(object, key);
+            return Ok((value != NIL).then_some(value));
+        }
+        let hint = &self.function().hints[self.at - 1];
+        let value = hinted(vm, object, key, hint);
+        if value != NIL {
+            return Ok(Some(value));
+        }
+        let meta = vm.tables[object.at()].meta;
+        if meta == 0 {
+            return Ok(None);
+        }
+        let next = vm.metamethod_of(meta, Tm::Index);
+        if !next.is_table() {
+            return Ok(None);
+        }
+        let value = hinted(vm, next, key, hint);
+        if value == NIL {
+            return Ok(None);
+        }
+        vm.pay(1_u64)?;
+        Ok(Some(value))
+    }
+
     // --- what is called -------------------------------------------------------------------------------------
 
     /// Goes on with an operation's value, or asks for the metamethod that gives it.
@@ -672,7 +767,8 @@ impl Activation {
             Step::Call(..) => {
                 vm.depth = self.depth;
                 vm.stack_depth = self.stack_depth;
-                Ok(Some(Next::Metamethod(step)))
+                self.step = step;
+                Ok(Some(Next::Metamethod))
             }
         }
     }
@@ -714,7 +810,8 @@ impl Activation {
                 self.after = After::Join(first, count);
                 vm.depth = self.depth;
                 vm.stack_depth = self.stack_depth;
-                Ok(Some(Next::Metamethod(step)))
+                self.step = step;
+                Ok(Some(Next::Metamethod))
             }
         }
     }
@@ -732,7 +829,8 @@ impl Activation {
         self.after = After::Results(at, want);
         vm.depth = self.depth;
         vm.stack_depth = self.stack_depth;
-        Next::Call(f, arguments(vm, at))
+        (self.called, self.given) = (f, arguments(vm, at));
+        Next::Call
     }
 
     /// Goes on with what a call gave: the results are where its arguments were.
@@ -762,7 +860,8 @@ impl Activation {
             }
             After::Tail => {
                 let n = given.map_err(|e| vm.in_tail(e, &self.site()))?;
-                Ok(Next::Returned(n))
+                self.given.n = n;
+                Ok(Next::Returned)
             }
             _ => unreachable!("a call gives a list"),
         }
@@ -830,7 +929,8 @@ impl Activation {
             };
             let packed = u64::from(self.depth) | (u64::from(self.stack_depth) << 32);
             vm.set_tail_depth(f, packed, 4);
-            return Ok(Some(Next::Compiled(f, a)));
+            (self.called, self.given) = (f, a);
+            return Ok(Some(Next::Compiled));
         }
         vm.stack.copy_within(a.base..a.base + a.n, self.home);
         let a = Args {
@@ -857,7 +957,8 @@ impl Activation {
     /// Ends with all from a place on as results.
     fn leave(&mut self, vm: &mut Vm, at: usize) -> Next {
         vm.stack.copy_within(at..vm.top, self.home);
-        Next::Returned(vm.top - at)
+        self.given.n = vm.top - at;
+        Next::Returned
     }
 
     // --- the program's own functions ------------------------------------------------------------------------
@@ -1046,6 +1147,22 @@ impl Activation {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// The value of a key that is no number, looked for where the hint says first.
+#[inline(always)]
+fn hinted(vm: &Vm, object: Value, key: Value, hint: &std::sync::atomic::AtomicU32) -> Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    match vm.tables[object.at()].hash.get(hint.load(Relaxed) as usize) {
+        Some(entry) if entry.key == key => entry.value,
+        _ => {
+            let (value, place) = vm.get_entry(object, key);
+            if place != usize::MAX {
+                hint.store(place as u32, Relaxed);
+            }
+            value
+        }
     }
 }
 

@@ -305,6 +305,9 @@ impl Compiler<'_> {
         let under = self.under.pop().expect("pushed above");
         let frame_blind = is_frame_blind_ops(&under.ops);
         self.functions[number as usize] = Function {
+            hints: std::iter::repeat_with(Default::default)
+                .take(under.ops.len())
+                .collect(),
             ops: under.ops.into(),
             sites: under.sites.into(),
             params: under.params,
