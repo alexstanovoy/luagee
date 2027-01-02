@@ -29,7 +29,6 @@ use crate::proto::{
 use crate::value::{LocalHandle, SlotKind, SlotVal};
 use crate::vm::LuaError;
 use crate::work::{self, Work, WorkSink};
-use luagee_syntax::fuel::FuelAnalyzer;
 use luagee_syntax::lower::{
     Backend, CaptureSource, CmpKind, ConstValue, Inst, LoopBack, Lower, Operand, Var,
 };
@@ -63,7 +62,6 @@ pub(crate) fn compile(
         source,
         fns: Vec::new(),
         charged_protos: 0,
-        fuel_analyzer: FuelAnalyzer::for_chunk(&parsed.block, &parsed.captured),
     };
     let mut lower = Lower::new(backend, &parsed.captured, max_depth, max_upvalues);
     match lower.lower_chunk(&parsed.block, parsed.end_line) {
@@ -405,7 +403,6 @@ struct BytecodeBackend<'h> {
     source: LocalHandle,
     fns: Vec<FnCode>,
     charged_protos: usize,
-    fuel_analyzer: FuelAnalyzer,
 }
 
 impl BytecodeBackend<'_> {
@@ -498,11 +495,6 @@ impl Backend for BytecodeBackend<'_> {
     #[inline(always)]
     fn pc(&self) -> usize {
         self.fns.last().expect("active function").code.len()
-    }
-
-    #[inline(always)]
-    fn fuel_analyzer(&mut self) -> Option<&mut FuelAnalyzer> {
-        Some(&mut self.fuel_analyzer)
     }
 
     fn declare_local(&mut self, name: &Name, register: u8, captured: bool) -> usize {
@@ -721,7 +713,6 @@ mod tests {
                 ..FnCode::default()
             }],
             charged_protos: 0,
-            fuel_analyzer: FuelAnalyzer::new(),
         };
         let last_cached = u32::from(u16::MAX);
         let long = last_cached + 1;

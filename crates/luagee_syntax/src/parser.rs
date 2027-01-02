@@ -84,6 +84,10 @@ impl CaptureTracker {
         }
     }
 
+    fn next_id(&self) -> u32 {
+        self.captured.len() as u32
+    }
+
     fn declare(&mut self, name: &Name, work: &mut impl WorkSink) -> usize {
         let id = self.captured.len();
         self.captured.push(false);
@@ -636,6 +640,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                     return Ok(Statement::LocalFunction {
                         name,
                         body: Box::new(body),
+                        decl: id as u32,
                     });
                 }
                 let mut names = vec![self.name()?];
@@ -649,6 +654,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                 } else {
                     Vec::new()
                 };
+                let first_decl = self.captures.next_id();
                 for name in &names {
                     self.captures.declare(name, &mut self.work);
                 }
@@ -656,6 +662,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                     names,
                     values,
                     line,
+                    first_decl,
                 })
             }
             Token::DoubleColon => {
@@ -724,7 +731,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                 };
                 self.expect(Token::Do, "do")?;
                 self.captures.begin_block();
-                self.captures.declare(&first, &mut self.work);
+                let decl = self.captures.declare(&first, &mut self.work) as u32;
                 let body = self.block()?;
                 self.captures.end_block(&mut self.work);
                 self.expect_match(Token::End, "end", "for", line)?;
@@ -735,6 +742,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                     step,
                     body,
                     line,
+                    decl,
                 })
             }
             Token::Comma | Token::In => {
@@ -748,6 +756,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                 let values = self.expr_list()?;
                 self.expect(Token::Do, "do")?;
                 self.captures.begin_block();
+                let first_decl = self.captures.next_id();
                 for name in &names {
                     self.captures.declare(name, &mut self.work);
                 }
@@ -760,6 +769,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
                     body,
                     line,
                     call_line,
+                    first_decl,
                 })
             }
             _ => Err(self.error_near("'=' or 'in' expected")),
@@ -825,6 +835,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
             }
         }
         self.expect(Token::RightParen, ")")?;
+        let first_decl = self.captures.next_id();
         self.captures.begin_function(&params, &mut self.work);
         let body = self.block_contents()?;
         self.captures.end_function(&mut self.work);
@@ -837,6 +848,7 @@ impl<W: WorkSink> Parser<'_, '_, W> {
             body,
             line,
             end_line,
+            first_decl,
         })
     }
 

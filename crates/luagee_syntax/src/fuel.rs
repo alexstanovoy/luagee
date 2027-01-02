@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use luagee_core::fuel::{CELL_COST, CLOSURE_COST, TABLE_COST, VALUES_PER_FUEL};
 
-use crate::ast::{BinOp, Block, Expr, ExprKind, Field, FunctionBody, Statement};
+use crate::ast::{BinOp, Block, Expr, ExprKind, Field, Statement};
 use crate::parser::CaptureMode;
 
 /// Fuel charged before every iterator invocation in a generic `for` loop.
@@ -192,59 +192,47 @@ pub const fn numeric_for_body_burn(entry_weight: u32) -> u32 {
 /// Memoized O(AST) segment analyzer for a single immutable AST (prevents exponential recomputation on deeply
 /// nested `if` trees).
 #[derive(Default)]
-pub struct FuelAnalyzer {
+pub struct FuelAnalyzer<'c> {
+    captured: &'c [CaptureMode],
     entry_weights: BTreeMap<*const Block, u32>,
-    /// Captured-binding counts for `Statement::Local` and `Statement::LocalFunction`.
-    captured_stmt: BTreeMap<*const Statement, u32>,
-    /// Captured-binding counts for `FunctionBody` params, `NumericFor` vars, and `GenericFor` vars, keyed by body.
-    captured_entry: BTreeMap<*const Block, u32>,
 }
 
-impl FuelAnalyzer {
+impl FuelAnalyzer<'static> {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
+}
 
-    /// Builds a [`FuelAnalyzer`] populated with per-binding capture counts from [`crate::ParsedChunk::captured`],
+impl<'c> FuelAnalyzer<'c> {
+    /// Builds a [`FuelAnalyzer`] referencing per-binding capture modes from [`crate::ParsedChunk::captured`],
     /// charging [`CELL_COST`] statically for every captured local/parameter/loop-variable declaration identically
     /// across all compilers.
     #[must_use]
-    pub fn for_chunk(block: &Block, captured: &[CaptureMode]) -> Self {
-        let mut analyzer = Self::default();
-        if captured.iter().any(|&m| m != CaptureMode::None) {
-            let mut indexer = CaptureIndexer {
-                analyzer: &mut analyzer,
-                captured,
-                cursor: 0,
-                stack: Vec::new(),
-            };
-            indexer.block(block);
-            debug_assert_eq!(
-                indexer.cursor,
-                captured.len(),
-                "FuelAnalyzer capture walk matched every declaration"
-            );
+    pub fn for_chunk(captured: &'c [CaptureMode]) -> Self {
+        Self {
+            captured,
+            entry_weights: BTreeMap::new(),
         }
-        analyzer
     }
 
     #[inline]
-    fn captured_stmt_cost(&self, stmt: &Statement) -> u32 {
-        self.captured_stmt
-            .get(&(stmt as *const Statement))
-            .copied()
-            .unwrap_or(0)
-            .saturating_mul(CELL_COST as u32)
-    }
-
-    #[inline]
-    fn captured_entry_cost(&self, block: &Block) -> u32 {
-        self.captured_entry
-            .get(&(block as *const Block))
-            .copied()
-            .unwrap_or(0)
-            .saturating_mul(CELL_COST as u32)
+    fn captured_cost(&self, first_decl: u32, count: usize) -> u32 {
+        if count == 0 || self.captured.is_empty() {
+            return 0;
+        }
+        let start = first_decl as usize;
+        let end = start.saturating_add(count).min(self.captured.len());
+        let Some(slice) = self.captured.get(start..end) else {
+            return 0;
+        };
+        let mut n = 0u32;
+        for &mode in slice {
+            if mode != CaptureMode::None {
+                n = n.saturating_add(1);
+            }
+        }
+        n.saturating_mul(CELL_COST as u32)
     }
 
     /// Returns `(cost, ends_segment)` for a single statement.
@@ -264,12 +252,18 @@ impl FuelAnalyzer {
             Statement::GenericFor { values, .. } => (generic_for_setup_cost(values), true),
             Statement::Break { .. } | Statement::Goto { .. } => (1, true),
             Statement::Call(e) => (expr_cost(e), false),
-            Statement::Local { names, values, .. } => (
-                local_cost(names.len(), values).saturating_add(self.captured_stmt_cost(stmt)),
+            Statement::Local {
+                names,
+                values,
+                first_decl,
+                ..
+            } => (
+                local_cost(names.len(), values)
+                    .saturating_add(self.captured_cost(*first_decl, names.len())),
                 false,
             ),
-            Statement::LocalFunction { .. } => (
-                (CLOSURE_COST as u32).saturating_add(self.captured_stmt_cost(stmt)),
+            Statement::LocalFunction { decl, .. } => (
+                (CLOSURE_COST as u32).saturating_add(self.captured_cost(*decl, 1)),
                 false,
             ),
             Statement::Assign {
@@ -280,8 +274,19 @@ impl FuelAnalyzer {
 
     /// Computes the full [`BlockPlan`] for `block`.
     pub fn block_plan(&mut self, block: &Block) -> BlockPlan {
+        self.block_plan_with_decls(block, 0, 0)
+    }
+
+    /// Computes the full [`BlockPlan`] for `block`, including capture-cell cost for `decl_count` entry bindings
+    /// starting at `first_decl` (function parameters or `for`-loop variables).
+    pub fn block_plan_with_decls(
+        &mut self,
+        block: &Block,
+        first_decl: u32,
+        decl_count: usize,
+    ) -> BlockPlan {
         let mut before_stmt = vec![0u32; block.statements.len()];
-        let mut entry_weight = self.captured_entry_cost(block);
+        let mut entry_weight = self.captured_cost(first_decl, decl_count);
         let mut before_ret = 0u32;
 
         // `Some(None)` = initial segment (`entry_weight`);
@@ -353,7 +358,7 @@ impl FuelAnalyzer {
         if let Some(&cached) = self.entry_weights.get(&key) {
             return cached;
         }
-        let mut entry_weight = self.captured_entry_cost(block);
+        let mut entry_weight = 0u32;
         let mut open = true;
         for stmt in &block.statements {
             let (cost, ends) = self.stmt_cost(stmt);
@@ -368,176 +373,6 @@ impl FuelAnalyzer {
         }
         self.entry_weights.insert(key, entry_weight);
         entry_weight
-    }
-}
-
-struct CaptureIndexer<'a, 'c> {
-    analyzer: &'c mut FuelAnalyzer,
-    captured: &'c [CaptureMode],
-    cursor: usize,
-    stack: Vec<&'a Expr>,
-}
-
-impl<'a> CaptureIndexer<'a, '_> {
-    fn take(&mut self, count: usize) -> u32 {
-        let mut n = 0u32;
-        for _ in 0..count {
-            if let Some(&mode) = self.captured.get(self.cursor) {
-                if mode != CaptureMode::None {
-                    n = n.saturating_add(1);
-                }
-                self.cursor += 1;
-            }
-        }
-        n
-    }
-
-    fn record_stmt(&mut self, stmt: &Statement, count: usize) {
-        let n = self.take(count);
-        if n > 0 {
-            self.analyzer
-                .captured_stmt
-                .insert(stmt as *const Statement, n);
-        }
-    }
-
-    fn record_entry(&mut self, block: &Block, count: usize) {
-        let n = self.take(count);
-        if n > 0 {
-            self.analyzer
-                .captured_entry
-                .insert(block as *const Block, n);
-        }
-    }
-
-    fn block(&mut self, block: &'a Block) {
-        for stmt in &block.statements {
-            self.stmt(stmt);
-        }
-        if let Some((values, _)) = &block.ret {
-            self.exprs(values);
-        }
-    }
-
-    fn exprs(&mut self, exprs: &'a [Expr]) {
-        for e in exprs {
-            self.expr(e);
-        }
-    }
-
-    fn stmt(&mut self, stmt: &'a Statement) {
-        match stmt {
-            Statement::Call(e) => self.expr(e),
-            Statement::Local { names, values, .. } => {
-                self.exprs(values);
-                self.record_stmt(stmt, names.len());
-            }
-            Statement::LocalFunction { body, .. } => {
-                self.record_stmt(stmt, 1);
-                self.function(body);
-            }
-            Statement::Assign {
-                targets, values, ..
-            } => {
-                self.exprs(targets);
-                self.exprs(values);
-            }
-            Statement::Do(inner) => self.block(inner),
-            Statement::While { condition, body } => {
-                self.expr(condition);
-                self.block(body);
-            }
-            Statement::Repeat { body, condition } => {
-                self.block(body);
-                self.expr(condition);
-            }
-            Statement::If { arms, otherwise } => {
-                for (cond, arm) in arms {
-                    self.expr(cond);
-                    self.block(arm);
-                }
-                if let Some(arm) = otherwise {
-                    self.block(arm);
-                }
-            }
-            Statement::NumericFor {
-                start,
-                limit,
-                step,
-                body,
-                ..
-            } => {
-                self.expr(start);
-                self.expr(limit);
-                if let Some(step) = step {
-                    self.expr(step);
-                }
-                self.record_entry(body, 1);
-                self.block(body);
-            }
-            Statement::GenericFor {
-                names,
-                values,
-                body,
-                ..
-            } => {
-                self.exprs(values);
-                self.record_entry(body, names.len());
-                self.block(body);
-            }
-            Statement::Break { .. } | Statement::Goto { .. } | Statement::Label { .. } => {}
-        }
-    }
-
-    fn function(&mut self, func: &'a FunctionBody) {
-        self.record_entry(&func.body, func.params.len());
-        self.block(&func.body);
-    }
-
-    fn expr(&mut self, expr: &'a Expr) {
-        let base = self.stack.len();
-        self.stack.push(expr);
-        while self.stack.len() > base {
-            let e = self.stack.pop().expect("pushed above");
-            match &e.kind {
-                ExprKind::Nil
-                | ExprKind::True
-                | ExprKind::False
-                | ExprKind::Dots
-                | ExprKind::Number(_)
-                | ExprKind::String(_)
-                | ExprKind::Name(_) => {}
-                ExprKind::Paren(inner) | ExprKind::Unary(_, inner) => self.stack.push(inner),
-                ExprKind::Function(body) => self.function(body),
-                ExprKind::Binary(_, lhs, rhs) => {
-                    self.stack.push(rhs);
-                    self.stack.push(lhs);
-                }
-                ExprKind::Index(table, key) => {
-                    self.stack.push(key);
-                    self.stack.push(table);
-                }
-                ExprKind::Call(callee, args) => {
-                    self.stack.extend(args.iter().rev());
-                    self.stack.push(callee);
-                }
-                ExprKind::Method(object, _, args) => {
-                    self.stack.extend(args.iter().rev());
-                    self.stack.push(object);
-                }
-                ExprKind::Table(fields) => {
-                    for field in fields.iter().rev() {
-                        match field {
-                            Field::Positional(v) => self.stack.push(v),
-                            Field::Keyed(k, v) => {
-                                self.stack.push(v);
-                                self.stack.push(k);
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

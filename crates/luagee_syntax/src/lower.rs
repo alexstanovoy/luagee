@@ -161,9 +161,6 @@ pub trait Backend: WorkSink {
     fn pc(&self) -> Self::Label {
         Self::Label::default()
     }
-    fn fuel_analyzer(&mut self) -> Option<&mut FuelAnalyzer> {
-        None
-    }
 
     fn declare_local(&mut self, _name: &Name, _register: u8, _captured: bool) -> Self::LocalMeta {
         Self::LocalMeta::default()
@@ -242,7 +239,7 @@ pub struct Lower<'c, B: Backend> {
     functions: Vec<FunctionFrame<B>>,
     scope: ScopeIndex<(usize, usize)>,
     captured: &'c [CaptureMode],
-    declared: usize,
+    fuel: FuelAnalyzer<'c>,
     depth: u32,
     max_depth: u32,
     max_upvalues: usize,
@@ -273,7 +270,7 @@ impl<'c, B: Backend> Lower<'c, B> {
             functions: Vec::new(),
             scope: ScopeIndex::new(),
             captured,
-            declared: 0,
+            fuel: FuelAnalyzer::for_chunk(captured),
             depth: 0,
             max_depth,
             max_upvalues: usize::from(max_upvalues),
@@ -283,13 +280,7 @@ impl<'c, B: Backend> Lower<'c, B> {
 
     /// Lowers a parsed chunk (vararg main function with zero parameters).
     pub fn lower_chunk(&mut self, block: &Block, end_line: u32) -> LowerResult<B::CompiledFn> {
-        let compiled = self.function(&[], true, block, 0, end_line)?;
-        debug_assert_eq!(
-            self.declared,
-            self.captured.len(),
-            "capture tracker matched every declaration"
-        );
-        Ok(compiled)
+        self.function(&[], true, block, (0, end_line), 0)
     }
 
     /// Consumes the driver and returns its backend.
@@ -384,14 +375,26 @@ impl<'c, B: Backend> Lower<'c, B> {
 
     #[inline(always)]
     fn plan_block(&mut self, block: &Block) -> Option<BlockPlan> {
-        self.backend.fuel_analyzer().map(|a| a.block_plan(block))
+        B::EMITS_FUEL.then(|| self.fuel.block_plan(block))
+    }
+
+    #[inline(always)]
+    fn plan_block_with_decls(
+        &mut self,
+        block: &Block,
+        first_decl: u32,
+        decl_count: usize,
+    ) -> Option<BlockPlan> {
+        B::EMITS_FUEL.then(|| {
+            self.fuel
+                .block_plan_with_decls(block, first_decl, decl_count)
+        })
     }
 
     // --- variables ---------------------------------------------------------------------------------------
 
-    fn declare_local(&mut self, name: &Name, register: u8) -> LowerResult<bool> {
-        let capture = self.captured[self.declared];
-        self.declared += 1;
+    fn declare_local(&mut self, name: &Name, register: u8, decl: u32) -> LowerResult<bool> {
+        let capture = self.captured[decl as usize];
         if self.top().locals.len() >= MAX_LOCALS {
             return Err(self.limit(self.functions.len() - 1, MAX_LOCALS, "local variables"));
         }
@@ -483,8 +486,8 @@ impl<'c, B: Backend> Lower<'c, B> {
         params: &[Name],
         vararg: bool,
         body: &Block,
-        line: u32,
-        end_line: u32,
+        (line, end_line): (u32, u32),
+        first_decl: u32,
     ) -> LowerResult<B::CompiledFn> {
         self.enter()?;
         self.backend.begin_function(line);
@@ -501,13 +504,13 @@ impl<'c, B: Backend> Lower<'c, B> {
         if params.len() > MAX_LOCALS {
             return Err(self.limit(self.functions.len() - 1, MAX_LOCALS, "local variables"));
         }
-        let plan = self.plan_block(body);
+        let plan = self.plan_block_with_decls(body, first_decl, params.len());
         self.emit_fuel(plan.as_ref().map_or(0, |p| {
             ast_fuel::function_entry_burn(params.len(), p.entry_weight)
         }));
         let first = self.alloc(params.len() as u32)?;
         for (i, param) in params.iter().enumerate() {
-            self.declare_local(param, first + i as u8)?;
+            self.declare_local(param, first + i as u8, first_decl + i as u32)?;
         }
         self.block_with_plan(body, plan.as_ref(), 0, false, false)?;
         self.set_line(if line == 0 { 0 } else { end_line });
@@ -681,12 +684,13 @@ impl<'c, B: Backend> Lower<'c, B> {
                 names,
                 values,
                 line,
+                first_decl,
             } => {
                 self.set_line(*line);
                 let base = self.alloc(0)?;
                 self.expr_list(values, names.len())?;
                 for (i, name) in names.iter().enumerate() {
-                    self.declare_local(name, base + i as u8)?;
+                    self.declare_local(name, base + i as u8, *first_decl + i as u32)?;
                 }
                 self.f().free = u32::from(base) + names.len() as u32;
                 Ok(())
@@ -714,15 +718,17 @@ impl<'c, B: Backend> Lower<'c, B> {
                 step,
                 body,
                 line,
-            } => self.numeric_for(var, start, limit, step.as_ref(), body, *line),
+                decl,
+            } => self.numeric_for(var, start, limit, step.as_ref(), body, (*line, *decl)),
             Statement::GenericFor {
                 names,
                 values,
                 body,
                 line,
                 call_line,
-            } => self.generic_for(names, values, body, (*line, *call_line)),
-            Statement::LocalFunction { name, body } => self.local_fn_stmt(name, body),
+                first_decl,
+            } => self.generic_for(names, values, body, (*line, *call_line), *first_decl),
+            Statement::LocalFunction { name, body, decl } => self.local_fn_stmt(name, body, *decl),
             Statement::Break { line } => {
                 self.set_line(*line);
                 if !self.top().blocks.iter().any(|b| b.is_loop) {
@@ -776,10 +782,7 @@ impl<'c, B: Backend> Lower<'c, B> {
     }
 
     fn if_stmt(&mut self, arms: &[(Expr, Block)], otherwise: Option<&Block>) -> LowerResult<()> {
-        let if_plan = self
-            .backend
-            .fuel_analyzer()
-            .map(|a| a.if_plan(arms, otherwise));
+        let if_plan = B::EMITS_FUEL.then(|| self.fuel.if_plan(arms, otherwise));
         let mut escapes = Vec::new();
         for (i, (condition, block)) in arms.iter().enumerate() {
             let (then_diff, else_diff) = if_plan.as_ref().map_or((0, 0), |p| p.arms[i]);
@@ -799,15 +802,15 @@ impl<'c, B: Backend> Lower<'c, B> {
         self.patch_here(escapes)
     }
 
-    fn local_fn_stmt(&mut self, name: &Name, body: &FunctionBody) -> LowerResult<()> {
+    fn local_fn_stmt(&mut self, name: &Name, body: &FunctionBody, decl: u32) -> LowerResult<()> {
         self.set_line(body.line);
         let register = self.alloc(1)?;
         // A recursive function's cell must start nil even when this register previously held another local,
         // so clear the slot before `declare_local` wraps it in a cell.
-        if self.captured[self.declared] != CaptureMode::None {
+        if self.captured[decl as usize] != CaptureMode::None {
             self.emit(Inst::LoadNil(register, 0));
         }
-        let captured = self.declare_local(name, register)?;
+        let captured = self.declare_local(name, register, decl)?;
         if captured {
             let temp = self.alloc(1)?;
             self.closure(body, temp)?;
@@ -881,7 +884,7 @@ impl<'c, B: Backend> Lower<'c, B> {
         limit: &Expr,
         step: Option<&Expr>,
         body: &Block,
-        line: u32,
+        (line, decl): (u32, u32),
     ) -> LowerResult<()> {
         self.set_line(line);
         let base = self.alloc(0)?;
@@ -899,13 +902,13 @@ impl<'c, B: Backend> Lower<'c, B> {
         let prep = self.backend.emit_for_prep(base);
         self.begin_block(true, false);
         let body_start = self.backend.pc();
-        let plan = self.plan_block(body);
+        let plan = self.plan_block_with_decls(body, decl, 1);
         self.emit_fuel(
             plan.as_ref()
                 .map_or(0, |p| ast_fuel::numeric_for_body_burn(p.entry_weight)),
         );
         let register = self.alloc(1)?;
-        self.declare_local(var, register)?;
+        self.declare_local(var, register, decl)?;
         self.block_with_plan(body, plan.as_ref(), 0, false, false)?;
         self.set_line(line);
         let kind = if step.is_none() {
@@ -927,6 +930,7 @@ impl<'c, B: Backend> Lower<'c, B> {
         values: &[Expr],
         body: &Block,
         (line, call_line): (u32, u32),
+        first_decl: u32,
     ) -> LowerResult<()> {
         self.set_line(line);
         let base = self.alloc(0)?;
@@ -935,11 +939,11 @@ impl<'c, B: Backend> Lower<'c, B> {
         let to_call = self.backend.emit_jump();
         self.begin_block(true, false);
         let body_start = self.backend.pc();
-        let plan = self.plan_block(body);
+        let plan = self.plan_block_with_decls(body, first_decl, names.len());
         self.emit_fuel(plan.as_ref().map_or(0, |p| p.entry_weight));
         let first = self.alloc(names.len() as u32)?;
         for (i, name) in names.iter().enumerate() {
-            self.declare_local(name, first + i as u8)?;
+            self.declare_local(name, first + i as u8, first_decl + i as u32)?;
         }
         self.block_with_plan(body, plan.as_ref(), 0, false, false)?;
         let call = self.backend.pc();
@@ -1641,8 +1645,8 @@ impl<'c, B: Backend> Lower<'c, B> {
             &body.params,
             body.vararg,
             &body.body,
-            body.line,
-            body.end_line,
+            (body.line, body.end_line),
+            body.first_decl,
         )?;
         self.set_line(body.line);
         self.backend.emit_closure(reg, compiled);

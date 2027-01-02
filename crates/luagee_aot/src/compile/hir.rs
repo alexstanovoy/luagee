@@ -413,8 +413,9 @@ impl Hir {
             body: tree.block,
             line: 0,
             end_line: tree.end_line,
+            first_decl: 0,
         };
-        let fuel = FuelAnalyzer::for_chunk(&body.body, &tree.captured);
+        let fuel = FuelAnalyzer::for_chunk(&tree.captured);
         let mut lower = Lower {
             chunk: chunk_idx,
             hir: self,
@@ -481,14 +482,14 @@ struct Function {
     captures: Vec<VarId>,
 }
 
-struct Lower<'a> {
+struct Lower<'a, 'c> {
     hir: &'a mut Hir,
     chunk: usize,
     functions: Vec<Function>,
-    fuel: FuelAnalyzer,
+    fuel: FuelAnalyzer<'c>,
 }
 
-impl Lower<'_> {
+impl Lower<'_, '_> {
     fn function(&mut self, f: &FunctionBody, own_name: Option<VarId>) -> FuncId {
         let id = self.hir.funcs.len();
         let parent = self.functions.last();
@@ -512,7 +513,9 @@ impl Lower<'_> {
         });
         self.open(&f.body);
         let params: Vec<VarId> = f.params.iter().map(|name| self.declare(name)).collect();
-        let plan = self.fuel.block_plan(&f.body);
+        let plan = self
+            .fuel
+            .block_plan_with_decls(&f.body, f.first_decl, f.params.len());
         let entry = function_entry_burn(params.len(), plan.entry_weight);
         let body = self.statements_with_plan(&f.body, &plan, entry);
         let function = self.functions.pop().expect("pushed above");
@@ -722,10 +725,11 @@ impl Lower<'_> {
                 step,
                 body,
                 line,
+                decl,
             } => {
                 let range = [Some(start), Some(limit), step.as_ref()];
                 let range = range.into_iter().flatten().map(|e| self.expr(e)).collect();
-                let plan = self.fuel.block_plan(body);
+                let plan = self.fuel.block_plan_with_decls(body, *decl, 1);
                 let entry = numeric_for_body_burn(plan.entry_weight);
                 let (vars, body) = self.loop_body(std::slice::from_ref(var), body, &plan, entry);
                 Stat::NumericFor {
@@ -741,11 +745,14 @@ impl Lower<'_> {
                 values,
                 body,
                 call_line,
+                first_decl,
                 ..
             } => {
                 let values = self.exprs(values);
                 let step = self.number();
-                let plan = self.fuel.block_plan(body);
+                let plan = self
+                    .fuel
+                    .block_plan_with_decls(body, *first_decl, names.len());
                 let (vars, body) = self.loop_body(names, body, &plan, plan.entry_weight);
                 Stat::GenericFor {
                     vars,
@@ -756,7 +763,7 @@ impl Lower<'_> {
                     id: self.number(),
                 }
             }
-            Statement::LocalFunction { name, body } => {
+            Statement::LocalFunction { name, body, .. } => {
                 let var = self.declare(name);
                 let func = self.function(body, Some(var));
                 let value = self.new_expr(body.line, Kind::Func(func));

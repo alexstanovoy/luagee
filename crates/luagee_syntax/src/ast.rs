@@ -17,6 +17,8 @@ pub enum Statement {
         names: Vec<Name>,
         values: Vec<Expr>,
         line: u32,
+        /// Index into [`crate::ParsedChunk::captured`] of the first declared local.
+        first_decl: u32,
     },
     Assign {
         targets: Vec<Expr>,
@@ -43,6 +45,8 @@ pub enum Statement {
         step: Option<Expr>,
         body: Block,
         line: u32,
+        /// Index into [`crate::ParsedChunk::captured`] of the loop variable.
+        decl: u32,
     },
     GenericFor {
         names: Vec<Name>,
@@ -51,10 +55,14 @@ pub enum Statement {
         line: u32,
         /// The line of the first value after `in`, where the iterator's calls are (as in LuaJIT).
         call_line: u32,
+        /// Index into [`crate::ParsedChunk::captured`] of the first loop variable.
+        first_decl: u32,
     },
     LocalFunction {
         name: Name,
         body: Box<FunctionBody>,
+        /// Index into [`crate::ParsedChunk::captured`] of the local function binding.
+        decl: u32,
     },
     Break {
         line: u32,
@@ -76,6 +84,8 @@ pub struct FunctionBody {
     pub body: Block,
     pub line: u32,
     pub end_line: u32,
+    /// Index into [`crate::ParsedChunk::captured`] of the first parameter.
+    pub first_decl: u32,
 }
 
 #[derive(Debug)]

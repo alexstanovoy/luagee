@@ -56,7 +56,7 @@ struct Under {
     height: Place,
 }
 
-pub(super) struct Compiler<'a> {
+pub(super) struct Compiler<'a, 'c> {
     vm: &'a mut Vm,
     slot: u32,
     texts: Vec<Box<[u8]>>,
@@ -68,7 +68,7 @@ pub(super) struct Compiler<'a> {
     /// Every variable there is, by its name, the innermost last: how many functions its own is in, and its place there.
     /// A source is paid for by its length, so nothing here may take longer the more variables or labels there are.
     variables: Map<Box<[u8]>, Vec<(usize, Place)>>,
-    fuel: FuelAnalyzer,
+    fuel: FuelAnalyzer<'c>,
 }
 
 /// Compiles a chunk with a name, guarding recursive AST walks against the active native stack floor.
@@ -82,7 +82,7 @@ pub(super) fn compile(
     if vm.stack_below_floor() {
         return Err(vm.stack_overflow());
     }
-    let fuel = FuelAnalyzer::for_chunk(&tree.block, &tree.captured);
+    let fuel = FuelAnalyzer::for_chunk(&tree.captured);
     let hasher = SeededBuildHasher::new(vm.seed.0);
     let mut compiler = Compiler {
         vm,
@@ -96,7 +96,7 @@ pub(super) fn compile(
         variables: Map::with_hasher(hasher),
         fuel,
     };
-    compiler.function(&[], true, &tree.block, (0, tree.end_line))?;
+    compiler.function(&[], true, &tree.block, (0, tree.end_line), 0)?;
     Ok(Unit {
         slot,
         source,
@@ -108,7 +108,7 @@ pub(super) fn compile(
     })
 }
 
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     // --- instructions ---------------------------------------------------------------------------------------
 
     fn f(&mut self) -> &mut Under {
@@ -269,6 +269,7 @@ impl Compiler<'_> {
         vararg: bool,
         body: &Block,
         (line, end_line): (u32, u32),
+        first_decl: u32,
     ) -> R<u32> {
         if self.vm.stack_below_floor() {
             return Err(self.vm.stack_overflow());
@@ -295,7 +296,9 @@ impl Compiler<'_> {
         for (i, name) in params.iter().enumerate() {
             self.declare(name, i as Place);
         }
-        let plan = self.fuel.block_plan(body);
+        let plan = self
+            .fuel
+            .block_plan_with_decls(body, first_decl, params.len());
         let entry = function_entry_burn(params.len(), plan.entry_weight);
         self.emit_burn(entry, line);
         self.statements_with_plan(body, &plan, false)?;
@@ -449,6 +452,7 @@ impl Compiler<'_> {
                 names,
                 values,
                 line,
+                ..
             } => {
                 let first = self.height();
                 self.values(values, names.len() as u32, *line)?;
@@ -488,6 +492,7 @@ impl Compiler<'_> {
                 step,
                 body,
                 line,
+                decl,
             } => {
                 let first = self.height();
                 self.enter_loop();
@@ -499,7 +504,7 @@ impl Compiler<'_> {
                 }
                 let count = self.emit(Op::Count(first, 0), *line, 0);
                 let head = self.here();
-                let plan = self.fuel.block_plan(body);
+                let plan = self.fuel.block_plan_with_decls(body, *decl, 1);
                 self.emit_burn(numeric_for_body_burn(plan.entry_weight), *line);
                 self.emit(Op::Local(first), *line, 1);
                 self.loop_body(std::slice::from_ref(var), body, &plan, first + 3, *line)?;
@@ -514,6 +519,7 @@ impl Compiler<'_> {
                 body,
                 call_line,
                 line,
+                first_decl,
             } => {
                 let first = self.height();
                 self.enter_loop();
@@ -524,7 +530,9 @@ impl Compiler<'_> {
                 let called: Vec<&Expr> = values.first().into_iter().collect();
                 self.emit_named(Op::Step(first, count), *call_line, count as i32, &called);
                 let leave = self.emit(Op::Leave(first, 0), *call_line, 0);
-                let plan = self.fuel.block_plan(body);
+                let plan = self
+                    .fuel
+                    .block_plan_with_decls(body, *first_decl, names.len());
                 self.emit_burn(plan.entry_weight, *line);
                 self.loop_body(names, body, &plan, first + 3, *line)?;
                 self.emit(Op::Jump(head), *line, 0);
@@ -532,7 +540,7 @@ impl Compiler<'_> {
                 self.leave_loop();
                 self.cut(first, *line);
             }
-            Statement::LocalFunction { name, body } => {
+            Statement::LocalFunction { name, body, .. } => {
                 let place = self.height();
                 self.emit(Op::Constant(NIL), body.line, 1);
                 self.declare(name, place);
@@ -929,6 +937,7 @@ impl Compiler<'_> {
             body.vararg,
             &body.body,
             (body.line, body.end_line),
+            body.first_decl,
         )?;
         self.emit(Op::Closure(number), body.line, 1);
         Ok(())
