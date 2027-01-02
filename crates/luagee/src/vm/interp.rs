@@ -2857,15 +2857,20 @@ impl Vm {
                     let (before_fuel, before_attr) = (fuel, self.fuel_profile.attributed);
                     self.heap.fuel.left = fuel;
                     let _r = $expr;
-                    #[cfg(feature = "profile")]
-                    self.record_unattributed(proto, before_fuel, before_attr);
                     match _r {
                         Ok(value) => {
+                            #[cfg(feature = "profile")]
+                            self.record_unattributed(proto, before_fuel, before_attr);
                             fuel = self.heap.fuel.left;
                             need_gc = self.heap.gc_alloc >= self.gc_threshold;
                             value
                         }
-                        Err(error) => return Err(self.locate(error, Some($pc))),
+                        Err(error) => {
+                            let located = self.locate(error, Some($pc));
+                            #[cfg(feature = "profile")]
+                            self.record_unattributed(proto, before_fuel, before_attr);
+                            return Err(located);
+                        }
                     }
                 }};
             }
@@ -3725,20 +3730,8 @@ impl Vm {
                             self.top = frame.slot + 1;
                             continue 'frame;
                         }
-                        #[cfg(feature = "profile")]
-                        let (ret_before_fuel, ret_before_attr, ret_cont_id) = (
-                            fuel,
-                            self.fuel_profile.attributed,
-                            if self.frames.len() >= 2 {
-                                self.frame_profile_id(self.frames.len() - 2)
-                            } else {
-                                self.profile_id_of(proto)
-                            },
-                        );
                         self.heap.fuel.left = fuel;
                         let ret_step = self.return_from_frame(first, count);
-                        #[cfg(feature = "profile")]
-                        self.record_unattributed_id(ret_cont_id, ret_before_fuel, ret_before_attr);
                         fuel = self.heap.fuel.left;
                         need_gc = self.heap.gc_alloc >= self.gc_threshold;
                         match ret_step? {
@@ -4250,11 +4243,21 @@ impl Vm {
         _pc: usize,
     ) -> Result<ReturnStep, LuaError> {
         let caller = self.frames.pop().expect("a running frame");
+        #[cfg(feature = "profile")]
+        let owner = self.function_profile_id(caller.function);
         self.stack.copy_within(slot..slot + 1 + count, caller.slot);
         self.stack.truncate(caller.slot + 1 + count);
         let tail_site = self.tail_site_after_pop(&caller);
-        self.start_resumable_builtin_tail(builtin, caller.slot, count, caller.want, tail_site)
-            .map_err(|error| self.locate_for_site(error, tail_site))
+        self.start_resumable_builtin_tail(
+            builtin,
+            caller.slot,
+            count,
+            caller.want,
+            tail_site,
+            #[cfg(feature = "profile")]
+            owner,
+        )
+        .map_err(|error| self.locate_for_site(error, tail_site))
     }
 
     /// Computes the post-pop `CallSite` for a tail-called resumable builtin whose Lua `caller` frame was just popped,

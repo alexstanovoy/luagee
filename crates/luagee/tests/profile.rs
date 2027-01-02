@@ -766,3 +766,420 @@ return callable
     assert!(fuel_of(&profile, "meta_work", 3, 7) > 0);
     assert_eq!(fuel_of(&profile, "meta_work", 17, 19), spent2);
 }
+
+#[test]
+fn tail_called_resumable_builtins_bill_worker_not_caller_or_callback() {
+    let cases = [
+        (
+            "table.sort(t)",
+            "local t = {} for i = 1, 2000 do t[i] = (i * 7919) % 2003 end",
+            "table.sort(t)",
+            false,
+        ),
+        (
+            "table.sort(t, cb)",
+            "local t = {} for i = 1, 200 do t[i] = (i * 7919) % 203 end\nlocal function cb(a, b) return a < b end",
+            "table.sort(t, cb)",
+            true,
+        ),
+        (
+            "gsub(s, p, str)",
+            "local s = string.rep('ab ', 2000)",
+            "string.gsub(s, '%a+', 'xyz')",
+            false,
+        ),
+        (
+            "gsub(s, p, tbl)",
+            "local s = string.rep('ab ', 2000)\nlocal m = { ab = 'q' }",
+            "string.gsub(s, '%a+', m)",
+            false,
+        ),
+        (
+            "gsub(s, p, cb)",
+            "local s = string.rep('abcdefgh ', 80)\nlocal function cb(w) return 'x' end",
+            "string.gsub(s, '%a*%a*%a*%s', cb)",
+            true,
+        ),
+        (
+            "table.move",
+            "local t = {} for i = 1, 2000 do t[i] = i end",
+            "table.move(t, 1, 2000, 1, {})",
+            false,
+        ),
+        (
+            "table.move(__eq)",
+            "local t1, t2 = {}, {} for i = 1, 400 do t1[i] = i end\nlocal mt = { __eq = function() return false end }\nsetmetatable(t1, mt) setmetatable(t2, mt)",
+            "table.move(t1, 1, 400, 1, t2)",
+            true,
+        ),
+        (
+            "table.foreach",
+            "local t = {} for i = 1, 80 do t['k' .. i] = i end\nlocal function cb(k, v) end",
+            "table.foreach(t, cb)",
+            true,
+        ),
+        (
+            "table.foreachi",
+            "local t = {} for i = 1, 80 do t[i] = i end\nlocal function cb(i, v) end",
+            "table.foreachi(t, cb)",
+            true,
+        ),
+    ];
+
+    let limits = Limits::DEFAULT
+        .with_fuel_per_call(50_000_000)
+        .with_fuel_per_tick(50_000_000);
+
+    for (name, setup, call, has_cb) in cases {
+        let setup_lines = setup.lines().count() as u32;
+        let worker_line = setup_lines + 1;
+        let caller_line = setup_lines + 2;
+
+        let run_case = |body: &str, stress: GcStress| {
+            let src = format!(
+                "{setup}\nlocal function worker() {body} end\nlocal function caller() local q = worker() return q end\nfor i = 1, 5 do caller() end"
+            );
+            let mut lua = Lua::new(limits, KEYS).unwrap();
+            lua.set_gc_stress(stress);
+            let chunk = lua.load("tail_case", src.as_bytes()).unwrap();
+            lua.begin_tick();
+            let before = lua.tick_fuel_left();
+            lua.call(chunk, &[]).unwrap();
+            let spent = before - lua.tick_fuel_left();
+            let profile = lua.vm_ref().fuel_by_function();
+            assert_sorted(&profile);
+            assert_eq!(
+                total_profile_fuel(&profile),
+                spent,
+                "{name} {stress:?} sum mismatch: {profile:?}"
+            );
+            (profile, spent)
+        };
+
+        let (tail_off, tail_spent_off) = run_case(&format!("return {call}"), GcStress::Off);
+        let (tail_inc, tail_spent_inc) = run_case(&format!("return {call}"), GcStress::Incremental);
+        let (plain_off, plain_spent_off) =
+            run_case(&format!("local r = {call} return r"), GcStress::Off);
+        let (plain_inc, plain_spent_inc) =
+            run_case(&format!("local r = {call} return r"), GcStress::Incremental);
+
+        assert_eq!(tail_spent_off, tail_spent_inc, "{name} tail fuel");
+        assert_eq!(plain_spent_off, plain_spent_inc, "{name} plain fuel");
+        assert_eq!(
+            tail_off, tail_inc,
+            "{name} tail profile differed across GC stress"
+        );
+        assert_eq!(
+            plain_off, plain_inc,
+            "{name} plain profile differed across GC stress"
+        );
+
+        let fuel_at_line = |p: &[(String, u32, u32, u64)], line: u32| -> u64 {
+            p.iter()
+                .filter(|(_, l, _, _)| *l == line)
+                .map(|&(_, _, _, f)| f)
+                .sum()
+        };
+
+        let worker_tail = fuel_at_line(&tail_off, worker_line);
+        let worker_plain = fuel_at_line(&plain_off, worker_line);
+        let caller_tail = fuel_at_line(&tail_off, caller_line);
+        let caller_plain = fuel_at_line(&plain_off, caller_line);
+
+        assert_eq!(
+            caller_tail, caller_plain,
+            "{name}: tail-called builtin leaked fuel into caller (tail={caller_tail}, plain={caller_plain})"
+        );
+        assert_eq!(
+            worker_plain as i64 - worker_tail as i64,
+            plain_spent_off as i64 - tail_spent_off as i64,
+            "{name}: worker fuel mismatch (tail={worker_tail}, plain={worker_plain}, spent_diff={})",
+            plain_spent_off as i64 - tail_spent_off as i64
+        );
+        if has_cb {
+            // Every callback/metamethod entry outside worker/caller/chunk must match identically.
+            let cb_tail: u64 = tail_off
+                .iter()
+                .filter(|(_, l, _, _)| *l != 0 && *l != worker_line && *l != caller_line)
+                .map(|&(_, _, _, f)| f)
+                .sum();
+            let cb_plain: u64 = plain_off
+                .iter()
+                .filter(|(_, l, _, _)| *l != 0 && *l != worker_line && *l != caller_line)
+                .map(|&(_, _, _, f)| f)
+                .sum();
+            assert_eq!(
+                cb_tail, cb_plain,
+                "{name}: callback fuel mismatch (tail={cb_tail}, plain={cb_plain})"
+            );
+        }
+    }
+
+    // Top-level chunk tail-calling string.gsub with a Lua callback must bill gsub's own matching
+    // work to the top-level chunk (line 0), never to the callback (line 2).
+    let run_top = |src: &[u8]| {
+        let mut lua = Lua::new(limits, KEYS).unwrap();
+        let chunk = lua.load("top_gsub", src).unwrap();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(total_profile_fuel(&profile), spent);
+        (profile, spent)
+    };
+    let (top_tail, top_tail_spent) = run_top(
+        b"local s = string.rep('abcdefgh ', 40)\nlocal function cb(w) return 'x' end\nreturn string.gsub(s, '%a*%a*%a*%s', cb)",
+    );
+    let (top_plain, top_plain_spent) = run_top(
+        b"local s = string.rep('abcdefgh ', 40)\nlocal function cb(w) return 'x' end\nlocal r = string.gsub(s, '%a*%a*%a*%s', cb)\nreturn r",
+    );
+    let top_cb_tail = fuel_of(&top_tail, "top_gsub", 2, 2);
+    let top_cb_plain = fuel_of(&top_plain, "top_gsub", 2, 2);
+    assert_eq!(
+        top_cb_tail, top_cb_plain,
+        "top-level tail-called gsub misattributed continuation fuel to callback: tail={top_tail:?}, plain={top_plain:?}"
+    );
+    let top_main_tail = fuel_of(&top_tail, "top_gsub", 0, 3);
+    let top_main_plain = fuel_of(&top_plain, "top_gsub", 0, 4);
+    assert_eq!(
+        top_main_plain as i64 - top_main_tail as i64,
+        top_plain_spent as i64 - top_tail_spent as i64,
+        "top-level chunk fuel mismatch: tail={top_tail:?}, plain={top_plain:?}"
+    );
+
+    // A Lua callback inside string.gsub that itself tail-calls a native builtin (string.upper)
+    // must still bill gsub's post-return continuation work to the outer owner, not the callback.
+    let (cb_tail_nat, cb_tail_nat_spent) = run_top(
+        b"local s = string.rep('abcdefgh ', 40)\nlocal function cb(w) return string.upper(w) end\nreturn string.gsub(s, '%a*%a*%a*%s', cb)",
+    );
+    let (cb_plain_nat, cb_plain_nat_spent) = run_top(
+        b"local s = string.rep('abcdefgh ', 40)\nlocal function cb(w) local u = string.upper(w) return u end\nlocal r = string.gsub(s, '%a*%a*%a*%s', cb)\nreturn r",
+    );
+    let nat_main_tail = fuel_of(&cb_tail_nat, "top_gsub", 0, 3);
+    let nat_main_plain = fuel_of(&cb_plain_nat, "top_gsub", 0, 4);
+    // Main does identical gsub matching in both cases (diff is at most the 1-instruction plain return in main).
+    assert!(
+        nat_main_plain.abs_diff(nat_main_tail) <= 2,
+        "tail-calling native inside gsub callback stole gsub fuel from owner: tail={cb_tail_nat:?}, plain={cb_plain_nat:?}"
+    );
+    assert_eq!(total_profile_fuel(&cb_tail_nat), cb_tail_nat_spent);
+    assert_eq!(total_profile_fuel(&cb_plain_nat), cb_plain_nat_spent);
+}
+
+#[test]
+fn gc_stress_off_and_incremental_match_on_pattern_workloads() {
+    let script = br#"
+local function replace(str, what, with)
+    what = string.gsub(what, "[%(%)%.%+%-%*%?%[%]%^%$%%]", "%%%1")
+    with = string.gsub(with, "[%%]", "%%%%")
+    return string.gsub(str, what, with)
+end
+
+local function count_matches(s, pat)
+    local n = 0
+    for _ in string.gmatch(s, pat) do
+        n = n + 1
+    end
+    return n
+end
+
+local log = "[2026-05-05 12:34:56] WARN request_id=req-7Fa2 method=GET status=200 path=/api/v1/users size=1532b"
+local total = 0
+for i = 1, 200 do
+    local out = replace(log, "request_id=req-7Fa2", "request_id=ANON")
+    total = total + #out
+    total = total + count_matches(log, "%a+%d*")
+    local _ = string.rep("x", 64) .. i
+end
+return total
+"#;
+
+    let limits = Limits::DEFAULT
+        .with_fuel_per_call(50_000_000)
+        .with_fuel_per_tick(50_000_000);
+    let mut results = Vec::new();
+    for stress in [GcStress::Off, GcStress::Incremental] {
+        let mut lua = Lua::new(limits, KEYS).unwrap();
+        lua.set_gc_stress(stress);
+        let chunk = lua.load("patterns_gc", script).unwrap();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let _ = lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(total_profile_fuel(&profile), spent);
+        results.push((spent, profile));
+    }
+    assert_eq!(results[0].0, results[1].0);
+    assert_eq!(
+        results[0].1, results[1].1,
+        "GcStress::Off and Incremental must produce identical profiles on pattern workloads"
+    );
+}
+
+#[test]
+fn coroutine_yield_inside_gsub_bills_post_resume_matching_to_owner() {
+    let limits = Limits::DEFAULT
+        .with_fuel_per_call(10_000_000)
+        .with_fuel_per_tick(10_000_000);
+
+    let run = |src: &str, stress: GcStress| {
+        let mut lua = Lua::new(limits, KEYS).unwrap();
+        lua.set_gc_stress(stress);
+        let chunk = lua.load("gsub_yield", src.as_bytes()).unwrap();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(total_profile_fuel(&profile), spent);
+        (profile, spent)
+    };
+
+    let direct_plain = "\
+local s = string.rep('abcdefgh ', 40)
+local co = coroutine.wrap(function() local r = string.gsub(s, '%a*%a*%a*%s', coroutine.yield) return r end)
+local v = co()
+for i = 1, 39 do v = co('x') end
+return co('x')";
+
+    let direct_tail = "\
+local s = string.rep('abcdefgh ', 40)
+local co = coroutine.wrap(function() return string.gsub(s, '%a*%a*%a*%s', coroutine.yield) end)
+local v = co()
+for i = 1, 39 do v = co('x') end
+return co('x')";
+
+    let wrapped_plain = "\
+local s = string.rep('abcdefgh ', 40)
+local co = coroutine.wrap(function() local r = string.gsub(s, '%a*%a*%a*%s', function(w) return coroutine.yield(w) end) return r end)
+local v = co()
+for i = 1, 39 do v = co('x') end
+return co('x')";
+
+    for stress in [GcStress::Off, GcStress::Incremental] {
+        let (p_direct_plain, _) = run(direct_plain, stress);
+        let (p_direct_tail, _) = run(direct_tail, stress);
+        let (p_wrapped, _) = run(wrapped_plain, stress);
+
+        let resumer_direct_plain = fuel_of(&p_direct_plain, "gsub_yield", 0, 5);
+        let resumer_direct_tail = fuel_of(&p_direct_tail, "gsub_yield", 0, 5);
+        let resumer_wrapped = fuel_of(&p_wrapped, "gsub_yield", 0, 5);
+
+        let owner_direct_plain = fuel_of(&p_direct_plain, "gsub_yield", 2, 2);
+        let owner_direct_tail = fuel_of(&p_direct_tail, "gsub_yield", 2, 2);
+
+        assert_eq!(
+            resumer_direct_plain, resumer_wrapped,
+            "post-resume gsub matching leaked into resumer under {stress:?}: direct={p_direct_plain:?}, wrapped={p_wrapped:?}"
+        );
+        assert_eq!(
+            resumer_direct_tail, resumer_wrapped,
+            "post-resume tail-called gsub matching leaked into resumer under {stress:?}: tail={p_direct_tail:?}, wrapped={p_wrapped:?}"
+        );
+        assert!(
+            owner_direct_plain > resumer_direct_plain * 2,
+            "coroutine owner should bear the heavy gsub matching work: {p_direct_plain:?}"
+        );
+        assert!(
+            owner_direct_tail > resumer_direct_tail * 2,
+            "tail-called coroutine owner should bear the heavy gsub matching work: {p_direct_tail:?}"
+        );
+        assert!(
+            owner_direct_plain.abs_diff(owner_direct_tail) <= 2,
+            "plain vs tail gsub inside yielding coroutine should bill owner equally: plain={owner_direct_plain}, tail={owner_direct_tail}"
+        );
+    }
+
+    // Host-driven resume of a coroutine suspended inside tail-called gsub(s, p, coroutine.yield).
+    let mut lua = Lua::new(limits, KEYS).unwrap();
+    let coro_fn = lua
+        .load(
+            "host_gsub_coro",
+            b"local s = string.rep('abcdefgh ', 20)\nreturn string.gsub(s, '%a*%a*%a*%s', coroutine.yield)",
+        )
+        .unwrap();
+    let thread = lua.create_thread(coro_fn).unwrap();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let (mut outcome, mut sum_spent) = lua.resume_thread(thread, None, &[]);
+    let mut yields = 0;
+    while matches!(outcome, Ok(ResumeOutcome::Yielded(_))) {
+        yields += 1;
+        let repl = lua.string(b"x").unwrap();
+        let (next, s) = lua.resume_thread(thread, None, &[repl]);
+        sum_spent += s;
+        outcome = next;
+    }
+    assert_eq!(yields, 20);
+    assert!(matches!(outcome, Ok(ResumeOutcome::Returned(_))));
+    let spent = before - lua.tick_fuel_left();
+    assert_eq!(spent, sum_spent);
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent);
+    assert_eq!(fuel_of(&profile, "host_gsub_coro", 0, 2), spent);
+}
+
+#[test]
+fn host_pcall_native_handler_tail_error_export_and_host_collect_contract() {
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+    let boom = lua
+        .load("boom_pwh", b"error(string.rep('e', 400))")
+        .unwrap();
+    let debug_tbl = lua.global("debug").unwrap();
+    let tb_key = lua.string(b"traceback").unwrap();
+    let traceback = lua.index(debug_tbl, tb_key).unwrap();
+    lua.begin_tick();
+    let (res, spent) = lua.pcall_with_handler(boom, &[], traceback);
+    assert!(matches!(res, Ok(luagee::PcallOutcome::Err(_))));
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent);
+
+    // Uncaught long runtime error from a top-level tail call to a resumable builtin.
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+    let bad_gsub = lua
+        .load(
+            "bad_gsub",
+            b"return string.gsub(string.rep('a', 100), '%1', 'x')",
+        )
+        .unwrap();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let err = lua.call(bad_gsub, &[]).unwrap_err();
+    let spent = before - lua.tick_fuel_left();
+    assert!(matches!(err, Error::Runtime { .. }));
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent);
+    assert_eq!(fuel_of(&profile, "bad_gsub", 0, 1), spent);
+
+    // Host-triggered Lua::collect runs finalizer body under per-function attribution while
+    // excluding the non-Lua host entry charge.
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+    let setup = lua
+        .load(
+            "host_fin",
+            b"do local p = newproxy(true) getmetatable(p).__gc = function() local s = 0 for i = 1, 15 do s = s + i end end end",
+        )
+        .unwrap();
+    lua.begin_tick();
+    lua.call(setup, &[]).unwrap();
+    lua.vm().reset_fuel_profile();
+    let before_collect = lua.tick_fuel_left();
+    lua.collect().unwrap();
+    let collect_spent = before_collect - lua.tick_fuel_left();
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    let attributed = total_profile_fuel(&profile);
+    assert!(fuel_of(&profile, "host_fin", 1, 1) > 0);
+    assert!(
+        attributed < collect_spent && collect_spent - attributed <= 8,
+        "expected only host finalizer entry charge unattributed: attributed={attributed}, spent={collect_spent}"
+    );
+}

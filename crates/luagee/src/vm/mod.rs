@@ -552,12 +552,17 @@ impl RunCache {
     }
 }
 
+/// Sentinel `Proto::profile_id` value before a prototype has been registered on a `Vm`.
+#[cfg(feature = "profile")]
+pub(crate) const PROFILE_UNREGISTERED: u32 = u32::MAX;
+
 /// Per-VM cumulative fuel totals keyed by `(source, line, last_line)` and indexed by `Proto::profile_id`.
 #[cfg(feature = "profile")]
 pub(crate) struct FuelProfile {
     entries: Vec<FuelEntry>,
     index: BTreeMap<(String, u32, u32), u32>,
     pub(crate) attributed: u64,
+    pub(crate) last_id: u32,
 }
 
 #[cfg(feature = "profile")]
@@ -575,6 +580,7 @@ impl FuelProfile {
             entries: Vec::new(),
             index: BTreeMap::new(),
             attributed: 0,
+            last_id: PROFILE_UNREGISTERED,
         }
     }
 
@@ -584,10 +590,10 @@ impl FuelProfile {
             return id;
         }
         let Ok(id) = u32::try_from(self.entries.len()) else {
-            return u32::MAX;
+            return PROFILE_UNREGISTERED;
         };
-        if id == u32::MAX {
-            return u32::MAX;
+        if id == PROFILE_UNREGISTERED {
+            return PROFILE_UNREGISTERED;
         }
         self.entries.push(FuelEntry {
             source: key.0.clone(),
@@ -607,6 +613,7 @@ impl FuelProfile {
         if let Some(entry) = self.entries.get_mut(id as usize) {
             entry.fuel = entry.fuel.saturating_add(amount);
             self.attributed = self.attributed.saturating_add(amount);
+            self.last_id = id;
         }
     }
 
@@ -635,6 +642,7 @@ impl FuelProfile {
         for entry in &mut self.entries {
             entry.fuel = 0;
         }
+        self.last_id = PROFILE_UNREGISTERED;
     }
 }
 
@@ -1554,24 +1562,14 @@ impl Vm {
     #[inline]
     pub fn charge_fuel(&mut self, amount: u64) -> Result<(), LuaError> {
         self.check_active()?;
-        #[cfg(feature = "profile")]
-        let before = self.heap.fuel.left;
-        let result = self.heap.fuel.spend(amount).map_err(LuaError::Limit);
-        #[cfg(feature = "profile")]
-        if self.unmetered_depth == 0 {
-            let spent = before.saturating_sub(self.heap.fuel.left);
-            if spent > 0 {
-                self.record_active_frame_fuel(spent);
-            }
-        }
-        result
+        self.heap.fuel.spend(amount).map_err(LuaError::Limit)
     }
 
     #[cfg(feature = "profile")]
     #[inline]
     pub(crate) fn profile_id_of(&mut self, proto: &Proto) -> u32 {
         let id = proto.profile_id.load(Ordering::Relaxed);
-        if id != u32::MAX {
+        if id != PROFILE_UNREGISTERED {
             return id;
         }
         self.register_profile_slot(proto)
@@ -1591,21 +1589,51 @@ impl Vm {
 
     #[cfg(feature = "profile")]
     #[inline]
-    pub(crate) fn frame_profile_id(&mut self, frame_index: usize) -> u32 {
-        let Some(frame) = self.frames.get(frame_index) else {
-            return u32::MAX;
-        };
-        let proto = match self.heap.functions.get(frame.function) {
+    pub(crate) fn function_profile_id(&mut self, function: LocalHandle) -> u32 {
+        let proto = match self.heap.functions.get(function) {
             crate::heap::Function::Lua { proto, .. } => {
                 let id = proto.profile_id.load(Ordering::Relaxed);
-                if id != u32::MAX {
+                if id != PROFILE_UNREGISTERED {
                     return id;
                 }
                 Arc::clone(proto)
             }
-            crate::heap::Function::Native { .. } => return u32::MAX,
+            crate::heap::Function::Native { .. } => return PROFILE_UNREGISTERED,
         };
         self.register_profile_slot(&proto)
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn frame_profile_id(&mut self, frame_index: usize) -> u32 {
+        let Some(frame) = self.frames.get(frame_index) else {
+            return PROFILE_UNREGISTERED;
+        };
+        self.function_profile_id(frame.function)
+    }
+
+    /// Active owner's `FuelProfile` slot: an active continuation waiting at the current frame depth
+    /// takes precedence over `frames.last()` so tail-called resumable builtins keep their caller.
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn active_profile_id(&mut self) -> u32 {
+        if let Some(cont) = self.conts.last()
+            && cont.depth == self.frames.len()
+            && let Some(id) = cont.kind.profile_id()
+        {
+            return id;
+        }
+        self.frames
+            .len()
+            .checked_sub(1)
+            .map_or(PROFILE_UNREGISTERED, |top| self.frame_profile_id(top))
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn profile_scope(&mut self) -> (u32, u64, u64) {
+        let id = self.active_profile_id();
+        (id, self.heap.fuel.left, self.fuel_profile.attributed)
     }
 
     #[cfg(feature = "profile")]
@@ -1621,29 +1649,19 @@ impl Vm {
             Value::Userdata(id) if self.heap.userdata.try_get(id.0, self.heap.phase).is_some() => {
                 SlotVal::userdata(id.to_local())
             }
-            _ => return u32::MAX,
+            _ => return PROFILE_UNREGISTERED,
         };
         for _ in 0..100 {
             if let Some(local_fn) = cur.as_function() {
-                let proto = match self.heap.functions.get(local_fn) {
-                    crate::heap::Function::Lua { proto, .. } => {
-                        let pid = proto.profile_id.load(Ordering::Relaxed);
-                        if pid != u32::MAX {
-                            return pid;
-                        }
-                        Arc::clone(proto)
-                    }
-                    crate::heap::Function::Native { .. } => return u32::MAX,
-                };
-                return self.register_profile_slot(&proto);
+                return self.function_profile_id(local_fn);
             }
             let handler = self.metamethod_tm(cur, Tm::Call);
             if handler.is_nil() {
-                return u32::MAX;
+                return PROFILE_UNREGISTERED;
             }
             cur = handler;
         }
-        u32::MAX
+        PROFILE_UNREGISTERED
     }
 
     #[cfg(feature = "profile")]
@@ -1651,28 +1669,26 @@ impl Vm {
     pub(crate) fn thread_profile_id(&mut self, thread: ThreadId, func: Option<Value>) -> u32 {
         let target_fn = {
             let Some(state) = self.heap.threads.try_get(thread.0, self.heap.phase) else {
-                return u32::MAX;
+                return PROFILE_UNREGISTERED;
             };
             match state.status {
-                ThreadStatus::Suspended => state.frames.last().map(|f| f.function),
+                ThreadStatus::Suspended => {
+                    if let Some(cont) = state.conts.last()
+                        && cont.depth == state.frames.len()
+                        && let Some(id) = cont.kind.profile_id()
+                    {
+                        return id;
+                    }
+                    state.frames.last().map(|f| f.function)
+                }
                 ThreadStatus::Fresh => state.stack.first().copied().and_then(SlotVal::as_function),
-                _ => return u32::MAX,
+                _ => return PROFILE_UNREGISTERED,
             }
         };
         if let Some(local_fn) = target_fn {
-            let proto = match self.heap.functions.get(local_fn) {
-                crate::heap::Function::Lua { proto, .. } => {
-                    let pid = proto.profile_id.load(Ordering::Relaxed);
-                    if pid != u32::MAX {
-                        return pid;
-                    }
-                    Arc::clone(proto)
-                }
-                crate::heap::Function::Native { .. } => return u32::MAX,
-            };
-            return self.register_profile_slot(&proto);
+            return self.function_profile_id(local_fn);
         }
-        func.map_or(u32::MAX, |f| self.lua_value_profile_id(f))
+        func.map_or(PROFILE_UNREGISTERED, |f| self.lua_value_profile_id(f))
     }
 
     #[cfg(feature = "profile")]
@@ -1682,16 +1698,6 @@ impl Vm {
             return;
         }
         let id = self.profile_id_of(proto);
-        self.fuel_profile.record_id(id, amount);
-    }
-
-    #[cfg(feature = "profile")]
-    #[inline]
-    pub(crate) fn record_active_frame_fuel(&mut self, amount: u64) {
-        let Some(top) = self.frames.len().checked_sub(1) else {
-            return;
-        };
-        let id = self.frame_profile_id(top);
         self.fuel_profile.record_id(id, amount);
     }
 
@@ -2750,14 +2756,7 @@ impl Vm {
                 Ok(found)
             }
             Err(crate::table::NextError::Unaffordable) => {
-                #[cfg(feature = "profile")]
-                let remaining = self.heap.fuel.left;
-                let limit = self.heap.fuel.exhaust();
-                #[cfg(feature = "profile")]
-                if self.unmetered_depth == 0 && remaining > 0 {
-                    self.record_active_frame_fuel(remaining);
-                }
-                Err(LuaError::Limit(limit))
+                Err(LuaError::Limit(self.heap.fuel.exhaust()))
             }
             Err(crate::table::NextError::InvalidKey) if error_on_invalid => {
                 self.charge_fuel(luagee_core::fuel::ERROR_COST)?;

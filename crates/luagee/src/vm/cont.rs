@@ -95,6 +95,8 @@ pub(crate) enum ContKind {
     Protect {
         slot: usize,
         want: i32,
+        #[cfg(feature = "profile")]
+        profile_id: u32,
         handler: SlotVal,
     },
     /// Metamethod returning 1 value stored into `caller.base + dst` (`__add`..`__pow`, `__unm`, `__len`, `__index`).
@@ -138,6 +140,8 @@ pub(crate) enum ContKind {
 pub(crate) struct TableMoveCont {
     pub(crate) slot: usize,
     pub(crate) want: i32,
+    #[cfg(feature = "profile")]
+    pub(crate) profile_id: u32,
     pub(crate) site: CallSite,
     pub(crate) source: LocalHandle,
     pub(crate) destination: LocalHandle,
@@ -152,6 +156,8 @@ pub(crate) struct ForeachCont {
     pub(crate) slot: usize,
     pub(crate) want: i32,
     pub(crate) from_tail: bool,
+    #[cfg(feature = "profile")]
+    pub(crate) profile_id: u32,
     pub(crate) site: CallSite,
     pub(crate) table: LocalHandle,
     pub(crate) func: SlotVal,
@@ -164,6 +170,8 @@ pub(crate) struct ForeachiCont {
     pub(crate) slot: usize,
     pub(crate) want: i32,
     pub(crate) from_tail: bool,
+    #[cfg(feature = "profile")]
+    pub(crate) profile_id: u32,
     pub(crate) table: LocalHandle,
     pub(crate) func: SlotVal,
     pub(crate) index: i64,
@@ -176,6 +184,8 @@ pub(crate) struct SortCont {
     pub(crate) slot: usize,
     pub(crate) want: i32,
     pub(crate) from_tail: bool,
+    #[cfg(feature = "profile")]
+    pub(crate) profile_id: u32,
     pub(crate) site: CallSite,
     pub(crate) table: LocalHandle,
     pub(crate) comparator: SlotVal,
@@ -187,8 +197,13 @@ pub(crate) struct SortCont {
 #[derive(Debug)]
 pub(crate) struct GsubCont {
     pub(crate) slot: usize,
+    #[cfg(not(feature = "profile"))]
     pub(crate) want: i32,
+    #[cfg(feature = "profile")]
+    pub(crate) want: i16,
     pub(crate) from_tail: bool,
+    #[cfg(feature = "profile")]
+    pub(crate) profile_id: u32,
     pub(crate) site: CallSite,
     pub(crate) source_id: LocalHandle,
     pub(crate) pattern_id: LocalHandle,
@@ -245,6 +260,24 @@ impl Continuation {
 }
 
 impl ContKind {
+    #[cfg(feature = "profile")]
+    #[inline(always)]
+    pub(crate) fn profile_id(&self) -> Option<u32> {
+        match self {
+            ContKind::Protect { profile_id, .. } => Some(*profile_id),
+            ContKind::TableMove(m) => Some(m.profile_id),
+            ContKind::TableForeach(f) => Some(f.profile_id),
+            ContKind::TableForeachi(f) => Some(f.profile_id),
+            ContKind::TableSort(s) => Some(s.profile_id),
+            ContKind::StringGsub(g) => Some(g.profile_id),
+            ContKind::MetaAssign { .. }
+            | ContKind::MetaSelf { .. }
+            | ContKind::MetaDiscard { .. }
+            | ContKind::MetaCompare { .. }
+            | ContKind::MetaConcat { .. } => None,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn is_c_cont(&self) -> bool {
         matches!(
@@ -535,14 +568,20 @@ impl Vm {
                     }
                     return Err(err);
                 }
+                #[cfg(feature = "profile")]
+                let owner = self.active_profile_id();
                 Ok(self
-                    .run_trampoline(Trampoline::Dispatch {
-                        slot: call_slot,
-                        count,
-                        want,
-                        site,
-                        has_cont: true,
-                    })?
+                    .run_trampoline(
+                        Trampoline::Dispatch {
+                            slot: call_slot,
+                            count,
+                            want,
+                            site,
+                            has_cont: true,
+                        },
+                        #[cfg(feature = "profile")]
+                        owner,
+                    )?
                     .into_call_step())
             }
             Function::Native { .. } => {
@@ -655,8 +694,16 @@ impl Vm {
         current: u8,
         accumulated: SlotVal,
     ) -> Result<CallStep, LuaError> {
+        #[cfg(feature = "profile")]
+        let owner = self.active_profile_id();
         let next = self.step_concat(dst, first, current, accumulated, self.top)?;
-        Ok(self.run_trampoline(next)?.into_call_step())
+        Ok(self
+            .run_trampoline(
+                next,
+                #[cfg(feature = "profile")]
+                owner,
+            )?
+            .into_call_step())
     }
 
     #[cold]
@@ -812,8 +859,30 @@ impl Vm {
         want: i32,
         site: CallSite,
     ) -> Result<CallStep, LuaError> {
-        let next = self.begin_resumable_builtin(builtin, slot, count, want, site, false)?;
-        Ok(self.run_trampoline(next)?.into_call_step())
+        #[cfg(feature = "profile")]
+        let owner = self.active_profile_id();
+        #[cfg(feature = "profile")]
+        let (before_fuel, before_attr) = (self.heap.fuel.left, self.fuel_profile.attributed);
+        let next = self.begin_resumable_builtin(
+            builtin,
+            slot,
+            count,
+            want,
+            site,
+            false,
+            #[cfg(feature = "profile")]
+            owner,
+        );
+        #[cfg(feature = "profile")]
+        self.record_unattributed_id(owner, before_fuel, before_attr);
+        let next = next?;
+        Ok(self
+            .run_trampoline(
+                next,
+                #[cfg(feature = "profile")]
+                owner,
+            )?
+            .into_call_step())
     }
 
     /// Starts a resumable builtin in tail position after the caller Lua frame has already been popped,
@@ -826,12 +895,34 @@ impl Vm {
         count: usize,
         want: i32,
         site: CallSite,
+        #[cfg(feature = "profile")] owner: u32,
     ) -> Result<ReturnStep, LuaError> {
-        let next = self.begin_resumable_builtin(builtin, slot, count, want, site, true)?;
-        Ok(self.run_trampoline(next)?.into_return_step())
+        #[cfg(feature = "profile")]
+        let (before_fuel, before_attr) = (self.heap.fuel.left, self.fuel_profile.attributed);
+        let next = self.begin_resumable_builtin(
+            builtin,
+            slot,
+            count,
+            want,
+            site,
+            true,
+            #[cfg(feature = "profile")]
+            owner,
+        );
+        #[cfg(feature = "profile")]
+        self.record_unattributed_id(owner, before_fuel, before_attr);
+        let next = next?;
+        Ok(self
+            .run_trampoline(
+                next,
+                #[cfg(feature = "profile")]
+                owner,
+            )?
+            .into_return_step())
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn begin_resumable_builtin(
         &mut self,
         builtin: ResumableBuiltin,
@@ -840,26 +931,74 @@ impl Vm {
         want: i32,
         site: CallSite,
         from_tail: bool,
+        #[cfg(feature = "profile")] owner: u32,
     ) -> Result<Trampoline, LuaError> {
         self.stack.truncate(slot + 1 + count);
         let conts_before = self.conts.len();
         let result = match builtin {
-            ResumableBuiltin::Pcall => self.start_protected(slot, count, want, site, false),
-            ResumableBuiltin::Xpcall => self.start_protected(slot, count, want, site, true),
+            ResumableBuiltin::Pcall => self.start_protected(
+                slot,
+                count,
+                want,
+                site,
+                false,
+                #[cfg(feature = "profile")]
+                owner,
+            ),
+            ResumableBuiltin::Xpcall => self.start_protected(
+                slot,
+                count,
+                want,
+                site,
+                true,
+                #[cfg(feature = "profile")]
+                owner,
+            ),
             ResumableBuiltin::Tostring => self.start_tostring(slot, count, want, site),
-            ResumableBuiltin::TableMove => self.start_table_move(slot, count, want, site),
-            ResumableBuiltin::TableForeach => {
-                self.start_table_foreach(slot, count, want, site, from_tail)
-            }
-            ResumableBuiltin::TableForeachi => {
-                self.start_table_foreachi(slot, count, want, site, from_tail)
-            }
-            ResumableBuiltin::TableSort => {
-                self.start_table_sort(slot, count, want, site, from_tail)
-            }
-            ResumableBuiltin::StringGsub => {
-                self.start_string_gsub(slot, count, want, site, from_tail)
-            }
+            ResumableBuiltin::TableMove => self.start_table_move(
+                slot,
+                count,
+                want,
+                site,
+                #[cfg(feature = "profile")]
+                owner,
+            ),
+            ResumableBuiltin::TableForeach => self.start_table_foreach(
+                slot,
+                count,
+                want,
+                site,
+                from_tail,
+                #[cfg(feature = "profile")]
+                owner,
+            ),
+            ResumableBuiltin::TableForeachi => self.start_table_foreachi(
+                slot,
+                count,
+                want,
+                site,
+                from_tail,
+                #[cfg(feature = "profile")]
+                owner,
+            ),
+            ResumableBuiltin::TableSort => self.start_table_sort(
+                slot,
+                count,
+                want,
+                site,
+                from_tail,
+                #[cfg(feature = "profile")]
+                owner,
+            ),
+            ResumableBuiltin::StringGsub => self.start_string_gsub(
+                slot,
+                count,
+                want,
+                site,
+                from_tail,
+                #[cfg(feature = "profile")]
+                owner,
+            ),
         };
         if matches!(result, Err(LuaError::Runtime(_))) && self.conts.len() == conts_before {
             self.err_native_c_frames = self
@@ -877,6 +1016,7 @@ impl Vm {
         want: i32,
         site: CallSite,
         xpcall: bool,
+        #[cfg(feature = "profile")] owner: u32,
     ) -> Result<Trampoline, LuaError> {
         let handler = if xpcall {
             self.with_builtin_args(slot, count, site, |vm, args| {
@@ -901,6 +1041,8 @@ impl Vm {
             ContKind::Protect {
                 slot,
                 want,
+                #[cfg(feature = "profile")]
+                profile_id: owner,
                 handler,
             },
         ))?;
@@ -968,6 +1110,7 @@ impl Vm {
         count: usize,
         want: i32,
         site: CallSite,
+        #[cfg(feature = "profile")] owner: u32,
     ) -> Result<Trampoline, LuaError> {
         let (source, first, last, target, destination) =
             self.with_builtin_args(slot, count, site, |vm, args| {
@@ -994,6 +1137,8 @@ impl Vm {
                         let cont = Box::new(TableMoveCont {
                             slot,
                             want,
+                            #[cfg(feature = "profile")]
+                            profile_id: owner,
                             site,
                             source,
                             destination,
@@ -1067,6 +1212,7 @@ impl Vm {
         want: i32,
         site: CallSite,
         from_tail: bool,
+        #[cfg(feature = "profile")] owner: u32,
     ) -> Result<Trampoline, LuaError> {
         let (table, func) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
@@ -1078,6 +1224,8 @@ impl Vm {
             slot,
             want,
             from_tail,
+            #[cfg(feature = "profile")]
+            profile_id: owner,
             site,
             table,
             func,
@@ -1145,6 +1293,7 @@ impl Vm {
         want: i32,
         site: CallSite,
         from_tail: bool,
+        #[cfg(feature = "profile")] owner: u32,
     ) -> Result<Trampoline, LuaError> {
         let (table, func) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
@@ -1161,6 +1310,8 @@ impl Vm {
             slot,
             want,
             from_tail,
+            #[cfg(feature = "profile")]
+            profile_id: owner,
             table,
             func,
             index: 1,
@@ -1226,6 +1377,7 @@ impl Vm {
         want: i32,
         site: CallSite,
         from_tail: bool,
+        #[cfg(feature = "profile")] owner: u32,
     ) -> Result<Trampoline, LuaError> {
         let (table, comparator) = self.with_builtin_args(slot, count, site, |vm, args| {
             let table = vm.check_table_local(args, 0)?;
@@ -1274,6 +1426,8 @@ impl Vm {
             slot,
             want,
             from_tail,
+            #[cfg(feature = "profile")]
+            profile_id: owner,
             site,
             table,
             comparator,
@@ -1426,6 +1580,7 @@ impl Vm {
         want: i32,
         site: CallSite,
         from_tail: bool,
+        #[cfg(feature = "profile")] owner: u32,
     ) -> Result<Trampoline, LuaError> {
         let (source_id, pattern_id, replacement, max) =
             self.with_builtin_args(slot, count, site, |vm, args| {
@@ -1494,8 +1649,13 @@ impl Vm {
         let call_slot = self.scratch_call_slot(slot);
         let cont = Box::new(GsubCont {
             slot,
+            #[cfg(not(feature = "profile"))]
             want,
+            #[cfg(feature = "profile")]
+            want: i16::try_from(want).expect("gsub want fits in i16"),
             from_tail,
+            #[cfg(feature = "profile")]
+            profile_id: owner,
             site,
             source_id,
             pattern_id,
@@ -1740,7 +1900,11 @@ impl Vm {
             self.intern_string_value(&bytes)?
         };
         let g = self.gsub_cont();
-        let (slot, want) = (g.slot, g.want);
+        let slot = g.slot;
+        #[cfg(not(feature = "profile"))]
+        let want = g.want;
+        #[cfg(feature = "profile")]
+        let want = i32::from(g.want);
         let _ = self.pop_cont();
         self.finish_builtin_results(slot, &[result, SlotVal::number(count as f64)], want)?;
         Ok(Trampoline::Drive)
@@ -1862,7 +2026,11 @@ impl Vm {
     /// across chains of resumable builtins or metamethods (`pcall(pcall, ...)`, `{__tostring = tostring}`, etc.).
     #[cold]
     #[inline(never)]
-    fn run_trampoline(&mut self, mut state: Trampoline) -> Result<TrampolineResult, LuaError> {
+    fn run_trampoline(
+        &mut self,
+        mut state: Trampoline,
+        #[cfg(feature = "profile")] mut owner: u32,
+    ) -> Result<TrampolineResult, LuaError> {
         let frame_base = self.exec_frame_base;
         let cont_base = self.exec_cont_base;
         loop {
@@ -1874,52 +2042,24 @@ impl Vm {
                     site,
                     has_cont,
                 } => {
-                    self.stack.truncate(slot + 1 + arg_count);
-                    let (function, count) = self
-                        .callable(slot, arg_count)
-                        .map_err(|e| self.locate_for_site(e, site))?;
-                    match self.heap.functions.get(function) {
-                        Function::Lua { .. } => {
-                            let mut flags = if has_cont { FRAME_CONT } else { 0 };
-                            let meta_event = match site {
-                                CallSite::Meta { event } => Some(event),
-                                _ => {
-                                    flags |= FRAME_NATIVE;
-                                    None
-                                }
-                            };
-                            if self.frames.len() == frame_base {
-                                flags |= FRAME_BOUNDARY;
-                            }
-                            self.push_frame(function, slot, count, want, flags, meta_event)
-                                .map_err(|e| self.locate_for_site(e, site))?;
-                            return Ok(TrampolineResult::Frame);
-                        }
-                        Function::Native {
-                            function: NativeFn::Resumable(builtin),
-                            ..
-                        } => {
-                            let builtin = *builtin;
-                            state = self
-                                .begin_resumable_builtin(builtin, slot, count, want, site, false)
-                                .map_err(|e| self.locate_for_site(e, site))?;
-                        }
-                        Function::Native { .. } => {
-                            let produced = self
-                                .call_native(function, slot, count, site)
-                                .map_err(|e| self.locate_for_site(e, site))?;
-                            if self.yielding {
-                                self.yielding = false;
-                                self.heap.threads.get_mut(self.current).pending = Some(Pending {
-                                    values: slot,
-                                    slot,
-                                    want,
-                                });
-                                return Ok(TrampolineResult::Yielded);
-                            }
-                            self.place_results(slot, produced, slot, want)?;
-                            state = Trampoline::Drive;
-                        }
+                    #[cfg(feature = "profile")]
+                    let (before_fuel, before_attr) =
+                        (self.heap.fuel.left, self.fuel_profile.attributed);
+                    let step = self.trampoline_dispatch(
+                        frame_base,
+                        slot,
+                        arg_count,
+                        want,
+                        site,
+                        has_cont,
+                        #[cfg(feature = "profile")]
+                        owner,
+                    );
+                    #[cfg(feature = "profile")]
+                    self.record_unattributed_id(owner, before_fuel, before_attr);
+                    match step? {
+                        Ok(next) => state = next,
+                        Err(done) => return Ok(done),
                     }
                 }
                 Trampoline::Drive => {
@@ -1935,54 +2075,140 @@ impl Vm {
                         self.restore_frame_top()?;
                         return Ok(TrampolineResult::Done);
                     }
-                    state = match &self.conts.last().expect("checked non-empty").kind {
-                        ContKind::Protect { .. } => {
-                            let Some(Continuation {
-                                kind: ContKind::Protect { slot, want, .. },
-                                ..
-                            }) = self.pop_cont()
-                            else {
-                                unreachable!()
-                            };
-                            let produced = self.top.saturating_sub(slot + 1);
-                            self.stack[slot] = SlotVal::TRUE;
-                            self.place_results(slot, produced + 1, slot, want)?;
-                            Trampoline::Drive
-                        }
-                        ContKind::MetaAssign { .. }
-                        | ContKind::MetaSelf { .. }
-                        | ContKind::MetaDiscard { .. }
-                        | ContKind::MetaCompare { .. } => {
-                            let cont = self.pop_cont().expect("checked non-empty");
-                            self.apply_simple_meta_cont(cont.kind)?;
-                            Trampoline::Drive
-                        }
-                        ContKind::MetaConcat { .. } => {
-                            let Some(Continuation {
-                                kind:
-                                    ContKind::MetaConcat {
-                                        top,
-                                        dst,
-                                        first,
-                                        current,
-                                    },
-                                ..
-                            }) = self.pop_cont()
-                            else {
-                                unreachable!()
-                            };
-                            let accumulated = self.stack[self.meta_call_slot()];
-                            self.step_concat(dst, first, current, accumulated, top)?
-                        }
-                        ContKind::TableMove(_) => self.finish_table_move_cont()?,
-                        ContKind::TableForeach(_) => self.step_foreach(true)?,
-                        ContKind::TableForeachi(_) => self.step_foreachi(true)?,
-                        ContKind::TableSort(_) => self.step_sort(true)?,
-                        ContKind::StringGsub(_) => self.step_gsub(true)?,
-                    };
+                    #[cfg(feature = "profile")]
+                    {
+                        owner = self.active_profile_id();
+                    }
+                    #[cfg(feature = "profile")]
+                    let (before_fuel, before_attr) =
+                        (self.heap.fuel.left, self.fuel_profile.attributed);
+                    let next = self.drive_one_continuation();
+                    #[cfg(feature = "profile")]
+                    self.record_unattributed_id(owner, before_fuel, before_attr);
+                    state = next?;
                 }
             }
         }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn trampoline_dispatch(
+        &mut self,
+        frame_base: usize,
+        slot: usize,
+        arg_count: usize,
+        want: i32,
+        site: CallSite,
+        has_cont: bool,
+        #[cfg(feature = "profile")] owner: u32,
+    ) -> Result<Result<Trampoline, TrampolineResult>, LuaError> {
+        self.stack.truncate(slot + 1 + arg_count);
+        let (function, count) = self
+            .callable(slot, arg_count)
+            .map_err(|e| self.locate_for_site(e, site))?;
+        match self.heap.functions.get(function) {
+            Function::Lua { .. } => {
+                let mut flags = if has_cont { FRAME_CONT } else { 0 };
+                let meta_event = match site {
+                    CallSite::Meta { event } => Some(event),
+                    _ => {
+                        flags |= FRAME_NATIVE;
+                        None
+                    }
+                };
+                if self.frames.len() == frame_base {
+                    flags |= FRAME_BOUNDARY;
+                }
+                self.push_frame(function, slot, count, want, flags, meta_event)
+                    .map_err(|e| self.locate_for_site(e, site))?;
+                Ok(Err(TrampolineResult::Frame))
+            }
+            Function::Native {
+                function: NativeFn::Resumable(builtin),
+                ..
+            } => {
+                let builtin = *builtin;
+                let next = self
+                    .begin_resumable_builtin(
+                        builtin,
+                        slot,
+                        count,
+                        want,
+                        site,
+                        false,
+                        #[cfg(feature = "profile")]
+                        owner,
+                    )
+                    .map_err(|e| self.locate_for_site(e, site))?;
+                Ok(Ok(next))
+            }
+            Function::Native { .. } => {
+                let produced = self
+                    .call_native(function, slot, count, site)
+                    .map_err(|e| self.locate_for_site(e, site))?;
+                if self.yielding {
+                    self.yielding = false;
+                    self.heap.threads.get_mut(self.current).pending = Some(Pending {
+                        values: slot,
+                        slot,
+                        want,
+                    });
+                    return Ok(Err(TrampolineResult::Yielded));
+                }
+                self.place_results(slot, produced, slot, want)?;
+                Ok(Ok(Trampoline::Drive))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn drive_one_continuation(&mut self) -> Result<Trampoline, LuaError> {
+        Ok(match &self.conts.last().expect("checked non-empty").kind {
+            ContKind::Protect { .. } => {
+                let Some(Continuation {
+                    kind: ContKind::Protect { slot, want, .. },
+                    ..
+                }) = self.pop_cont()
+                else {
+                    unreachable!()
+                };
+                let produced = self.top.saturating_sub(slot + 1);
+                self.stack[slot] = SlotVal::TRUE;
+                self.place_results(slot, produced + 1, slot, want)?;
+                Trampoline::Drive
+            }
+            ContKind::MetaAssign { .. }
+            | ContKind::MetaSelf { .. }
+            | ContKind::MetaDiscard { .. }
+            | ContKind::MetaCompare { .. } => {
+                let cont = self.pop_cont().expect("checked non-empty");
+                self.apply_simple_meta_cont(cont.kind)?;
+                Trampoline::Drive
+            }
+            ContKind::MetaConcat { .. } => {
+                let Some(Continuation {
+                    kind:
+                        ContKind::MetaConcat {
+                            top,
+                            dst,
+                            first,
+                            current,
+                        },
+                    ..
+                }) = self.pop_cont()
+                else {
+                    unreachable!()
+                };
+                let accumulated = self.stack[self.meta_call_slot()];
+                self.step_concat(dst, first, current, accumulated, top)?
+            }
+            ContKind::TableMove(_) => self.finish_table_move_cont()?,
+            ContKind::TableForeach(_) => self.step_foreach(true)?,
+            ContKind::TableForeachi(_) => self.step_foreachi(true)?,
+            ContKind::TableSort(_) => self.step_sort(true)?,
+            ContKind::StringGsub(_) => self.step_gsub(true)?,
+        })
     }
 
     /// Drives all continuations on `self.conts[cont_base..]` waiting at `self.frames.len()`.
@@ -1991,7 +2217,13 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(super) fn drive_continuations(&mut self) -> Result<ReturnStep, LuaError> {
-        Ok(self.run_trampoline(Trampoline::Drive)?.into_return_step())
+        Ok(self
+            .run_trampoline(
+                Trampoline::Drive,
+                #[cfg(feature = "profile")]
+                super::PROFILE_UNREGISTERED,
+            )?
+            .into_return_step())
     }
 }
 

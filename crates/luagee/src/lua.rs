@@ -330,6 +330,10 @@ impl Lua {
             completed: false,
         };
         let vm = &mut *scope.vm;
+        #[cfg(feature = "profile")]
+        {
+            vm.fuel_profile.last_id = crate::vm::PROFILE_UNREGISTERED;
+        }
         let result = f(vm);
         let result = if vm.retired {
             Err(Error::Runtime {
@@ -338,6 +342,16 @@ impl Lua {
             })
         } else {
             result.map_err(|error| {
+                #[cfg(feature = "profile")]
+                let err_scope = {
+                    let id = vm.active_profile_id();
+                    let id = if id != crate::vm::PROFILE_UNREGISTERED {
+                        id
+                    } else {
+                        vm.fuel_profile.last_id
+                    };
+                    (id, vm.heap.fuel.left, vm.fuel_profile.attributed)
+                };
                 let error = match error {
                     LuaError::Runtime(thrown) => match vm.validate(thrown.value) {
                         Ok(()) => LuaError::Runtime(thrown),
@@ -356,10 +370,16 @@ impl Lua {
                         Value::Number(n) => (crate::number::default_format_fuel(n), 0),
                         _ => (0, 0),
                     };
-                    if let Err(limit) = vm.charge_fuel(price) {
+                    let charged = vm.charge_fuel(price);
+                    #[cfg(feature = "profile")]
+                    vm.record_unattributed_id(err_scope.0, err_scope.1, err_scope.2);
+                    if let Err(limit) = charged {
                         return to_error(Some(vm), limit);
                     }
                     crate::work::visit(crate::work::Work::Bytes, bytes);
+                } else {
+                    #[cfg(feature = "profile")]
+                    vm.record_unattributed_id(err_scope.0, err_scope.1, err_scope.2);
                 }
                 to_error(Some(vm), error)
             })

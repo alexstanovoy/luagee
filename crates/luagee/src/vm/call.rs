@@ -607,6 +607,16 @@ impl Vm {
     /// goes on out. Out of line: every native re-entry nests `execute`, and this keeps its frame small.
     #[inline(never)]
     pub(super) fn catch(&mut self, thrown: Box<Thrown>) -> Result<(), LuaError> {
+        #[cfg(feature = "profile")]
+        let scope = self.profile_scope();
+        let res = self.catch_inner(thrown);
+        #[cfg(feature = "profile")]
+        self.record_unattributed_id(scope.0, scope.1, scope.2);
+        res
+    }
+
+    #[inline(always)]
+    fn catch_inner(&mut self, thrown: Box<Thrown>) -> Result<(), LuaError> {
         let cont_base = self.exec_cont_base;
         let Some(rel) = self.conts[cont_base..]
             .iter()
@@ -620,6 +630,7 @@ impl Vm {
             slot,
             want,
             handler,
+            ..
         } = self.conts[idx].kind
         else {
             unreachable!("found a Protect continuation")
@@ -716,7 +727,11 @@ impl Vm {
             Err(LuaError::Runtime(thrown)) => {
                 let err_c_frames = std::mem::replace(&mut vm.err_native_c_frames, 0);
                 vm.native_c_frames = native_c_frames.max(err_c_frames);
+                #[cfg(feature = "profile")]
+                let scope = vm.profile_scope();
                 let value = vm.handle_checked(handler, SlotVal::from_validated(thrown.value));
+                #[cfg(feature = "profile")]
+                vm.record_unattributed_id(scope.0, scope.1, scope.2);
                 vm.frames.truncate(depth);
                 vm.unwind_conts_on_error(cont_depth);
                 vm.native_depth = native_depth;

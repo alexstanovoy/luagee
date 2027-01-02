@@ -336,14 +336,14 @@ impl Vm {
         args: &[Value],
     ) -> Result<usize, LuaError> {
         #[cfg(feature = "profile")]
-        let profile_target = if self.unmetered_depth == 0 {
+        let profile_target = if self.unmetered_depth == 0
+            && self.host_depth == 0
+            && self.frames.is_empty()
+            && self.conts.is_empty()
+        {
             let before_fuel = self.heap.fuel.left;
             let before_attr = self.fuel_profile.attributed;
-            let id = if self.frames.is_empty() {
-                self.lua_value_profile_id(function)
-            } else {
-                self.frame_profile_id(self.frames.len() - 1)
-            };
+            let id = self.lua_value_profile_id(function);
             Some((id, before_fuel, before_attr))
         } else {
             None
@@ -541,6 +541,10 @@ impl Vm {
     /// the chunk's last line). Entries survive prototype garbage collection, exclude functions with
     /// zero attributed fuel, and are sorted deterministically by `fuel` descending with ties broken
     /// by `(source, line, last_line)` ascending.
+    ///
+    /// Fuel spent outside any Lua function (for example, host-triggered [`crate::Lua::collect`]
+    /// finalizer entry charges or direct host calls to native functions) is excluded from
+    /// per-function attribution.
     #[cfg(feature = "profile")]
     #[must_use]
     pub fn fuel_by_function(&self) -> Vec<(String, u32, u32, u64)> {
@@ -1350,14 +1354,14 @@ impl Vm {
     ) -> Result<ResumeOutcome, LuaError> {
         self.with_metered_lua_fuel(|vm| {
             #[cfg(feature = "profile")]
-            let profile_target = if vm.unmetered_depth == 0 {
+            let profile_target = if vm.unmetered_depth == 0
+                && vm.host_depth == 0
+                && vm.frames.is_empty()
+                && vm.conts.is_empty()
+            {
                 let before_fuel = vm.heap.fuel.left;
                 let before_attr = vm.fuel_profile.attributed;
-                let id = if vm.frames.is_empty() {
-                    vm.thread_profile_id(thread, func)
-                } else {
-                    vm.frame_profile_id(vm.frames.len() - 1)
-                };
+                let id = vm.thread_profile_id(thread, func);
                 Some((id, before_fuel, before_attr))
             } else {
                 None
