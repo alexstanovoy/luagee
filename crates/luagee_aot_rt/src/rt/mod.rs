@@ -33,6 +33,8 @@ mod underway;
 mod value;
 
 pub use call::{Args, Entry, Quick, spill};
+#[cfg(feature = "open")]
+pub use call::{evaluated, evaluated_suspendable};
 pub use digest::{Digest, sha256};
 pub use dynamic::OPEN;
 pub(crate) use error::Fault;

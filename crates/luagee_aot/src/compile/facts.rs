@@ -25,6 +25,15 @@ pub struct Looks {
     absent: RefCell<BTreeSet<(ClassId, Name, FuncId)>>,
 }
 
+/// The functions that are called through their values, those the evaluator runs, the finalizers, and those that go by it
+/// that nobody sees the collector at work.
+type Told<'a> = (
+    &'a HashSet<FuncId>,
+    &'a HashSet<FuncId>,
+    &'a HashSet<FuncId>,
+    &'a [FuncId],
+);
+
 impl Looks {
     pub fn note(&self, loc: LocId, f: FuncId) {
         self.places.borrow_mut().insert((loc, f));
@@ -51,6 +60,8 @@ pub struct Facts<'a, 'f> {
     known: HashMap<Vec<u8>, usize>,
     /// The functions that can be called through their values.
     entered: &'a HashSet<FuncId>,
+    /// The functions left to the evaluator.
+    evaluated: &'a HashSet<FuncId>,
     /// Those the collector may call in the middle of compiled code.
     finalizers: &'a HashSet<FuncId>,
     /// Those that go by it that nobody sees the collector at work.
@@ -76,7 +87,7 @@ pub fn told(
     flow: &Flow<'_>,
     plan: &Plan,
     looks: &Looks,
-    (entered, finalizers, minding): (&HashSet<FuncId>, &HashSet<FuncId>, &[FuncId]),
+    (entered, evaluated, finalizers, minding): Told<'_>,
     value_of: &mut dyn FnMut(&Name) -> u64,
 ) -> Vec<u8> {
     let mut looked: HashMap<LocId, Vec<FuncId>> = HashMap::default();
@@ -94,6 +105,7 @@ pub fn told(
         kinds: Vec::new(),
         known: HashMap::default(),
         entered,
+        evaluated,
         finalizers,
         minding,
         looked,
@@ -470,6 +482,7 @@ impl Facts<'_, '_> {
                 (told::VARARG, func.vararg),
                 (told::ASKS_CALLER, info.asks_caller),
                 (told::ENTERED, entered),
+                (told::EVALUATED, self.evaluated.contains(&f)),
                 (told::MODULE, self.flow.modules.values().any(|m| *m == f)),
                 (told::WAITS, plan.yields && !(plan.twin && entered)),
                 (told::CAPTURES, !func.captures.is_empty()),
@@ -677,13 +690,13 @@ mod tests {
         flow.meet_strangers(&[], false);
         flow.run();
         let (plan, looks) = (Plan::new(&flow), Looks::default());
-        let (entered, finalizers) = (HashSet::default(), HashSet::default());
+        let none = HashSet::default();
         let mut next_str = 0u64;
         let bytes = told(
             &flow,
             &plan,
             &looks,
-            (&entered, &finalizers, &[]),
+            (&none, &none, &none, &[]),
             &mut |_| {
                 next_str += 1;
                 next_str

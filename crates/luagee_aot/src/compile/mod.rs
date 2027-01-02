@@ -240,8 +240,11 @@ pub fn compile_hosted(
         true => World::Open,
         false => World::Closed,
     };
+    if world == World::Closed && options.hot.is_some() {
+        return Err(vec![closed_hot_error(&sources[0].name)]);
+    }
     in_world(world, resolver, |resolver, open| {
-        let (hir, functions) = read(&sources, host.limits)?;
+        let (hir, functions) = read(&sources, host.limits).map_err(AttemptErr::Fatal)?;
         let mut flow = flow::Flow::new(hir, functions[0], resolver);
         let chunks = entries.iter().zip(&functions[1..]);
         let chunks: Vec<_> = chunks
@@ -271,12 +274,24 @@ pub fn compile(
         (_, true) => World::Closed,
         _ => World::AsNeeded,
     };
+    if world == World::Closed && options.hot.is_some() {
+        return Err(vec![closed_hot_error(&main.name)]);
+    }
     in_world(world, resolver, |resolver, open| {
-        let (hir, functions) = read(&[main], luagee_core::Limits::default())?;
+        let (hir, functions) =
+            read(&[main], luagee_core::Limits::default()).map_err(AttemptErr::Fatal)?;
         let mut flow = flow::Flow::new(hir, functions[0], resolver);
         meet(&mut flow, open, options);
         finish(flow, options)
     })
+}
+
+fn closed_hot_error(name: &[u8]) -> Error {
+    Error {
+        file: luagee_core::chunk_id(name),
+        line: 0,
+        message: "selective compilation (`hot`) requires open mode".to_owned(),
+    }
 }
 
 /// Tells the analysis whether the program may load code nobody knows.
@@ -319,10 +334,17 @@ enum World {
     AsNeeded,
 }
 
+enum AttemptErr {
+    /// Refused in closed mode because dynamic code loading was found; `World::AsNeeded` retries open.
+    Refused(Vec<Error>),
+    /// Parse or option error that must not trigger a fallback retry.
+    Fatal(Vec<Error>),
+}
+
 fn in_world(
     world: World,
     resolver: &mut dyn Resolver,
-    attempt: impl Fn(&mut dyn Resolver, bool) -> Result<emit::Printed, Vec<Error>>,
+    attempt: impl Fn(&mut dyn Resolver, bool) -> Result<emit::Printed, AttemptErr>,
 ) -> Result<Compiled, Vec<Error>> {
     let mut loads = Vec::new();
     if world != World::Open {
@@ -335,11 +357,14 @@ fn in_world(
                     open: false,
                 });
             }
-            Err(refused) if world == World::Closed => return Err(refused),
-            Err(refused) => loads = refused,
+            Err(AttemptErr::Fatal(errors)) => return Err(errors),
+            Err(AttemptErr::Refused(refused)) if world == World::Closed => return Err(refused),
+            Err(AttemptErr::Refused(refused)) => loads = refused,
         }
     }
-    let emit::Printed { text, files } = attempt(resolver, true)?;
+    let emit::Printed { text, files } = attempt(resolver, true).map_err(|err| match err {
+        AttemptErr::Refused(errors) | AttemptErr::Fatal(errors) => errors,
+    })?;
     Ok(Compiled {
         text,
         files,
@@ -348,7 +373,7 @@ fn in_world(
     })
 }
 
-fn finish(mut flow: flow::Flow<'_>, options: &emit::Options) -> Result<emit::Printed, Vec<Error>> {
+fn finish(mut flow: flow::Flow<'_>, options: &emit::Options) -> Result<emit::Printed, AttemptErr> {
     flow.vouched.clone_from(&options.unreached);
     flow.run();
     if !flow.failures.is_empty() {
@@ -362,10 +387,10 @@ fn finish(mut flow: flow::Flow<'_>, options: &emit::Options) -> Result<emit::Pri
             .map(|failure| Error::at(&flow.hir, failure.f, failure.site, &failure.what))
             .collect();
         errors.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
-        return Err(errors);
+        return Err(AttemptErr::Refused(errors));
     }
     let plan = plan::Plan::new(&flow);
-    Ok(emit::program(&flow, &plan, options))
+    emit::program_checked(&flow, &plan, options).map_err(AttemptErr::Fatal)
 }
 
 /// An expression as a message quotes it.

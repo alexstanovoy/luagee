@@ -85,6 +85,9 @@ pub struct Options {
     /// one if not given. rustc compiles a module as one unit however large it is, and some of what it does for each
     /// statement takes as long as the file is large: so large programs want both modules and files.
     pub files: Option<String>,
+    /// The functions worth compiling in an open program: all that begin at these lines of these sources.
+    /// The evaluator, which an open program has anyway, runs the others. All are compiled if none are given.
+    pub hot: Option<BTreeSet<(String, u32)>>,
 }
 
 /// A program in Rust: its module, and the files of the modules in it, by their names. Those lie in the same folder.
@@ -222,6 +225,8 @@ pub struct Emit<'a, 'f> {
     protecting: Option<(String, bool)>,
     /// Functions called through their value: they need entries that take any arguments.
     by_value: HashSet<FuncId>,
+    /// Functions left to the evaluator: no compiled code is emitted for them.
+    evaluated: HashSet<FuncId>,
     /// Those only strangers or the evaluator may call so.
     entered: HashSet<FuncId>,
     /// Of these, the ones compiled code has one call of, which is as quick as if it were the only one.
@@ -282,7 +287,18 @@ type Site = (usize, u32, usize, usize);
 
 /// Prints a program.
 pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> Printed {
+    program_checked(flow, plan, options).expect("valid emit options")
+}
+
+/// Prints a program after resolving and validating selective compilation options.
+pub(super) fn program_checked(
+    flow: &Flow<'_>,
+    plan: &Plan,
+    options: &Options,
+) -> Result<Printed, Vec<super::Error>> {
+    let evaluated = resolve_evaluated(flow, options)?;
     let mut emit = Emit::new(flow, plan, options);
+    emit.evaluated = evaluated;
     emit.find_pure();
     for (f, info) in flow.infos.iter().enumerate() {
         if info.reached && info.callers.iter().any(|caller| !caller.direct) {
@@ -301,12 +317,69 @@ pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> Printed {
         .filter(|f| flow.infos[*f].reached)
         .collect();
     for &f in &reached {
-        texts.insert((f, false), emit.function(f, false));
-        if plan.funcs[f].twin {
-            texts.insert((f, true), emit.function(f, true));
+        if emit.is_compiled(f) {
+            texts.insert((f, false), emit.function(f, false));
+            if plan.funcs[f].twin {
+                texts.insert((f, true), emit.function(f, true));
+            }
+        } else if flow.strangers.is_some() {
+            emit.units[f] = emit.lower(f).0;
         }
     }
-    emit.finish(&reached, texts)
+    Ok(emit.finish(&reached, texts))
+}
+
+/// Resolves `options.hot` once into the set of reached non-main functions left to the evaluator.
+fn resolve_evaluated(
+    flow: &Flow<'_>,
+    options: &Options,
+) -> Result<HashSet<FuncId>, Vec<super::Error>> {
+    let Some(hot) = options.hot.as_ref() else {
+        return Ok(HashSet::default());
+    };
+    if flow.strangers.is_none() {
+        return Err(vec![super::Error {
+            file: flow.hir.chunks[flow.hir.funcs[flow.main].chunk]
+                .shown
+                .clone(),
+            line: 0,
+            message: "selective compilation (`hot`) requires open mode".to_owned(),
+        }]);
+    }
+    let mut by_site: HashMap<(&[u8], u32), Vec<FuncId>> = HashMap::default();
+    for (f, func) in flow.hir.funcs.iter().enumerate() {
+        if f == flow.anyone {
+            continue;
+        }
+        let name = &flow.hir.chunks[func.chunk].source;
+        let name = name.strip_prefix(b"@").unwrap_or(name);
+        by_site.entry((name, func.line)).or_default().push(f);
+    }
+    let mut compiled = HashSet::default();
+    let mut missing = Vec::new();
+    for (file, line) in hot {
+        let matched = by_site.get(&(file.as_bytes(), *line)).or_else(|| {
+            file.strip_prefix('@')
+                .and_then(|stripped| by_site.get(&(stripped.as_bytes(), *line)))
+        });
+        match matched {
+            Some(funcs) => compiled.extend(funcs.iter().copied()),
+            None => missing.push(super::Error {
+                file: file.clone(),
+                line: *line,
+                message: "hot list entry names no function".to_owned(),
+            }),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+    let evaluated = (0..flow.hir.funcs.len())
+        .filter(|&f| {
+            f != flow.main && f != flow.anyone && flow.infos[f].reached && !compiled.contains(&f)
+        })
+        .collect();
+    Ok(evaluated)
 }
 
 impl<'a, 'f> Emit<'a, 'f> {
@@ -315,6 +388,7 @@ impl<'a, 'f> Emit<'a, 'f> {
             flow,
             plan,
             options,
+            evaluated: HashSet::default(),
             strings: Vec::new(),
             keys: HashMap::default(),
             texts: Vec::new(),
@@ -389,17 +463,19 @@ impl Emit<'_, '_> {
     /// The functions strangers may call, or the evaluator where it takes over from those that call them.
     fn note_entered(&mut self) {
         let (flow, plan) = (self.flow, self.plan);
+        // What the evaluator calls, in code that was left or never compiled, it calls through its value.
+        let runs_evaluated = |f: FuncId| plan.funcs[f].exits || self.evaluated.contains(&f);
         self.entered.extend(flow.modules.values());
         let anyone_caller_exits = flow.infos[flow.anyone]
             .callers
             .iter()
-            .any(|caller| plan.funcs[caller.func].exits);
+            .any(|caller| runs_evaluated(caller.func));
         for (f, info) in flow.infos.iter().enumerate() {
             let evaluated = info.callers.iter().any(|caller| {
                 if caller.func == flow.anyone {
                     anyone_caller_exits
                 } else {
-                    plan.funcs[caller.func].exits
+                    runs_evaluated(caller.func)
                 }
             });
             if info.reached && (evaluated || flow.is_function_known(f)) {
@@ -409,6 +485,12 @@ impl Emit<'_, '_> {
         let quiet = |f: &FuncId| flow.infos[*f].reached && !plan.funcs[*f].exits;
         self.finalizers = flow.finalizers().into_iter().filter(quiet).collect();
         self.entered.extend(&self.finalizers);
+        // Who calls one of these calls its value.
+        self.entered.extend(&self.evaluated);
+    }
+
+    pub(super) fn is_compiled(&self, f: FuncId) -> bool {
+        !self.evaluated.contains(&f)
     }
 
     fn has_entry(&self, f: FuncId) -> bool {
@@ -2345,6 +2427,9 @@ impl Emit<'_, '_> {
         if !self.has_entry(f) || !self.flow.infos[f].reached {
             return "uncalled, spill".to_owned();
         }
+        if !self.is_compiled(f) {
+            return "evaluated, spill".to_owned();
+        }
         match self.flow.hir.funcs[f].vararg || !self.by_value.contains(&f) {
             true => format!("e{f}, spill"),
             false => format!("e{f}, q{f}"),
@@ -2536,7 +2621,8 @@ impl Emit<'_, '_> {
         let mut minding = std::mem::take(&mut self.lingering);
         minding.extend(&plan.hasty);
         let minding: Vec<FuncId> = minding.into_iter().collect();
-        let told = (&entered, &finalizers, &minding[..]);
+        let evaluated = self.evaluated.clone();
+        let told = (&entered, &evaluated, &finalizers, &minding[..]);
         let facts = facts::told(flow, plan, &looks, told, &mut |name| self.key_value(name).0);
         let moded = match minding.is_empty() {
             true => Vec::new(),
@@ -2675,7 +2761,10 @@ impl Emit<'_, '_> {
         let mut protos = String::new();
         for (f, func) in flow.hir.funcs.iter().enumerate() {
             let twin = if flow.infos[f].reached && plan.funcs[f].twin && self.has_entry(f) {
-                format!("Some(b{f})")
+                match self.is_compiled(f) {
+                    true => format!("Some(b{f})"),
+                    false => "Some(evaluated_suspendable)".to_owned(),
+                }
             } else {
                 "None".to_owned()
             };

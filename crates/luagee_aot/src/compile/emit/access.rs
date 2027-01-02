@@ -456,9 +456,9 @@ impl Emit<'_, '_> {
         let mut metas = Ty::BOTTOM;
         classes.iter().for_each(|c| _ = metas.join(&self.metas(*c)));
         let (handler, sure) = self.event(&metas, event.as_bytes(), id);
-        let function = handler
-            .single()
-            .filter(|f| (FUNCTION..ty::BUILTIN).contains(f))?;
+        let function = handler.single().filter(|f| {
+            (FUNCTION..ty::BUILTIN).contains(f) && self.is_compiled((*f - FUNCTION) as usize)
+        })?;
         let constant = self.plan.constant(&handler);
         let bare = (self.traced() || self.needs_self((function - FUNCTION) as usize))
             && constant.is_none();

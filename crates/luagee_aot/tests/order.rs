@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use luagee_aot::compile::emit::Options;
-use support::{Batch, Dice, PLAIN, Program, STRESS, check_all_modes};
+use support::{Batch, Dice, PLAIN, Program, SEEDS, STRESS, check_all_modes, check_half_modes};
 
 const PROGRAMS: u64 = 16;
 /// How deep expressions and blocks nest.
@@ -241,6 +241,17 @@ fn what_a_statement_reads_is_read_in_the_interpreters_order() {
 #[test]
 fn what_a_statement_reads_is_read_in_the_same_order_when_fuel_is_counted() {
     check("order_fuel", true);
+}
+
+#[test]
+fn selective_half_compilation_preserves_statement_order_and_fuel() {
+    let programs = programs();
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    check_half_modes("order", &programs, &options, &[PLAIN, SEEDS[1], STRESS]);
 }
 
 /// The same as sources that show only when a program runs.
@@ -556,6 +567,16 @@ fn lazy_conditional_transitive_require_birth_and_global_index_match_all_modes() 
     ];
 
     check_all_modes("order_regressions", &programs);
+    check_half_modes(
+        "order_regressions",
+        &programs,
+        &Options {
+            fuel: true,
+            open: true,
+            ..Options::default()
+        },
+        &[PLAIN, SEEDS[1], STRESS],
+    );
 }
 
 /// Deterministic multi-module differential test generator combining top-level, conditional, short-circuit,
@@ -686,6 +707,16 @@ fn generated_multi_module_require_programs_match_interpreter_across_modes() {
     }
 
     check_all_modes("order_diff_modules", &programs);
+    check_half_modes(
+        "order_diff_modules",
+        &programs,
+        &Options {
+            fuel: true,
+            open: true,
+            ..Options::default()
+        },
+        &[PLAIN, SEEDS[1], STRESS],
+    );
 }
 
 fn check_open_with_fuel_parity(tag: &str, programs: &[Program]) {
@@ -737,6 +768,16 @@ fn check_open_with_fuel_parity(tag: &str, programs: &[Program]) {
             }
         }
     }
+    check_half_modes(
+        tag,
+        programs,
+        &Options {
+            open: true,
+            fuel: true,
+            ..Options::default()
+        },
+        &[PLAIN, SEEDS[1], STRESS],
+    );
 }
 
 #[test]

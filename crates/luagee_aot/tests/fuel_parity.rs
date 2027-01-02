@@ -339,6 +339,61 @@ fn cross_engine_fuel_parity_and_drift_harness() {
     }
 }
 
+#[test]
+fn selective_half_compilation_matches_interpreter_with_zero_fuel_drift() {
+    let entries = corpus::entries();
+    let all_programs: Vec<Program> = entries.iter().map(|entry| entry.program.clone()).collect();
+    let half_opts = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let half_odd = Batch::build_half("fuel_parity_half_odd", &all_programs, &half_opts, true);
+    let half_even = Batch::build_half("fuel_parity_half_even", &all_programs, &half_opts, false);
+
+    let strict_env = std::env::var("LUAGEE_FUEL_PARITY_STRICT").ok();
+    let strict = parse_strict_toggle(strict_env.as_deref()).unwrap_or_else(|err| panic!("{err}"));
+
+    let failures: Vec<String> = support::each(&entries, |entry| {
+        let program = &entry.program;
+        let (interp_end, interp_fuel) = program.interpret_counting_with_hash(INTERP_SEEDS[0]);
+        let mut errs = Vec::new();
+        for (side, batch) in [("half_odd", &half_odd), ("half_even", &half_even)] {
+            let mut settings: Vec<(&str, &[(&str, &str)])> =
+                vec![("seed_a", PLAIN), ("seed_b", SEEDS[1])];
+            if entry.gc_stress == GcStressSupport::Measured {
+                settings.push(("gc_stress", STRESS));
+            }
+            for (label, vars) in settings {
+                let (got_end, got_fuel) = batch.run_counting(program, vars);
+                if let Some(diff) = interp_end.difference(&got_end) {
+                    errs.push(format!("{}/{side}/{label}: {diff}", program.name));
+                } else if got_fuel == 0 {
+                    errs.push(format!("{}/{side}/{label}: reported 0 fuel", program.name));
+                } else if strict
+                    && entry.contract == ContractClass::InContract
+                    && got_fuel != interp_fuel
+                {
+                    errs.push(format!(
+                        "{}/{side}/{label}: fuel drift (got={got_fuel}, interp={interp_fuel}, delta={:+})",
+                        program.name,
+                        i128::from(got_fuel) - i128::from(interp_fuel)
+                    ));
+                }
+            }
+        }
+        errs
+    })
+    .concat();
+
+    assert!(
+        failures.is_empty(),
+        "selective half compilation fuel parity failed on {} checks:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Regression test proving exported `LUAGEE_AOT_*` variables in the caller's environment cannot corrupt child runs.
 #[test]
 fn child_runs_ignore_ambient_aot_env_vars() {

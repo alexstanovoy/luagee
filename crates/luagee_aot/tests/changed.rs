@@ -1075,3 +1075,231 @@ run([[
     assert_eq!(ended.printed, program.interpret().printed);
     assert_eq!(told, "", "open-mode slotted inspection broke an assumption");
 }
+
+#[test]
+fn hot_option_rejects_missing_functions_and_closed_programs() {
+    use std::collections::BTreeSet;
+
+    use luagee_aot::compile::{Entry, Folders, Host, Source, compile, compile_hosted};
+
+    let closed_source = Source {
+        name: b"@closed.lua".to_vec(),
+        text: b"local function hot_fn(x) return x + 1 end\nprint(hot_fn(41))\n".to_vec(),
+    };
+    let open_source = Source {
+        name: b"@open.lua".to_vec(),
+        text: b"local function hot_fn(x) return x + 1 end\n\
+                local function cold_fn(x) return hot_fn(x) * 2 end\n\
+                local f = assert(loadstring('return 1 --' .. tostring(1)))\n\
+                print(cold_fn(20), f())\n"
+            .to_vec(),
+    };
+
+    // 1. Explicit closed mode rejects `Options::hot` (even with an empty set).
+    let closed_explicit = Options {
+        closed: true,
+        hot: Some(BTreeSet::new()),
+        ..Options::default()
+    };
+    let err = compile(&closed_source, &mut Folders::default(), &closed_explicit)
+        .expect_err("explicit closed mode must reject hot list");
+    assert!(
+        err.iter()
+            .any(|e| e.message.contains("open") && e.message.contains("hot")),
+        "expected clear error about open mode, got: {err:?}"
+    );
+
+    // 2. Implicitly closed program (no dynamic loads, `open: false`) also rejects `Options::hot`.
+    let closed_implicit = Options {
+        hot: Some(BTreeSet::from([("closed.lua".to_owned(), 1)])),
+        ..Options::default()
+    };
+    let err = compile(&closed_source, &mut Folders::default(), &closed_implicit)
+        .expect_err("closed program without open:true must reject hot list");
+    assert!(
+        err.iter()
+            .any(|e| e.message.contains("open") && e.message.contains("hot")),
+        "expected clear error about open mode, got: {err:?}"
+    );
+
+    // 3. Hosted closed program (`loads_more: false`, `open: false`) rejects `Options::hot`.
+    let hosted_entry = Entry {
+        source: closed_source.clone(),
+        own_globals: false,
+    };
+    let err = compile_hosted(
+        &Host::default(),
+        None,
+        std::slice::from_ref(&hosted_entry),
+        &mut Folders::default(),
+        &closed_implicit,
+    )
+    .expect_err("closed hosted build must reject hot list");
+    assert!(
+        err.iter()
+            .any(|e| e.message.contains("open") && e.message.contains("hot")),
+        "expected clear error about open mode, got: {err:?}"
+    );
+
+    // 4. An entry naming no function (wrong line or wrong source) is rejected with its source:line.
+    let missing_opts = Options {
+        open: true,
+        hot: Some(BTreeSet::from([
+            ("open.lua".to_owned(), 1),
+            ("open.lua".to_owned(), 99),
+            ("nonexistent.lua".to_owned(), 3),
+        ])),
+        ..Options::default()
+    };
+    let err = compile(&open_source, &mut Folders::default(), &missing_opts)
+        .expect_err("hot entry naming no function must be rejected");
+    assert_eq!(err.len(), 2, "expected 2 missing entries, got: {err:?}");
+    assert_eq!(err[0].file, "nonexistent.lua");
+    assert_eq!(err[0].line, 3);
+    assert_eq!(err[1].file, "open.lua");
+    assert_eq!(err[1].line, 99);
+
+    // 5. Valid hot list on an open program compiles the hot function and evaluates the cold one.
+    let valid_opts = Options {
+        open: true,
+        hot: Some(BTreeSet::from([("open.lua".to_owned(), 1)])),
+        ..Options::default()
+    };
+    let compiled =
+        compile(&open_source, &mut Folders::default(), &valid_opts).expect("valid selective build");
+    assert!(compiled.open);
+    assert!(
+        compiled.text.contains("evaluated, spill"),
+        "cold function must dispatch through `evaluated`"
+    );
+    assert!(
+        compiled.text.contains("/// open.lua:1\n"),
+        "hot function must still be compiled to Rust"
+    );
+    assert!(
+        !compiled.text.contains("/// open.lua:2\n"),
+        "cold function must not emit compiled Rust body"
+    );
+}
+
+#[test]
+fn selective_half_compilation_matches_interpreter_on_changed_cases() {
+    let cases = cases();
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let settings: [&[(&str, &str)]; 6] = [
+        PLAIN,
+        SEEDS[0],
+        SEEDS[1],
+        STRESS,
+        &[("LUAGEE_AOT_LEAVE", "1")],
+        &[("LUAGEE_AOT_LEAVE", "2")],
+    ];
+    support::check_half_modes("changed", &cases, &options, &settings);
+}
+
+#[test]
+fn selective_half_compilation_preserves_traces_coroutines_weak_tables_and_error_levels() {
+    let cases = [
+        (
+            "coro_trace_isolation",
+            "\
+local function run(text, ...) return assert(loadstring(text .. ' --' .. tostring(1)))(...) end
+local function body() coroutine.yield(1) end
+local function inner() return coroutine.resume(coroutine.create(body)) end
+function outer() local _, v = inner() return v end
+for i = 1, 3 do outer() end
+run(\"print(debug.traceback('a'))\")
+",
+        ),
+        (
+            "evaluated_tail_weak_release",
+            "\
+local function run(text, ...) return assert(loadstring(text .. ' --' .. tostring(1)))(...) end
+local meta = {}
+local function make(n) return setmetatable({ f = function() return n end, { n } }, meta) end
+held = make(10)
+local other = make(20)
+local function call() return held.f() end
+print(call(), other.f())
+run(\"getmetatable(held).__mode = 'v' collectgarbage() collectgarbage()\")
+print(pcall(call))
+",
+        ),
+        (
+            "coro_levels_after_deopt",
+            "\
+local function run(text, ...) return assert(loadstring(text .. ' --' .. tostring(1)))(...) end
+state = 1
+function callback() return 0 end
+function levels() run(\"local lines = {} for level = 2, 9 do local i = debug.getinfo(level, 'S') if not i then break end lines[#lines + 1] = i.linedefined end print(table.concat(lines, ' '))\") end
+local function body() callback() coroutine.yield(1) end
+local function inner() return coroutine.resume(coroutine.create(body)) end
+function outer()
+  local _, v = inner()
+  if state == 1 then return v end
+  levels()
+  return v
+end
+print(outer())
+run([[
+  callback = function() state = 2 return 0 end
+  local function own() local v = outer() return v end
+  print(own())
+]])
+",
+        ),
+        (
+            "coro_step_lines",
+            "\
+local function run(text, ...) return assert(loadstring(text .. ' --' .. tostring(1)))(...) end
+function step(n) return n end
+local co = coroutine.wrap(function() local s = 0 while true do s = s + step(1) coroutine.yield(s) end end)
+print(co(), co())
+run(\"function step(n) local lines = {} for level = 1, 3 do local i = debug.getinfo(level, 'l') lines[#lines + 1] = i and i.currentline or '-' end print(table.concat(lines, ' ')) return n * 100 end\")
+print(co(), co())
+",
+        ),
+        (
+            "protected_error_levels",
+            "\
+local function at(level) local _, m = pcall(error, '@', level) return m end
+local function outer(level) local m = at(level) return m end
+for level = 0, 6 do print(level, at(level), (outer(level))) end
+local function by_x(level) return select(2, xpcall(function() error('x', level) end, function(m) return m end)) end
+for level = 0, 4 do print('x', level, by_x(level)) end
+local raise = error
+local function alias(level) local ok, m = pcall(raise, 'a', level) return m end
+print(alias(2), alias(3))
+print(select(2, pcall(pcall, error, 'p', 2)), select(3, pcall(pcall, error, 'p', 3)))
+local co = coroutine.wrap(function() return (at(2)), (at(3)), (at(4)) end)
+print(co())
+print(select(2, pcall(error, { 1 }, 2)) ~= nil, select(2, pcall(error, nil, 2)), select(2, pcall(error, 5, 2)))
+",
+        ),
+        ("tolerant_adversarial_half", ADVERSARIAL_TOLERANT_LUA),
+    ];
+    let programs: Vec<Program> = cases
+        .iter()
+        .map(|(name, text)| Program {
+            name: (*name).to_owned(),
+            folder: env!("CARGO_MANIFEST_DIR").into(),
+            chunk: format!("{name}.lua"),
+            text: text.as_bytes().to_vec(),
+        })
+        .collect();
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    support::check_half_modes(
+        "changed_selective_regressions",
+        &programs,
+        &options,
+        &[PLAIN, SEEDS[1], STRESS],
+    );
+}

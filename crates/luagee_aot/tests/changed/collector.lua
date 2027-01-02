@@ -82,7 +82,7 @@ print(rawget(list, 1))
 --- the keys of a known table become weak
 keys = setmetatable({}, {})
 local function count() local n = 0 for _ in pairs(keys) do n = n + 1 end return n end
-local function key(n) local x = { n } keys[x] = n garbage() return count() end
+local function key(n) local x = { n } keys[x] = n garbage() local r = count() return r end
 print(key(1))
 run("getmetatable(keys).__mode = 'k'")
 print(key(2) >= 1)

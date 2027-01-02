@@ -30,6 +30,19 @@ pub fn spill(vm: &mut Vm, me: Value, x: Value, y: Value, z: Value, n: u32) -> R<
     Ok(vm.result(a, n))
 }
 
+/// Entry for a program function intentionally left uncompiled: runs its lowered bytecode in the
+/// evaluator seamlessly.
+#[cfg(feature = "open")]
+pub fn evaluated(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
+    super::dynamic::evaluate(vm, me, a, Way::Evaluated)
+}
+
+/// Resumable coroutine entry for an uncompiled program function.
+#[cfg(feature = "open")]
+pub fn evaluated_suspendable(cx: super::async_rt::Cx, me: Value, a: Args) -> super::async_rt::Body {
+    super::dynamic::evaluate_suspendable(cx, me, a, Way::Evaluated)
+}
+
 /// How much compiled code knows of an operation it has the runtime do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Trust {

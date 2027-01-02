@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "compiler")]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -328,6 +329,8 @@ const RUNNER_MAIN: &str = r##"
 #![forbid(unsafe_code)]
 
 mod closed_prog;
+mod half_even_prog;
+mod half_odd_prog;
 mod open_prog;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -693,6 +696,8 @@ fn run_nested_memory(mode: &str) {
     let prog = match mode {
         "closed" => &closed_prog::PROGRAM,
         "open" => &open_prog::PROGRAM,
+        "half_odd" => &half_odd_prog::PROGRAM,
+        "half_even" => &half_even_prog::PROGRAM,
         other => panic!("unknown mode: {other}"),
     };
     let (aot_obs, hwm_kib) = check_nested_memory_aot(prog, mem_limit, stack);
@@ -848,6 +853,8 @@ fn run_nested_gc_stress() {
         for (mode, prog) in [
             ("closed", &closed_prog::PROGRAM),
             ("open", &open_prog::PROGRAM),
+            ("half_odd", &half_odd_prog::PROGRAM),
+            ("half_even", &half_even_prog::PROGRAM),
         ] {
             check_aot_gc_stress_mode(mode, label, prog, a_stress, interp_base.fuel, &want_misses);
         }
@@ -905,6 +912,8 @@ fn run_observer_neutrality() {
     for (mode, prog) in [
         ("closed", &closed_prog::PROGRAM),
         ("open", &open_prog::PROGRAM),
+        ("half_odd", &half_odd_prog::PROGRAM),
+        ("half_even", &half_even_prog::PROGRAM),
     ] {
         let (obs, plain) = std::thread::Builder::new()
             .stack_size(stack)
@@ -998,6 +1007,8 @@ fn run_caught_panic_leak() {
     for (mode, prog) in [
         ("closed", &closed_prog::PROGRAM),
         ("open", &open_prog::PROGRAM),
+        ("half_odd", &half_odd_prog::PROGRAM),
+        ("half_even", &half_even_prog::PROGRAM),
     ] {
         check_caught_panic_leak_mode(mode, prog);
     }
@@ -1059,6 +1070,8 @@ fn run_parked_survives_panic() {
     for (mode, prog) in [
         ("closed", &closed_prog::PROGRAM),
         ("open", &open_prog::PROGRAM),
+        ("half_odd", &half_odd_prog::PROGRAM),
+        ("half_even", &half_even_prog::PROGRAM),
     ] {
         check_parked_survives_panic_mode(mode, prog);
     }
@@ -1164,6 +1177,8 @@ fn run_table_slot_reuse_after_panic() {
     for (mode, prog) in [
         ("closed", &closed_prog::PROGRAM),
         ("open", &open_prog::PROGRAM),
+        ("half_odd", &half_odd_prog::PROGRAM),
+        ("half_even", &half_even_prog::PROGRAM),
     ] {
         check_table_slot_reuse_after_panic_mode(mode, prog);
     }
@@ -1201,6 +1216,8 @@ fn check_coroutine_rooting_case(func: &str, key_len: i64, key_byte: u8) {
         for (mode, prog) in [
             ("closed", &closed_prog::PROGRAM),
             ("open", &open_prog::PROGRAM),
+            ("half_odd", &half_odd_prog::PROGRAM),
+            ("half_even", &half_even_prog::PROGRAM),
         ] {
             let func_name = func.to_owned();
             let (obs, plain) = std::thread::Builder::new()
@@ -1316,6 +1333,8 @@ fn run_parked_linear_sweep() {
     for (mode, prog) in [
         ("closed", &closed_prog::PROGRAM),
         ("open", &open_prog::PROGRAM),
+        ("half_odd", &half_odd_prog::PROGRAM),
+        ("half_even", &half_even_prog::PROGRAM),
     ] {
         check_aot_parked_mode(mode, prog, interp_obs.fuel, &want_misses);
     }
@@ -1434,6 +1453,8 @@ fn run_oldest_first_resume() {
     for (mode, prog) in [
         ("closed", &closed_prog::PROGRAM),
         ("open", &open_prog::PROGRAM),
+        ("half_odd", &half_odd_prog::PROGRAM),
+        ("half_even", &half_even_prog::PROGRAM),
     ] {
         check_oldest_first_mode(mode, prog, interp_obs.fuel, &want_misses);
     }
@@ -1462,7 +1483,19 @@ fn write_if_changed(path: &Path, content: &str) {
     }
 }
 
-fn compile_pair() -> (String, String) {
+fn observed_hot_half(odd: bool) -> BTreeSet<(String, u32)> {
+    let mut hir = luagee_aot::compile::hir::Hir::default();
+    hir.add_chunk(OBSERVED_SCRIPT.as_bytes(), b"@observed")
+        .expect("observed script parses");
+    let parity = u32::from(odd);
+    hir.funcs
+        .iter()
+        .filter(|func| func.line % 2 == parity)
+        .map(|func| ("observed".to_owned(), func.line))
+        .collect()
+}
+
+fn compile_variants() -> (String, String, String, String) {
     let entry = Entry {
         source: Source {
             name: b"@observed".to_vec(),
@@ -1528,7 +1561,33 @@ fn compile_pair() -> (String, String) {
         },
     )
     .unwrap_or_else(|e| panic!("open observed_reads program failed to compile: {e:#?}"));
-    (closed.text, open.text)
+    let half_odd = compile_hosted(
+        &open_host,
+        None,
+        std::slice::from_ref(&entry),
+        &mut Folders::default(),
+        &Options {
+            fuel: true,
+            open: true,
+            hot: Some(observed_hot_half(true)),
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("half_odd observed_reads program failed to compile: {e:#?}"));
+    let half_even = compile_hosted(
+        &open_host,
+        None,
+        std::slice::from_ref(&entry),
+        &mut Folders::default(),
+        &Options {
+            fuel: true,
+            open: true,
+            hot: Some(observed_hot_half(false)),
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("half_even observed_reads program failed to compile: {e:#?}"));
+    (closed.text, open.text, half_odd.text, half_even.text)
 }
 
 fn runner_binary() -> &'static Path {
@@ -1540,12 +1599,14 @@ fn runner_binary() -> &'static Path {
         let scripts_dir = folder.join("src/scripts");
         let own = Path::new(env!("CARGO_MANIFEST_DIR"));
         std::fs::create_dir_all(&scripts_dir).expect("create observed_reads_e2e dir");
-        let (closed_text, open_text) = compile_pair();
+        let (closed_text, open_text, half_odd_text, half_even_text) = compile_variants();
         for (file, content) in [
             ("src/scripts/observed.lua", OBSERVED_SCRIPT),
             ("src/main.rs", RUNNER_MAIN),
             ("src/closed_prog.rs", closed_text.as_str()),
             ("src/open_prog.rs", open_text.as_str()),
+            ("src/half_odd_prog.rs", half_odd_text.as_str()),
+            ("src/half_even_prog.rs", half_even_text.as_str()),
         ] {
             write_if_changed(&folder.join(file), content);
         }
@@ -1610,11 +1671,13 @@ fn run_subcommand(args: &[&str], vmem_kib: Option<usize>) -> String {
     stdout
 }
 
+const MODES: [&str; 4] = ["closed", "open", "half_odd", "half_even"];
+
 #[test]
 fn nested_large_key_observed_reads_stay_within_memory_bounds() {
     // 1,500 nested reads of a 256 KiB key would allocate ~384 MiB if copied per frame;
     // a 224 MiB virtual-memory cap + 96 MiB VmHWM bound catches unaccounted per-call copies.
-    for mode in ["closed", "open"] {
+    for mode in MODES {
         let stdout = run_subcommand(&["nested-memory", mode], Some(224 * 1024));
         assert!(
             stdout.contains(&format!("NESTED_MEMORY_OK:{mode}:")),
@@ -1635,7 +1698,7 @@ fn nested_observed_read_keys_survive_gc_stress_with_exact_parity() {
 #[test]
 fn observer_installation_is_neutral_for_results_memory_and_fuel() {
     let stdout = run_subcommand(&["observer-neutrality"], None);
-    for mode in ["closed", "open"] {
+    for mode in MODES {
         assert!(
             stdout.contains(&format!("OBSERVER_NEUTRALITY_OK:{mode}:")),
             "missing success marker for {mode}:\n{stdout}"
@@ -1646,7 +1709,7 @@ fn observer_installation_is_neutral_for_results_memory_and_fuel() {
 #[test]
 fn caught_host_panic_during_observed_index_does_not_leak_keys() {
     let stdout = run_subcommand(&["caught-panic-leak"], None);
-    for mode in ["closed", "open"] {
+    for mode in MODES {
         assert!(
             stdout.contains(&format!("CAUGHT_PANIC_LEAK_OK:{mode}:")),
             "missing success marker for {mode}:\n{stdout}"
@@ -1657,7 +1720,7 @@ fn caught_host_panic_during_observed_index_does_not_leak_keys() {
 #[test]
 fn parked_coroutine_miss_survives_unrelated_top_level_caught_panic() {
     let stdout = run_subcommand(&["parked-survives-panic"], None);
-    for mode in ["closed", "open"] {
+    for mode in MODES {
         assert!(
             stdout.contains(&format!("PARKED_SURVIVES_PANIC_OK:{mode}")),
             "missing success marker for {mode}:\n{stdout}"
@@ -1668,7 +1731,7 @@ fn parked_coroutine_miss_survives_unrelated_top_level_caught_panic() {
 #[test]
 fn collected_watched_table_slot_reuse_after_panic_does_not_misreport() {
     let stdout = run_subcommand(&["table-slot-reuse-after-panic"], None);
-    for mode in ["closed", "open"] {
+    for mode in MODES {
         assert!(
             stdout.contains(&format!("TABLE_SLOT_REUSE_AFTER_PANIC_OK:{mode}")),
             "missing success marker for {mode}:\n{stdout}"
@@ -1688,7 +1751,7 @@ fn parked_without_upvalue_and_resurrected_coroutines_deliver_exact_keys() {
 #[test]
 fn suspended_coroutine_observed_reads_sweep_linearly() {
     let stdout = run_subcommand(&["parked-linear-sweep"], None);
-    for mode in ["closed", "open"] {
+    for mode in MODES {
         assert!(
             stdout.contains(&format!("PARKED_LINEAR_SWEEP_OK:{mode}:")),
             "missing success marker for {mode}:\n{stdout}"
@@ -1699,7 +1762,7 @@ fn suspended_coroutine_observed_reads_sweep_linearly() {
 #[test]
 fn oldest_first_coroutine_resume_finishes_in_constant_time() {
     let stdout = run_subcommand(&["oldest-first-resume"], None);
-    for mode in ["closed", "open"] {
+    for mode in MODES {
         assert!(
             stdout.contains(&format!("OLDEST_FIRST_RESUME_OK:{mode}:")),
             "missing success marker for {mode}:\n{stdout}"

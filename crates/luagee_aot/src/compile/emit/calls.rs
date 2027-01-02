@@ -236,6 +236,7 @@ impl Emit<'_, '_> {
             if *function < BUILTIN
                 && !maybe
                 && self.flow.infos[(*function - FUNCTION) as usize].reached
+                && self.is_compiled((*function - FUNCTION) as usize)
             {
                 if !f.ty.only(FUNC) {
                     let f = self.value(f);
@@ -432,7 +433,7 @@ impl Emit<'_, '_> {
                 .filter(|g| *g < FUNCTION);
         let known = single
             .map(|g| g as FuncId)
-            .filter(|g| self.flow.infos[*g].reached);
+            .filter(|g| self.flow.infos[*g].reached && self.is_compiled(*g));
         let handled = handler.is_none_or(|h| h.ty.only(FUNC));
         let suspends = self.twin && self.plan.suspends(self.flow, id);
         let count = results.exact().map_or(wanted.most, |k| k.min(wanted.most));
@@ -652,8 +653,9 @@ impl Emit<'_, '_> {
             .exact()
             .filter(|k| *k <= 4)
             .map(|k| k.min(wanted.most))?;
-        let all =
-            functions.len() == f.ty.functions().len() && (2..=CHOICES).contains(&functions.len());
+        let all = functions.len() == f.ty.functions().len()
+            && (2..=CHOICES).contains(&functions.len())
+            && functions.iter().all(|&g| self.is_compiled(g));
         if !all || f.ty.has(TABLE | ty::USER) || (self.twin && self.plan.suspends(self.flow, id)) {
             return None;
         }
@@ -1183,6 +1185,10 @@ impl Emit<'_, '_> {
         results: &Many,
         step: Option<Step>,
     ) -> Values {
+        debug_assert!(
+            self.is_compiled(f),
+            "cannot emit direct call to evaluated function {f}"
+        );
         let func = &self.flow.hir.funcs[f];
         let count = func.params.len();
         let reprs: Vec<Repr> = func
@@ -1490,7 +1496,7 @@ impl Emit<'_, '_> {
                     self.burn_if(compile_fuel);
                     return Some(Values::List(vec![self.closure_of(f)]));
                 }
-                if self.can_nest_c_depth {
+                if self.can_nest_c_depth || !self.is_compiled(f) {
                     self.by_value.insert(f);
                     let function = self.closure_of(f);
                     let f_code = self.value(&function);

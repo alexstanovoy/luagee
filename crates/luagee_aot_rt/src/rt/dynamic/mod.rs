@@ -20,6 +20,8 @@ mod load;
 pub mod own;
 #[cfg(feature = "open")]
 mod run;
+#[cfg(feature = "open")]
+pub(super) use run::{evaluate, evaluate_suspendable};
 #[doc(hidden)]
 pub mod unit;
 

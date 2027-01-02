@@ -736,3 +736,36 @@ fn sharded_files_with_static_exit_table_compile_and_match_interpreter() {
         assert_eq!(aot_fuel, interp_fuel, "{vars:?}");
     }
 }
+
+#[test]
+fn selective_half_compilation_matches_interpreter_when_left_everywhere() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/left");
+    let mut programs = [expressions(), statements()].concat();
+    for (name, text) in [
+        ("rich_mixed_frames", RICH_MIXED_FRAME_LUA),
+        ("outlined_call_quick_get", OUTLINED_CALL_GET_LUA),
+        ("outlined_call_depth_trace", OUTLINED_CALL_DEPTH_TRACE_LUA),
+        ("outlined_get_depth", OUTLINED_GET_DEPTH_LUA),
+    ] {
+        programs.push(Program {
+            name: name.to_owned(),
+            folder: folder.clone(),
+            chunk: format!("{name}.lua"),
+            text: text.as_bytes().to_vec(),
+        });
+    }
+    let options = luagee_aot::compile::emit::Options {
+        fuel: true,
+        open: true,
+        exits_everywhere: true,
+        ..Default::default()
+    };
+    let settings: [&[(&str, &str)]; 5] = [
+        support::PLAIN,
+        support::SEEDS[1],
+        support::STRESS,
+        &[("LUAGEE_AOT_LEAVE", "1")],
+        &[("LUAGEE_AOT_LEAVE", "2")],
+    ];
+    support::check_half_modes("left", &programs, &options, &settings);
+}

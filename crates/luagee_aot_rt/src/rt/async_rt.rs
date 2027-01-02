@@ -785,8 +785,9 @@ impl Vm {
         let trust = std::mem::take(&mut x.trust);
         let thread = &mut x.threads[co.at()];
         thread.status = Status::Active;
-        // Once something is not as compiled code takes it to be, anybody may be called in it.
-        let traced = x.program.traced && (thread.trust != Trust::All || x.broken);
+        // Whenever the program is traced, keep each coroutine's calls separate so evaluated functions
+        // never write onto the resumer's trace.
+        let traced = x.program.traced;
         self.top = std::mem::replace(&mut thread.top, (a.base + a.n) as u32) as usize;
         std::mem::swap(&mut self.stack, &mut thread.stack);
         let prev_here = if traced {

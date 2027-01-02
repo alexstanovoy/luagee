@@ -95,6 +95,8 @@ pub const FINALIZES: usize = 256;
 pub const FRAME_BLIND: usize = 512;
 /// Whoever it is may resume a coroutine that waits in it: its code takes whatever that brings.
 pub const TAKES_ANY: usize = 1024;
+/// It was left to the evaluator when the program was compiled: a call of it goes there and is no surprise.
+pub const EVALUATED: usize = 2048;
 /// Somebody who asked was told that it runs again though it was to run once. The runtime's own: no program says so.
 const TOLD: u16 = 1 << 15;
 
@@ -2303,8 +2305,12 @@ impl Vm {
             return Way::Evaluated;
         }
         let may_wait = usize::from(facts.flags) & WAITS != 0;
+        let evaluated = usize::from(facts.flags) & EVALUATED != 0;
         if !self.runs(watch, &watch.functions[proto], f, a) {
             self.lose_order(watch);
+            return Way::Evaluated;
+        }
+        if evaluated {
             return Way::Evaluated;
         }
         if !once {

@@ -1,5 +1,6 @@
 //! Compiles Lua programs into one executable and runs them; the interpreter runs the same ones, for comparison.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -356,10 +357,42 @@ impl Batch {
         Batch::build_at(name, programs, options, 1)
     }
 
+    /// Compiles programs in open selective mode, compiling only odd-lined (`odd = true`) or
+    /// even-lined (`odd = false`) functions via `Options::hot` and leaving the rest to the evaluator.
+    pub fn build_half(name: &str, programs: &[Program], options: &Options, odd: bool) -> Batch {
+        Batch::build_with(
+            name,
+            programs,
+            options.fuel,
+            |program| {
+                let hot = hot_half(program, options, odd);
+                Options {
+                    open: true,
+                    closed: false,
+                    hot: Some(hot),
+                    ..options.clone()
+                }
+            },
+            1,
+        )
+    }
+
     /// Compiles programs at an explicit rustc optimization level (`0..=3`).
     pub fn build_at(name: &str, programs: &[Program], options: &Options, level: u8) -> Batch {
+        Batch::build_with(name, programs, options.fuel, |_| options.clone(), level)
+    }
+
+    /// Compiles programs using per-program options derived by `options_for`.
+    pub fn build_with(
+        name: &str,
+        programs: &[Program],
+        fuel: bool,
+        options_for: impl Fn(&Program) -> Options + Sync,
+        level: u8,
+    ) -> Batch {
         let translated = each(programs, |program| {
-            (program.name.clone(), program.translate_compiled(options))
+            let opts = options_for(program);
+            (program.name.clone(), program.translate_compiled(&opts))
         });
         let refused: Vec<String> = translated
             .iter()
@@ -394,7 +427,7 @@ impl Batch {
         };
         for (i, part) in parts.iter().enumerate() {
             let open = part.iter().any(|(_, _, open)| *open);
-            let base = match (options.fuel, open) {
+            let base = match (fuel, open) {
                 (false, false) => "target",
                 (true, false) => "target_fuel",
                 (false, true) => "target_open",
@@ -420,7 +453,7 @@ impl Batch {
                 whole: false,
                 processor: "native".to_owned(),
                 system: std::env::var("LUAGEE_AOT_TARGET").ok(),
-                fuel: options.fuel,
+                fuel,
                 open,
             };
             build.write(&texts).expect("the project's files");
@@ -630,6 +663,83 @@ impl Ended {
             "expected the error {:?}, got {:?}",
             self.error, other.error
         ))
+    }
+}
+
+/// Collects `(source, line)` pairs for every function in `program` (including its statically
+/// reachable modules and chunks) whose definition line matches `odd` (`line % 2 == 1` vs `0`).
+pub fn hot_half(program: &Program, options: &Options, odd: bool) -> BTreeSet<(String, u32)> {
+    let mut hir = luagee_aot::compile::hir::Hir::default();
+    let chunk_name = format!("@{}", program.chunk);
+    let main = hir
+        .add_chunk(&program.text, chunk_name.as_bytes())
+        .unwrap_or_else(|e| panic!("{} failed to parse: {e}", program.name));
+    let mut resolver = Folders(vec![program.folder.clone()]);
+    let mut flow = luagee_aot::compile::flow::Flow::new(hir, main, &mut resolver);
+    flow.meet_strangers(&options.varies, options.exits_everywhere);
+    flow.vouched.clone_from(&options.unreached);
+    flow.run();
+    let parity = u32::from(odd);
+    let mut hot = BTreeSet::new();
+    for (f, func) in flow.hir.funcs.iter().enumerate() {
+        if !flow.infos[f].reached {
+            continue;
+        }
+        if func.line % 2 == parity {
+            let src = &flow.hir.chunks[func.chunk].source;
+            let src = src.strip_prefix(b"@").unwrap_or(src);
+            if let Ok(src) = std::str::from_utf8(src) {
+                hot.insert((src.to_owned(), func.line));
+            }
+        }
+    }
+    hot
+}
+
+/// Checks `programs` against the interpreter in open selective-compilation mode, once compiling only
+/// odd-lined functions and once compiling only even-lined functions, verifying exact output and
+/// exact fuel parity (for programs that do not observe GC) across `settings`.
+pub fn check_half_modes(
+    tag: &str,
+    programs: &[Program],
+    options: &Options,
+    settings: &[&[(&str, &str)]],
+) {
+    let expected: Vec<_> = each(programs, |program| {
+        let (ended, fuel) = program.interpret_counting();
+        (ended, fuel, !source_observes_gc(&program.text))
+    });
+    for (side, odd) in [("half_odd", true), ("half_even", false)] {
+        let batch = Batch::build_half(&format!("{tag}_{side}"), programs, options, odd);
+        let differences = each(
+            &programs.iter().zip(&expected).collect::<Vec<_>>(),
+            |&(program, (want_end, want_fuel, check_fuel))| {
+                settings
+                    .iter()
+                    .filter_map(|setting| {
+                        let (got_end, got_fuel) = if options.fuel {
+                            let (e, f) = batch.run_counting(program, setting);
+                            (e, Some(f))
+                        } else {
+                            (batch.run(program, setting), None)
+                        };
+                        let diff = want_end.difference(&got_end).or_else(|| {
+                            got_fuel
+                                .filter(|&f| *check_fuel && f != *want_fuel)
+                                .map(|f| format!("{f} units spent, expected {want_fuel}"))
+                        })?;
+                        Some(format!("{tag}/{side}/{} {setting:?}: {diff}", program.name))
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .concat();
+        assert!(
+            differences.is_empty(),
+            "{tag}/{side}: {} mismatches:\n{}",
+            differences.len(),
+            differences.join("\n")
+        );
     }
 }
 

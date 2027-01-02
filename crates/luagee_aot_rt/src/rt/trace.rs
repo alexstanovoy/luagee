@@ -303,6 +303,18 @@ impl Vm {
         }
     }
 
+    /// Gives a function that is evaluated in place of its compiled code an entry of its own, if whoever calls it did not
+    /// note the call: what it calls last takes the entry on top, which would be another function's.
+    #[cfg(feature = "open")]
+    pub(super) fn note_evaluated(&mut self, me: Value) -> bool {
+        if !self.x.program.traced || self.top_traced_function() == Some(me) {
+            return false;
+        }
+        let site = self.traced_at();
+        self.trace_call(me, &site);
+        true
+    }
+
     #[inline]
     pub(super) fn left<T>(&mut self, outcome: &Result<T, super::Thrown>) {
         if self.is_traced() && outcome.is_ok() {

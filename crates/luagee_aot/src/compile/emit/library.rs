@@ -489,7 +489,7 @@ impl Emit<'_, '_> {
             .single()
             .filter(|f| less.ty.only(FUNC) && (FUNCTION..ty::BUILTIN).contains(f))?;
         let f = (f - FUNCTION) as usize;
-        if self.plan.funcs[f].exits || self.flow.may_be_strange(&t.ty) {
+        if !self.is_compiled(f) || self.plan.funcs[f].exits || self.flow.may_be_strange(&t.ty) {
             return None;
         }
         if !t.ty.only(TABLE) || self.records(id) || self.flow.hir.funcs[f].vararg {

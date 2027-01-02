@@ -63,6 +63,44 @@ fn what_is_spent_on_compiled_and_loaded_code_depends_on_no_key() {
 }
 
 #[test]
+fn selective_half_compilation_matches_interpreter_on_loaded_programs() {
+    let programs = programs();
+    let options = Options {
+        fuel: true,
+        open: true,
+        ..Options::default()
+    };
+    let open = Batch::build("loaded_open_baseline", &programs, &options);
+    let half_odd = Batch::build_half("loaded_half_odd", &programs, &options, true);
+    let half_even = Batch::build_half("loaded_half_even", &programs, &options, false);
+    let settings = [PLAIN, SEEDS[0], SEEDS[1], STRESS];
+    let wrong = support::each(&programs, |program| {
+        let expected = program.interpret();
+        let observes_gc = support::source_observes_gc(&program.text);
+        let (open_end, open_fuel) = open.run_counting(program, PLAIN);
+        let mut diffs = Vec::new();
+        if let Some(what) = expected.difference(&open_end) {
+            diffs.push(format!("{}/open: {what}", program.name));
+        }
+        for (side, batch) in [("half_odd", &half_odd), ("half_even", &half_even)] {
+            for setting in settings {
+                let (got_end, got_fuel) = batch.run_counting(program, setting);
+                let diff = expected.difference(&got_end).or_else(|| {
+                    (!observes_gc && got_fuel != open_fuel)
+                        .then(|| format!("{got_fuel} units spent, expected {open_fuel}"))
+                });
+                if let Some(what) = diff {
+                    diffs.push(format!("{}/{side} {setting:?}: {what}", program.name));
+                }
+            }
+        }
+        diffs
+    })
+    .concat();
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
 fn loaded_code_that_loads_code_works_on_the_same_values() {
     let settings = [PLAIN, SEEDS[0], STRESS];
     Batch::launcher(false).check(&programs(), Program::interpret, &settings);

@@ -77,10 +77,15 @@ pub(super) fn enter(vm: &mut Vm, me: Value, a: Args) -> R<usize> {
 }
 
 /// The same for one of the program's own.
-pub(super) fn evaluate(vm: &mut Vm, me: Value, a: Args, way: Way) -> R<usize> {
+pub(in super::super) fn evaluate(vm: &mut Vm, me: Value, a: Args, way: Way) -> R<usize> {
     let (depth, stack_depth) = (vm.depth + CALL, vm.stack_depth + CALL);
+    let noted = vm.note_evaluated(me);
     let activation = Activation::begin(vm, me, a, depth, stack_depth, way)?;
-    activation.finish_all(vm)
+    let count = activation.finish_all(vm)?;
+    if noted {
+        vm.trace_return();
+    }
+    Ok(count)
 }
 
 /// Goes on with a call of one, where its compiled code was left.
@@ -96,13 +101,18 @@ pub(super) fn enter_suspendable(cx: Cx, me: Value, a: Args) -> Body {
     evaluate_suspendable(cx, me, a, Way::Evaluated)
 }
 
-pub(super) fn evaluate_suspendable(cx: Cx, me: Value, a: Args, way: Way) -> Body {
+pub(in super::super) fn evaluate_suspendable(cx: Cx, me: Value, a: Args, way: Way) -> Body {
     Box::pin(async move {
-        let begun = cx.with(|vm| {
+        let (noted, begun) = cx.with(|vm| {
             let (depth, stack_depth) = (vm.depth + CALL, vm.stack_depth + CALL);
-            Activation::begin(vm, me, a, depth, stack_depth, way)
+            let noted = vm.note_evaluated(me);
+            (noted, Activation::begin(vm, me, a, depth, stack_depth, way))
         });
-        begun?.finish_all_suspendable(cx).await
+        let count = begun?.finish_all_suspendable(cx.clone()).await?;
+        if noted {
+            cx.with(Vm::trace_return);
+        }
+        Ok(count)
     })
 }
 
