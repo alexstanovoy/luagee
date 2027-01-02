@@ -339,6 +339,7 @@ impl BufferHost<BufTag> for Vm {
                 if already_swept {
                     vm.heap.swept_delta = vm.heap.swept_delta.saturating_add(delta);
                 }
+                vm.heap.userdata_extra_bytes = vm.heap.userdata_extra_bytes.saturating_add(delta);
                 vm.heap.userdata.get_mut(id).bytes = new_total;
             }
             Ok(chosen)

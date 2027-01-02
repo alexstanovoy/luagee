@@ -5046,3 +5046,96 @@ fn scrubbed_weak_table_does_not_change_pairs_order_after_collection() {
         );
     }
 }
+
+#[test]
+fn opaque_userdata_extra_bytes_do_not_inflate_collection_fuel_price() {
+    let measure = |extra_bytes: usize, stress: GcStress, script: &[u8]| -> (usize, u64) {
+        let mut lua = Lua::new(
+            Limits::DEFAULT,
+            Keys {
+                hash: [193, 271],
+                random: 0,
+            },
+        )
+        .expect("lua");
+        if extra_bytes > 0 {
+            let ud = lua
+                .vm()
+                .userdata(0u8, None, extra_bytes)
+                .expect("host userdata");
+            lua.pin(ud).expect("pin");
+        }
+        lua.collect().expect("initial collect");
+        let mem = lua.memory();
+        lua.set_gc_stress(stress);
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        lua.exec("probe", script)
+            .expect("script succeeds under default fuel");
+        let spent = before - lua.tick_fuel_left();
+        (mem, spent)
+    };
+
+    let (base_mem, base_gc) = measure(0, GcStress::Off, b"collectgarbage('collect')");
+    let (big_mem, big_gc) = measure(16 << 20, GcStress::Off, b"collectgarbage('collect')");
+    assert!(
+        big_mem >= base_mem + (16 << 20),
+        "opaque host storage must still count toward Limits::memory: base={base_mem} big={big_mem}"
+    );
+    assert!(
+        big_gc <= base_gc + 8,
+        "16 MiB opaque host userdata must not add bytes/256 to collectgarbage fuel: base={base_gc} big={big_gc}"
+    );
+
+    // Under GcStress::Full, a short script with a 16 MiB pinned host userdata must not exhaust default fuel.
+    let (_, stress_spent) = measure(
+        16 << 20,
+        GcStress::Full,
+        b"local sum = 0 for i = 1, 20 do sum = sum + i end assert(sum == 210)",
+    );
+    assert!(
+        stress_spent < Limits::DEFAULT.fuel_per_call,
+        "GcStress::Full spent {stress_spent}"
+    );
+
+    // Growing and freeing a large string.buffer must keep userdata_extra_bytes synchronized.
+    let mut lua = Lua::new(
+        Limits::DEFAULT
+            .with_fuel_per_call(2_000_000)
+            .with_fuel_per_tick(4_000_000),
+        Keys {
+            hash: [193, 271],
+            random: 0,
+        },
+    )
+    .expect("lua");
+    lua.begin_tick();
+    lua.exec(
+        "buf_setup",
+        b"local b = require('string.buffer').new(1048576) b:put(('a'):rep(1048576)) _G.b = b",
+    )
+    .expect("buf_setup");
+    lua.collect().expect("collect with buffer");
+    assert!(
+        lua.memory() >= (1 << 20),
+        "buffer backing bytes remain counted in memory"
+    );
+    lua.begin_tick();
+    let before_with_buf = lua.tick_fuel_left();
+    lua.exec("gc_with_buf", b"collectgarbage('collect')")
+        .expect("gc_with_buf");
+    let spent_with_buf = before_with_buf - lua.tick_fuel_left();
+    assert!(
+        spent_with_buf < 1_000,
+        "1 MiB string.buffer must not add 4096 fuel to collectgarbage: spent={spent_with_buf}"
+    );
+    lua.begin_tick();
+    lua.exec("buf_drop", b"_G.b:free() _G.b = nil")
+        .expect("buf_drop");
+    lua.collect().expect("collect after drop");
+    assert_eq!(
+        lua.vm().heap.userdata_extra_bytes,
+        0,
+        "userdata_extra_bytes must return to 0 after freeing and sweeping buffer"
+    );
+}

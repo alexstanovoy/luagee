@@ -304,6 +304,7 @@ impl BufferHost<BufTag> for Vm {
         if let Some(buffer) = self.buffer(id) {
             let old_cap = buffer.core.free();
             self.debt -= old_cap as isize;
+            self.x.opaque_userdata_bytes -= old_cap as isize;
         }
         Ok(())
     }
@@ -344,7 +345,9 @@ impl BufferHost<BufTag> for Vm {
         if let Some(buf) = self.buffer(id) {
             buf.core.install_grown(next, chosen);
         }
-        self.debt += new_vec_cap as isize - old_vec_cap as isize;
+        let delta_cap = new_vec_cap as isize - old_vec_cap as isize;
+        self.debt += delta_cap;
+        self.x.opaque_userdata_bytes += delta_cap;
         Ok(())
     }
 

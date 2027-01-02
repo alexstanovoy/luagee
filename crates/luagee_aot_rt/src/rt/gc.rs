@@ -634,6 +634,17 @@ impl Vm {
         self.x.collecting = false;
         (self.debt, self.x.base) = (0, live_bytes);
         debug_assert_eq!(self.held(), self.measure(), "what is held was counted");
+        debug_assert_eq!(
+            self.x.opaque_userdata_bytes,
+            self.x
+                .users
+                .iter()
+                .skip(1)
+                .filter(|u| u.mark == m.epoch)
+                .map(User::opaque_bytes)
+                .sum::<isize>(),
+            "opaque userdata bytes match live userdata"
+        );
         self.collect_after(live_bytes.max(FLOOR));
         if self.x.stress {
             self.fall_due();
@@ -641,14 +652,16 @@ impl Vm {
         self.check_live()
     }
 
-    /// What a collection costs in fuel: it looks at the values in use, and at every object, dead ones too.
+    /// What a collection costs in fuel: it looks at the values in use, and at every object, dead ones too
+    /// (excluding opaque host and `string.buffer` backing bytes that the collector never scans).
     pub(super) fn collection_work(&self) -> u64 {
         let objects = self.tables.len()
             + self.funcs.len()
             + self.strs.len()
             + self.cells.len()
             + self.x.users.len();
-        luagee_core::fuel::collection(objects, usize::try_from(self.memory()).unwrap_or(0))
+        let bytes = self.memory().saturating_sub(self.x.opaque_userdata_bytes);
+        luagee_core::fuel::collection(objects, usize::try_from(bytes).unwrap_or(0))
     }
 
     /// The bytes in use, as `collectgarbage("count")` reports them.
@@ -1062,6 +1075,7 @@ impl Vm {
             funcs,
             cell_marks,
             users,
+            opaque_userdata_bytes,
             threads,
             stress,
             hosted,
@@ -1160,9 +1174,11 @@ impl Vm {
             }
         });
         let users_len = users.len();
+        let mut live_opaque_userdata = 0isize;
         let link = |user: &mut User, next| user.meta = next;
         let users = free.users.sweep(users, 1, link, |_, user| {
             if user.mark == epoch {
+                live_opaque_userdata += user.opaque_bytes();
                 return Found::Alive(user.size());
             }
             if let UserData::Unit(unit) = &user.data {
@@ -1176,6 +1192,7 @@ impl Vm {
             user.mark = FREE;
             Found::Dead(0)
         });
+        *opaque_userdata_bytes = live_opaque_userdata;
         // What a coroutine holds is no part of what the pace of collections follows from: its code's size is not the same
         // everywhere.
         let mut suspended = threads[0].size();

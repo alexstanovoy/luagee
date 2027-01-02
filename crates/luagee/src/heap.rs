@@ -2147,6 +2147,9 @@ pub(crate) struct Heap {
     pub(crate) hasher: KeyHasher,
     /// Live/allocated object bytes plus intern, stacks, protos, and auxiliary buffers (excluding reusable empty arena slots).
     pub(crate) memory: usize,
+    /// Opaque extra bytes held by live/unswept userdata (e.g. host storage and `string.buffer` backings),
+    /// counted toward `Limits::memory` but never scanned by the garbage collector.
+    pub(crate) userdata_extra_bytes: usize,
     /// Cached sum of `storage_bytes` across all six arenas (kept in lockstep with arena mutations for O(1) `total_memory`).
     pub(crate) arena_slack_bytes: usize,
     /// Cached flat/paged/tail state of the five arenas accessed by `run_hot_loop` (1-byte dispatch check).
@@ -3091,6 +3094,7 @@ impl Heap {
             threads: Arena::new(owner),
             hasher: KeyHasher::new(hash_key),
             memory: 0,
+            userdata_extra_bytes: 0,
             arena_slack_bytes: 0,
             hot_arena_mode: HotArenaMode::AllFlat,
             gc_alloc: 0,
@@ -3641,6 +3645,7 @@ impl Heap {
         let mut slack_before = self.userdata.storage_bytes(USERDATA_SIZE);
         let head = &mut self.udata_head;
         let arena_slack = &mut self.arena_slack_bytes;
+        let userdata_extra = &mut self.userdata_extra_bytes;
         let result = self.userdata.sweep_each(
             budget,
             |_, ud| USERDATA_SIZE + ud.bytes,
@@ -3648,6 +3653,7 @@ impl Heap {
                 if !ud.is_finalized(idx) {
                     unlink_freed_userdata_in(arena, head, idx, ud.prev, ud.next);
                 }
+                *userdata_extra = userdata_extra.saturating_sub(ud.bytes);
                 let slack_after = arena.storage_bytes(USERDATA_SIZE);
                 *arena_slack = arena_slack
                     .saturating_sub(slack_before)
@@ -4325,6 +4331,7 @@ impl Heap {
                 created_seq: seq,
             },
         )?;
+        self.userdata_extra_bytes = self.userdata_extra_bytes.saturating_add(bytes);
         if !had_free {
             self.refresh_hot_arena_mode();
         }

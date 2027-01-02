@@ -114,12 +114,14 @@ impl Vm {
             if already_swept {
                 self.heap.swept_delta = self.heap.swept_delta.saturating_add(delta);
             }
+            self.heap.userdata_extra_bytes = self.heap.userdata_extra_bytes.saturating_add(delta);
         } else {
             let already_swept = self.heap.phase == Phase::Sweeping
                 && (self.heap.userdata.is_sweep_done()
                     || (id.index() as usize) < self.heap.userdata.swept_cursor());
             let delta = old_bytes - new_bytes;
             self.heap.memory = self.heap.memory.saturating_sub(delta);
+            self.heap.userdata_extra_bytes = self.heap.userdata_extra_bytes.saturating_sub(delta);
             if already_swept {
                 let from_delta = delta.min(self.heap.swept_delta);
                 self.heap.swept_delta -= from_delta;
@@ -473,9 +475,14 @@ impl Vm {
         self.collect()
     }
 
-    /// Pays before a whole collection for all that it looks at: every slot, and the values in the memory in use.
+    /// Pays before a whole collection for all that it looks at: every slot, and the Lua-managed memory in use
+    /// (excluding opaque userdata extra bytes such as host storage and string buffers, which the collector never scans).
     fn pay_for_collection(&mut self) -> Result<(), LuaError> {
-        let price = luagee_core::fuel::collection(self.heap.slots(), self.heap.total_memory());
+        let bytes = self
+            .heap
+            .total_memory()
+            .saturating_sub(self.heap.userdata_extra_bytes);
+        let price = luagee_core::fuel::collection(self.heap.slots(), bytes);
         self.charge_fuel(price)
     }
 

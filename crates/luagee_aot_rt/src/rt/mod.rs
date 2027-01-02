@@ -370,6 +370,16 @@ impl User {
         };
         USER_SIZE + held
     }
+
+    /// Opaque bytes held outside the Lua object graph (host storage or `string.buffer` backing),
+    /// counted toward `Limits::memory` but never scanned by the collector.
+    pub(super) fn opaque_bytes(&self) -> isize {
+        match &self.data {
+            UserData::Host(_) => self.held,
+            UserData::Buffer(buffer) => buffer.size(),
+            UserData::None | UserData::Unit(_) => 0,
+        }
+    }
 }
 
 impl UserData {
@@ -705,6 +715,9 @@ pub struct Cold {
     /// Values the library keeps.
     pub roots: Vec<Value>,
     pub users: Vec<User>,
+    /// Opaque bytes held by live/unswept host and `string.buffer` userdata, counted toward
+    /// `Limits::memory` but never scanned by the collector.
+    pub(crate) opaque_userdata_bytes: isize,
     serial: u64,
     pub threads: Vec<async_rt::Thread>,
     pub spare: table::Spare,
@@ -954,6 +967,7 @@ impl Vm {
             caller: NIL,
             roots: Vec::new(),
             users: Vec::new(),
+            opaque_userdata_bytes: 0,
             serial: 0,
             threads: Vec::new(),
             spare: table::Spare::default(),
@@ -1480,6 +1494,7 @@ impl Vm {
             finalize: true,
             mark: 0,
         };
+        self.x.opaque_userdata_bytes += user.opaque_bytes();
         let index = self.x.free.users.next;
         if index == 0 {
             let mut users = std::mem::take(&mut self.x.users);

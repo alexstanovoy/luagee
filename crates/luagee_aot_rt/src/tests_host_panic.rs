@@ -106,3 +106,91 @@ fn finalizers_keep_running_after_intermediate_callback_caught_panic_counted() {
     static COUNTED: Program = rt::empty_program(true);
     assert_automatic_finalizers_recover(&COUNTED, true);
 }
+
+#[cfg(feature = "fuel")]
+#[test]
+fn opaque_userdata_extra_bytes_do_not_inflate_aot_collection_fuel_price() {
+    static COUNTED: Program = rt::empty_program(true);
+    let keys = Keys {
+        hash: [41, 43],
+        random: 47,
+    };
+    let measure = |extra_bytes: usize| -> (usize, u64) {
+        let mut lua = Lua::open(&COUNTED, Limits::DEFAULT, keys);
+        if extra_bytes > 0 {
+            let ud = lua
+                .gives(|vm| vm.userdata(0u8, None, extra_bytes))
+                .expect("host userdata");
+            lua.pin(ud).expect("pin");
+        }
+        lua.collect().expect("initial collect");
+        let mem = lua.memory();
+        let collect = lua.global("collectgarbage").expect("collectgarbage");
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        lua.call(collect, &[]).expect("collectgarbage");
+        let spent = before - lua.tick_fuel_left();
+        (mem, spent)
+    };
+    let (base_mem, base_gc) = measure(0);
+    let (big_mem, big_gc) = measure(16 << 20);
+    assert!(
+        big_mem >= base_mem + (16 << 20),
+        "opaque host storage must still count toward Limits::memory: base={base_mem} big={big_mem}"
+    );
+    assert!(
+        big_gc <= base_gc + 8,
+        "16 MiB opaque host userdata must not add bytes/256 to AOT collectgarbage fuel: base={base_gc} big={big_gc}"
+    );
+
+    // Also check string.buffer growth, free, and GC sweep synchronization.
+    let mut lua = Lua::open(
+        &COUNTED,
+        Limits::DEFAULT
+            .with_fuel_per_call(2_000_000)
+            .with_fuel_per_tick(4_000_000),
+        keys,
+    );
+    let collect = lua.global("collectgarbage").expect("collectgarbage");
+    let require = lua.global("require").expect("require");
+    let mod_name = lua.string(b"string.buffer").expect("mod name");
+    lua.begin_tick();
+    let Value::Table(buf_mod) = lua.call(require, &[mod_name]).expect("require")[0] else {
+        panic!("string.buffer module table");
+    };
+    let new_fn = lua
+        .gives(|vm| vm.raw_get_field(buf_mod, b"new"))
+        .expect("new");
+    let buf = lua
+        .call(new_fn, &[Value::Number((1 << 20) as f64)])
+        .expect("buffer.new")[0];
+    lua.set_global("b", buf).expect("keep buffer");
+    let buf_mt = super::TableId(rt::lib::BUFFER_META);
+    let put_fn = lua
+        .gives(|vm| vm.raw_get_field(buf_mt, b"put"))
+        .expect("put");
+    let payload = lua.string(&vec![b'a'; 1 << 20]).expect("payload");
+    lua.begin_tick();
+    lua.call(put_fn, &[buf, payload]).expect("buffer:put");
+    lua.collect().expect("collect with buffer");
+    assert!(lua.memory() >= (1 << 20));
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    lua.call(collect, &[]).expect("gc with buffer");
+    let spent = before - lua.tick_fuel_left();
+    assert!(
+        spent < 1_000,
+        "1 MiB string.buffer must not add 4096 fuel to AOT collectgarbage: spent={spent}"
+    );
+    let free_fn = lua
+        .gives(|vm| vm.raw_get_field(buf_mt, b"free"))
+        .expect("free");
+    lua.begin_tick();
+    lua.call(free_fn, &[buf]).expect("buffer:free");
+    lua.set_global("b", Value::Nil).expect("drop buffer");
+    lua.collect().expect("collect after drop");
+    assert_eq!(
+        lua.vm.x.opaque_userdata_bytes, 0,
+        "opaque_userdata_bytes must return to 0 after freeing and sweeping buffer"
+    );
+}
