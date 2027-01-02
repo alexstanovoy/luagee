@@ -550,11 +550,21 @@ fn run_hot_loop<const FLAT: bool>(
     top: &mut usize,
     ctx: HotCtx,
     hot: &mut HotFrame,
+    #[cfg(feature = "profile")] profile: &mut super::FuelProfile,
 ) {
     let mut pc = hot.pc;
     let mut fuel = hot.fuel;
+    #[cfg(feature = "profile")]
+    let mut frame_fuel = fuel;
+    #[cfg(feature = "profile")]
+    let mut cur_profile_id = u32::MAX;
     'hot_frame: while let Some(proto) = protos.get(hot.proto_id as usize).and_then(Option::as_deref)
     {
+        #[cfg(feature = "profile")]
+        {
+            cur_profile_id = proto.profile_id.load(Ordering::Relaxed);
+            frame_fuel = fuel;
+        }
         let code = &proto.code[..];
         let consts = &proto.constants[..];
         let sites = &proto.sites[..];
@@ -1271,6 +1281,11 @@ fn run_hot_loop<const FLAT: bool>(
                             });
                             hot.base = first;
                             pc = 0;
+                            #[cfg(feature = "profile")]
+                            {
+                                profile.record_id(cur_profile_id, frame_fuel - fuel);
+                                frame_fuel = fuel;
+                            }
                             continue 'hot_frame;
                         }
                         Function::Native {
@@ -1379,6 +1394,11 @@ fn run_hot_loop<const FLAT: bool>(
                     }
                     hot.proto_id = next_proto_id;
                     hot.func = callee;
+                    #[cfg(feature = "profile")]
+                    {
+                        profile.record_id(cur_profile_id, frame_fuel - fuel);
+                        frame_fuel = fuel;
+                    }
                     continue 'hot_frame;
                 }
                 HotBreak::Return(op) => {
@@ -1439,11 +1459,18 @@ fn run_hot_loop<const FLAT: bool>(
                     if same_func {
                         continue 'same_proto;
                     }
+                    #[cfg(feature = "profile")]
+                    {
+                        profile.record_id(cur_profile_id, frame_fuel - fuel);
+                        frame_fuel = fuel;
+                    }
                     continue 'hot_frame;
                 }
             }
         }
     }
+    #[cfg(feature = "profile")]
+    profile.record_id(cur_profile_id, frame_fuel - fuel);
     hot.pc = pc;
     hot.fuel = fuel;
 }
@@ -2765,28 +2792,6 @@ impl Vm {
         };
         let mut fuel = self.heap.fuel.left;
         let mut need_gc = self.heap.gc_alloc >= self.gc_threshold;
-        macro_rules! synced {
-            ($expr:expr) => {{
-                self.heap.fuel.left = fuel;
-                let _r = $expr;
-                fuel = self.heap.fuel.left;
-                need_gc = self.heap.gc_alloc >= self.gc_threshold;
-                _r
-            }};
-        }
-        macro_rules! loc {
-            ($expr:expr, $pc:expr) => {{
-                self.heap.fuel.left = fuel;
-                match $expr {
-                    Ok(value) => {
-                        fuel = self.heap.fuel.left;
-                        need_gc = self.heap.gc_alloc >= self.gc_threshold;
-                        value
-                    }
-                    Err(error) => return Err(self.locate(error, Some($pc))),
-                }
-            }};
-        }
         'frame: loop {
             let (mut frame_func, mut base, mut pc) = {
                 let frame = self.frames.last().expect("a running frame");
@@ -2833,6 +2838,37 @@ impl Vm {
                 fallback_proto.as_deref().expect("fallback proto")
             };
             let mut code = &proto.code[..];
+            macro_rules! synced {
+                ($expr:expr) => {{
+                    #[cfg(feature = "profile")]
+                    let (before_fuel, before_attr) = (fuel, self.fuel_profile.attributed);
+                    self.heap.fuel.left = fuel;
+                    let _r = $expr;
+                    #[cfg(feature = "profile")]
+                    self.record_unattributed(proto, before_fuel, before_attr);
+                    fuel = self.heap.fuel.left;
+                    need_gc = self.heap.gc_alloc >= self.gc_threshold;
+                    _r
+                }};
+            }
+            macro_rules! loc {
+                ($expr:expr, $pc:expr) => {{
+                    #[cfg(feature = "profile")]
+                    let (before_fuel, before_attr) = (fuel, self.fuel_profile.attributed);
+                    self.heap.fuel.left = fuel;
+                    let _r = $expr;
+                    #[cfg(feature = "profile")]
+                    self.record_unattributed(proto, before_fuel, before_attr);
+                    match _r {
+                        Ok(value) => {
+                            fuel = self.heap.fuel.left;
+                            need_gc = self.heap.gc_alloc >= self.gc_threshold;
+                            value
+                        }
+                        Err(error) => return Err(self.locate(error, Some($pc))),
+                    }
+                }};
+            }
             macro_rules! meta_step {
                 ($expr:expr) => {{
                     match synced!($expr)? {
@@ -2892,6 +2928,8 @@ impl Vm {
                             &mut self.top,
                             ctx,
                             &mut hot,
+                            #[cfg(feature = "profile")]
+                            &mut self.fuel_profile,
                         );
                     } else {
                         run_hot_loop::<false>(
@@ -2902,6 +2940,8 @@ impl Vm {
                             &mut self.top,
                             ctx,
                             &mut hot,
+                            #[cfg(feature = "profile")]
+                            &mut self.fuel_profile,
                         );
                     }
                     pc = hot.pc;
@@ -2935,8 +2975,13 @@ impl Vm {
                     code = &proto.code[..];
                 }
                 if need_gc {
+                    #[cfg(feature = "profile")]
+                    let (before_fuel, before_attr) = (fuel, self.fuel_profile.attributed);
                     self.heap.fuel.left = fuel;
-                    need_gc = self.check_gc_point(code, pc)?;
+                    let gc_res = self.check_gc_point(code, pc);
+                    #[cfg(feature = "profile")]
+                    self.record_unattributed(proto, before_fuel, before_attr);
+                    need_gc = gc_res?;
                     fuel = self.heap.fuel.left;
                     if frame_cache_epoch != self.frame_cache_epoch {
                         let Function::Lua {
@@ -2958,17 +3003,25 @@ impl Vm {
                     OP_FUEL => {
                         let cost = u64::from(op.u24());
                         if fuel < cost {
+                            #[cfg(feature = "profile")]
+                            self.record_proto_fuel(proto, fuel);
                             return Err(self.out_of_fuel_at(pc - 1));
                         }
                         fuel -= cost;
+                        #[cfg(feature = "profile")]
+                        self.record_proto_fuel(proto, cost);
                     }
                     OP_FUEL_LONG => {
                         let cost = u64::from(code[pc].raw());
                         pc += 1;
                         if fuel < cost {
+                            #[cfg(feature = "profile")]
+                            self.record_proto_fuel(proto, fuel);
                             return Err(self.out_of_fuel_at(pc - 2));
                         }
                         fuel -= cost;
+                        #[cfg(feature = "profile")]
+                        self.record_proto_fuel(proto, cost);
                     }
                     OP_MOVE => {
                         self.stack[base + usize::from(op.a())] =
@@ -3460,9 +3513,13 @@ impl Vm {
                                     );
                                     if cost > 0 {
                                         if fuel < cost {
+                                            #[cfg(feature = "profile")]
+                                            self.record_proto_fuel(proto, fuel);
                                             return Err(self.out_of_fuel_at(pc - 1));
                                         }
                                         fuel -= cost;
+                                        #[cfg(feature = "profile")]
+                                        self.record_proto_fuel(proto, cost);
                                     }
                                 }
                                 if x == y {
@@ -3554,9 +3611,15 @@ impl Vm {
                         let (function, count) = match self.stack[slot].as_function() {
                             Some(f) => (f, count),
                             None => {
+                                #[cfg(feature = "profile")]
+                                let (before_fuel, before_attr) =
+                                    (fuel, self.fuel_profile.attributed);
                                 self.heap.fuel.left = fuel;
                                 let resolved =
-                                    self.resolve_non_function_call(proto, pc, slot, count, func)?;
+                                    self.resolve_non_function_call(proto, pc, slot, count, func);
+                                #[cfg(feature = "profile")]
+                                self.record_unattributed(proto, before_fuel, before_attr);
+                                let resolved = resolved?;
                                 fuel = self.heap.fuel.left;
                                 resolved
                             }
@@ -3662,7 +3725,23 @@ impl Vm {
                             self.top = frame.slot + 1;
                             continue 'frame;
                         }
-                        match synced!(self.return_from_frame(first, count))? {
+                        #[cfg(feature = "profile")]
+                        let (ret_before_fuel, ret_before_attr, ret_cont_id) = (
+                            fuel,
+                            self.fuel_profile.attributed,
+                            if self.frames.len() >= 2 {
+                                self.frame_profile_id(self.frames.len() - 2)
+                            } else {
+                                self.profile_id_of(proto)
+                            },
+                        );
+                        self.heap.fuel.left = fuel;
+                        let ret_step = self.return_from_frame(first, count);
+                        #[cfg(feature = "profile")]
+                        self.record_unattributed_id(ret_cont_id, ret_before_fuel, ret_before_attr);
+                        fuel = self.heap.fuel.left;
+                        need_gc = self.heap.gc_alloc >= self.gc_threshold;
+                        match ret_step? {
                             ReturnStep::Continue => continue 'frame,
                             ReturnStep::Returned => {
                                 self.heap.fuel.left = fuel;
@@ -4372,6 +4451,8 @@ mod tests {
                 &mut vm.top,
                 ctx,
                 &mut hot,
+                #[cfg(feature = "profile")]
+                &mut vm.fuel_profile,
             ),
             crate::heap::HotArenaMode::PagedNoTail => run_hot_loop::<false>(
                 &vm.proto_pool,
@@ -4381,6 +4462,8 @@ mod tests {
                 &mut vm.top,
                 ctx,
                 &mut hot,
+                #[cfg(feature = "profile")]
+                &mut vm.fuel_profile,
             ),
             crate::heap::HotArenaMode::HasTail => unreachable!("test arenas have no partial page"),
         }

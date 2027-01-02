@@ -25,6 +25,8 @@ all-features = true
 default = ["fs"]
 # `FolderLoader`: modules read from a folder on disk, confined to it.
 fs = ["luagee_core/fs"]
+# Per-function fuel profiling (`Vm::fuel_by_function`).
+profile = []
 
 [dependencies]
 luagee_core = { version = "1.0.1", path = "../luagee_core", default-features = false }
@@ -68,3 +70,15 @@ required-features = ["fs"]
 [[test]]
 name = "suites"
 required-features = ["fs"]
+
+[[test]]
+name = "dual_engine"
+required-features = ["fs"]
+
+[[test]]
+name = "hash_key_independence"
+required-features = ["fs"]
+
+[[test]]
+name = "profile"
+required-features = ["profile"]

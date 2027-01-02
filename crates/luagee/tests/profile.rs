@@ -1,0 +1,768 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use luagee::{
+    Error, GcStress, Keys, Limit, Limits, Loader, Lua, ModuleName, ModuleSource, ResumeOutcome,
+    Value,
+};
+
+const KEYS: Keys = Keys {
+    hash: [17, 19],
+    random: 23,
+};
+
+fn ample_limits() -> Limits {
+    Limits::DEFAULT
+        .with_fuel_per_call(10_000_000)
+        .with_fuel_per_tick(10_000_000)
+}
+
+fn total_profile_fuel(entries: &[(String, u32, u32, u64)]) -> u64 {
+    entries.iter().map(|&(_, _, _, fuel)| fuel).sum()
+}
+
+fn assert_sorted(entries: &[(String, u32, u32, u64)]) {
+    for pair in entries.windows(2) {
+        let (sa, la, ea, fa) = &pair[0];
+        let (sb, lb, eb, fb) = &pair[1];
+        assert!(
+            (*fa > *fb) || (*fa == *fb && (sa, la, ea) < (sb, lb, eb)),
+            "profile entries not deterministically sorted: {:?} before {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    for entry in entries {
+        assert!(entry.3 > 0, "zero-fuel entry should be omitted: {entry:?}");
+    }
+}
+
+fn fuel_of(entries: &[(String, u32, u32, u64)], source: &str, line: u32, last_line: u32) -> u64 {
+    entries
+        .iter()
+        .find(|(s, l, e, _)| s == source && *l == line && *e == last_line)
+        .map_or(0, |&(_, _, _, fuel)| fuel)
+}
+
+#[test]
+fn straight_line_loops_and_recursion_sum_matches_total_fuel() {
+    let script = br#"
+local function sum_loop(n)
+    local s = 0
+    for i = 1, n do
+        s = s + i
+    end
+    return s
+end
+
+local function fib(n)
+    if n < 2 then return n end
+    return fib(n - 1) + fib(n - 2)
+end
+
+local function tail_sum(n, acc)
+    if n == 0 then return acc end
+    return tail_sum(n - 1, acc + n)
+end
+
+local a = 1 + 2 * 3
+return a + sum_loop(200) + fib(12) + tail_sum(150, 0)
+"#;
+
+    let mut profiles = Vec::new();
+    for stress in [GcStress::Off, GcStress::Incremental] {
+        let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+        lua.set_gc_stress(stress);
+        let chunk = lua.load("math_work", script).unwrap();
+        assert!(
+            lua.vm_ref().fuel_by_function().is_empty(),
+            "loading outside script fuel must not record profile entries"
+        );
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let out = lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        assert_eq!(out, vec![Value::Number((7 + 20100 + 144 + 11325) as f64)]);
+
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(
+            total_profile_fuel(&profile),
+            spent,
+            "sum of per-function fuel must equal total executed fuel under {stress:?}: {profile:?}"
+        );
+        assert!(fuel_of(&profile, "math_work", 0, 22) > 0);
+        assert!(fuel_of(&profile, "math_work", 2, 8) > 0);
+        assert!(fuel_of(&profile, "math_work", 10, 13) > 0);
+        assert!(fuel_of(&profile, "math_work", 15, 18) > 0);
+        profiles.push(profile);
+    }
+    assert_eq!(
+        profiles[0], profiles[1],
+        "hot-loop and slow-loop profiling must match identically"
+    );
+}
+
+#[test]
+fn closures_and_multiple_instances_aggregate_by_definition_span() {
+    let script = br#"
+local function unused_helper(x)
+    return x * 999
+end
+
+local function make_adder(base)
+    local a, b, c, d, e, f, g, h, i = 1, 2, 3, 4, 5, 6, 7, 8, base
+    return function(delta)
+        i = i + delta
+        return a + b + c + d + e + f + g + h + i
+    end
+end
+
+local f1 = make_adder(10)
+local f2 = make_adder(100)
+local total = 0
+for k = 1, 20 do
+    total = total + f1(k) + f2(k)
+end
+return total
+"#;
+
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+    let chunk = lua.load("closures", script).unwrap();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let _ = lua.call(chunk, &[]).unwrap();
+    let spent = before - lua.tick_fuel_left();
+
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent);
+    assert_eq!(
+        fuel_of(&profile, "closures", 2, 4),
+        0,
+        "unused function must not appear"
+    );
+    assert!(fuel_of(&profile, "closures", 6, 12) > 0);
+    assert!(fuel_of(&profile, "closures", 8, 11) > 0);
+    assert_eq!(
+        profile
+            .iter()
+            .filter(|(s, l, e, _)| s == "closures" && *l == 8 && *e == 11)
+            .count(),
+        1,
+        "multiple closure instances must aggregate into one span entry"
+    );
+}
+
+#[test]
+fn pcall_xpcall_and_error_handlers_attribute_all_fuel() {
+    let script = br#"
+local function ok_fn(n)
+    local s = 0
+    for i = 1, n do s = s + i end
+    return s
+end
+
+local function boom_fn()
+    local pad = string.rep("x", 120)
+    error("boom:" .. pad)
+end
+
+local function lua_handler(err)
+    local tb = debug.traceback(tostring(err), 2)
+    return #tb
+end
+
+local function bad_handler()
+    error("handler_failed")
+end
+
+local ok1, v1 = pcall(ok_fn, 50)
+assert(ok1 and v1 == 1275)
+local ok2, e2 = pcall(boom_fn)
+assert(not ok2 and string.find(e2, "boom:", 1, true))
+local ok3, n3 = xpcall(boom_fn, lua_handler)
+assert(not ok3 and n3 > 120)
+local ok4, tb4 = xpcall(boom_fn, debug.traceback)
+assert(not ok4 and string.find(tb4, "stack traceback:", 1, true))
+local ok5, e5 = xpcall(boom_fn, bad_handler)
+assert(not ok5 and e5 == "error in error handling")
+return true
+"#;
+
+    let mut profiles = Vec::new();
+    for stress in [GcStress::Off, GcStress::Incremental] {
+        let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+        lua.set_gc_stress(stress);
+        let chunk = lua.load("protected", script).unwrap();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let out = lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        assert_eq!(out, vec![Value::Boolean(true)]);
+
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(
+            total_profile_fuel(&profile),
+            spent,
+            "pcall/xpcall profile mismatch under {stress:?}: {profile:?}"
+        );
+        assert!(fuel_of(&profile, "protected", 2, 6) > 0);
+        assert!(fuel_of(&profile, "protected", 8, 11) > 0);
+        assert!(fuel_of(&profile, "protected", 13, 16) > 0);
+        assert!(fuel_of(&profile, "protected", 18, 20) > 0);
+        profiles.push(profile);
+    }
+    assert_eq!(profiles[0], profiles[1]);
+}
+
+#[test]
+fn coroutines_yield_resume_and_wrap_attribute_fuel_per_function() {
+    let script = br#"
+local function inner_step(x)
+    local s = 0
+    for i = 1, 10 do s = s + x + i end
+    return s
+end
+
+local function coro_body(a, b, c, d, e, f, g, h, i, j)
+    local sum = a + b + c + d + e + f + g + h + i + j
+    local ok, v = pcall(function()
+        local y = coroutine.yield(inner_step(sum), 1, 2, 3, 4, 5, 6, 7, 8, 9)
+        return inner_step(y)
+    end)
+    assert(ok)
+    return v + 1
+end
+
+local co = coroutine.create(coro_body)
+local ok1, r1 = coroutine.resume(co, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+assert(ok1 and r1 == 605)
+local ok2, r2 = coroutine.resume(co, 5)
+assert(ok2 and r2 == 106)
+
+local wrapped = coroutine.wrap(function(n)
+    for k = 1, n do
+        coroutine.yield(k * k)
+    end
+    return 99
+end)
+assert(wrapped(3) == 1)
+assert(wrapped() == 4)
+assert(wrapped() == 9)
+assert(wrapped() == 99)
+return true
+"#;
+
+    let mut profiles = Vec::new();
+    for stress in [GcStress::Off, GcStress::Incremental] {
+        let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+        lua.set_gc_stress(stress);
+        let chunk = lua.load("coros", script).unwrap();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let out = lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        assert_eq!(out, vec![Value::Boolean(true)]);
+
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(
+            total_profile_fuel(&profile),
+            spent,
+            "coroutine profile mismatch under {stress:?}: {profile:?}"
+        );
+        assert!(fuel_of(&profile, "coros", 2, 6) > 0);
+        assert!(fuel_of(&profile, "coros", 8, 16) > 0);
+        assert!(fuel_of(&profile, "coros", 24, 29) > 0);
+        profiles.push(profile);
+    }
+    assert_eq!(profiles[0], profiles[1]);
+
+    // Host-driven coroutine resume across yields and completion.
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+    let coro_fn = lua
+        .load(
+            "host_coro",
+            br#"
+local a, b = ...
+local c = coroutine.yield(a + b)
+return c * 2
+"#,
+        )
+        .unwrap();
+    let thread = lua.create_thread(coro_fn).unwrap();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let (r1, s1) = lua.resume_thread(thread, None, &[Value::Number(3.0), Value::Number(4.0)]);
+    assert!(matches!(r1, Ok(ResumeOutcome::Yielded(v)) if v == [Value::Number(7.0)]));
+    let (r2, s2) = lua.resume_thread(thread, None, &[Value::Number(21.0)]);
+    assert!(matches!(r2, Ok(ResumeOutcome::Returned(v)) if v == [Value::Number(42.0)]));
+    let spent = before - lua.tick_fuel_left();
+    assert_eq!(spent, s1 + s2);
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent);
+    assert_eq!(fuel_of(&profile, "host_coro", 0, 5), spent);
+}
+
+#[test]
+fn mid_call_fuel_limit_and_uncaught_runtime_error_preserve_exact_fuel() {
+    let loop_script = br#"
+local function step(x)
+    return x * 3 + 1
+end
+local s = 0
+for i = 1, 1000000 do
+    s = s + step(i)
+end
+return s
+"#;
+
+    for stress in [GcStress::Off, GcStress::Incremental] {
+        for budget in [1u64, 2, 10, 35, 100, 500, 2500] {
+            let limits = Limits::DEFAULT
+                .with_fuel_per_call(budget)
+                .with_fuel_per_tick(budget);
+            let mut lua = Lua::new(limits, KEYS).unwrap();
+            lua.set_gc_stress(stress);
+            let chunk = lua.load("fuel_stop", loop_script).unwrap();
+            lua.begin_tick();
+            let before = lua.tick_fuel_left();
+            let err = lua.call(chunk, &[]).unwrap_err();
+            let spent = before - lua.tick_fuel_left();
+            assert!(
+                matches!(err, Error::Limit(Limit::FuelPerCall)),
+                "budget={budget} stress={stress:?}: {err:?}"
+            );
+            assert_eq!(spent, budget);
+            let profile = lua.vm_ref().fuel_by_function();
+            assert_sorted(&profile);
+            assert_eq!(
+                total_profile_fuel(&profile),
+                spent,
+                "budget={budget} stress={stress:?}: {profile:?}"
+            );
+        }
+    }
+
+    // Mid-call fuel exhaustion inside a dynamic stdlib pattern search.
+    let pat_script = br#"
+local s = string.rep("a", 500) .. "b"
+local function search(str)
+    return string.find(str, "a*a*a*a*c")
+end
+return search(s)
+"#;
+    let limits = Limits::DEFAULT
+        .with_fuel_per_call(120)
+        .with_fuel_per_tick(120);
+    let mut lua = Lua::new(limits, KEYS).unwrap();
+    let chunk = lua.load("pat_stop", pat_script).unwrap();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let err = lua.call(chunk, &[]).unwrap_err();
+    let spent = before - lua.tick_fuel_left();
+    assert!(matches!(err, Error::Limit(Limit::FuelPerCall)));
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent);
+
+    // Mid-call uncaught runtime error with a long error message (includes export fuel).
+    let err_script = br#"
+local function fail_hard()
+    local sum = 0
+    for i = 1, 25 do sum = sum + i end
+    error(string.rep("E", 400) .. tostring(sum))
+end
+fail_hard()
+"#;
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+    let chunk = lua.load("err_stop", err_script).unwrap();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let err = lua.call(chunk, &[]).unwrap_err();
+    let spent = before - lua.tick_fuel_left();
+    assert!(matches!(err, Error::Runtime { .. }));
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent);
+    assert!(fuel_of(&profile, "err_stop", 2, 6) > 0);
+}
+
+#[test]
+fn host_callbacks_reentering_lua_and_dynamic_ops_attribute_exact_fuel() {
+    let mut profiles = Vec::new();
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+        lua.set_gc_stress(stress);
+
+        let bridge = lua
+            .function(
+                "bridge",
+                Arc::new(|vm, args| {
+                    let cb = vm.arg(args, 0);
+                    let x = vm.arg(args, 1);
+                    let str_find = vm.arg(args, 2);
+                    vm.charge_fuel(7)?;
+                    let s = vm.new_string(b"hello world 1234567890")?;
+                    let pat = vm.new_string(b"%d+")?;
+                    let _ = vm.call(str_find, &[s, pat])?;
+                    let res = vm.call(cb, &[x, s])?;
+                    vm.results(&res)
+                }),
+            )
+            .unwrap();
+        lua.set_global("bridge", bridge).unwrap();
+
+        let script = br#"
+local function cb(n, text)
+    local a, b = string.find(text, "%d+")
+    return n + (b - a)
+end
+
+local function cmp(a, b)
+    return a > b
+end
+
+local function repl(w)
+    return string.upper(w)
+end
+
+local mt = { __index = { extra = 9 }, __mode = "kv" }
+local obj = setmetatable({}, mt)
+local t = { 5, 1, 9, 3, 7, 2, 8, 4, 6 }
+table.sort(t, cmp)
+local s = string.gsub("alpha beta gamma delta", "%a+", repl)
+local ksum = 0
+for k, v in pairs({ a = 1, b = 2, c = 3, d = 4 }) do
+    ksum = ksum + v
+end
+local m = math.min(10, 4, 8, 2, 9, 1, 7, 3) + bit.band(0xff, 0x3f, 0x1f, 0x0f, 0x07)
+local c = bridge(cb, obj.extra + m + ksum, string.find)
+local long_a = string.rep("z", 80)
+local long_b = string.rep("z", 80)
+assert(long_a == long_b)
+local bad, err = loadstring("local =")
+assert(bad == nil and type(err) == "string")
+return c, #s, t[1]
+"#;
+
+        let chunk = lua.load("dynamic_mix", script).unwrap();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let out = lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        assert_eq!(
+            out,
+            vec![Value::Number(36.0), Value::Number(22.0), Value::Number(9.0),]
+        );
+
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(
+            total_profile_fuel(&profile),
+            spent,
+            "dynamic ops + host callback mismatch under {stress:?}: {profile:?}"
+        );
+        assert!(fuel_of(&profile, "dynamic_mix", 2, 5) > 0);
+        assert!(fuel_of(&profile, "dynamic_mix", 7, 9) > 0);
+        assert!(fuel_of(&profile, "dynamic_mix", 11, 13) > 0);
+        profiles.push(profile);
+
+        // Explicit collectgarbage() also stays in exact sum parity (even though heap size varies by GC mode).
+        let gc_chunk = lua.load("gc_call", b"collectgarbage()").unwrap();
+        let before_gc = lua.tick_fuel_left();
+        lua.call(gc_chunk, &[]).unwrap();
+        let spent_gc = before_gc - lua.tick_fuel_left();
+        let profile_after_gc = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile_after_gc);
+        assert_eq!(total_profile_fuel(&profile_after_gc), spent + spent_gc);
+        assert_eq!(fuel_of(&profile_after_gc, "gc_call", 0, 1), spent_gc);
+    }
+    assert_eq!(
+        profiles[0], profiles[1],
+        "GcStress::Off and GcStress::Incremental must produce identical profiles"
+    );
+}
+
+#[test]
+fn exact_source_line_and_last_line_spans_including_anonymous_loadstring_and_modules() {
+    struct MapLoader;
+    const LONG_MOD: &str =
+        "nested/deep/module_with_a_very_long_name_exceeding_sixty_characters_total";
+    impl Loader for MapLoader {
+        fn load(&mut self, _: &ModuleName) -> Option<Vec<u8>> {
+            None
+        }
+        fn load_source(&mut self, name: &ModuleName) -> Option<ModuleSource<'static>> {
+            if name.to_string() == LONG_MOD {
+                Some(ModuleSource::Source(Cow::Borrowed(
+                    b"local function mod_fn(x)\n    return x * 2\nend\nreturn mod_fn\n",
+                )))
+            } else {
+                None
+            }
+        }
+    }
+
+    let script = br#"local function named(x)
+    local function nested(y)
+        return y + 1
+    end
+    return nested(x)
+end
+
+local anon = function(z)
+    return z * 3
+end
+
+local dyn_named = assert(loadstring([[
+local function d1(v)
+    return v + 10
+end
+return d1(5)
+]], "=dyn_chunk"))
+
+local unnamed_src = "local function inner()\n  return 42\nend\nreturn inner()"
+local dyn_unnamed = assert(loadstring(unnamed_src))
+
+local mod_fn = require("nested.deep.module_with_a_very_long_name_exceeding_sixty_characters_total")
+return named(4) + anon(5) + dyn_named() + dyn_unnamed() + mod_fn(6)
+"#;
+
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+    lua.set_loader(MapLoader);
+    let chunk = lua.load("spans.lua", script).unwrap();
+    lua.begin_tick();
+    let before = lua.tick_fuel_left();
+    let out = lua.call(chunk, &[]).unwrap();
+    let spent = before - lua.tick_fuel_left();
+    assert_eq!(out, vec![Value::Number((5 + 15 + 15 + 42 + 12) as f64)]);
+
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent);
+
+    let unnamed_src = "local function inner()\n  return 42\nend\nreturn inner()";
+    for (source, line, last_line) in [
+        ("spans.lua", 0, 24),
+        ("spans.lua", 1, 6),
+        ("spans.lua", 2, 4),
+        ("spans.lua", 8, 10),
+        ("=dyn_chunk", 0, 5),
+        ("=dyn_chunk", 1, 3),
+        (unnamed_src, 0, 4),
+        (unnamed_src, 1, 3),
+        (LONG_MOD, 0, 5),
+        (LONG_MOD, 1, 3),
+    ] {
+        assert!(
+            fuel_of(&profile, source, line, last_line) > 0,
+            "missing expected span ({source:?}, {line}, {last_line}) in {profile:?}"
+        );
+    }
+}
+
+#[test]
+fn survives_gc_cumulates_across_calls_and_supports_reset() {
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+
+    // Run a one-shot chunk that becomes unreachable and gets garbage collected.
+    lua.begin_tick();
+    let before1 = lua.tick_fuel_left();
+    let r1 = lua
+        .exec(
+            "ephemeral",
+            b"local function tmp(n) local s = 0 for i = 1, n do s = s + i end return s end return tmp(30)",
+        )
+        .unwrap();
+    let spent1 = before1 - lua.tick_fuel_left();
+    assert_eq!(r1, vec![Value::Number(465.0)]);
+
+    lua.collect().unwrap();
+    let after_gc = lua.vm_ref().fuel_by_function();
+    assert_eq!(total_profile_fuel(&after_gc), spent1);
+    assert!(fuel_of(&after_gc, "ephemeral", 1, 1) > 0);
+
+    // Cumulate across multiple ticks on a retained function.
+    let kept = lua
+        .exec(
+            "retained",
+            b"return function(n) local s = 0 for i = 1, n do s = s + i end return s end",
+        )
+        .unwrap()[0];
+    lua.pin(kept).unwrap();
+    let mut total_spent = spent1 + (ample_limits().fuel_per_tick - lua.tick_fuel_left() - spent1);
+
+    for n in [10.0, 20.0, 30.0] {
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let _ = lua.call(kept, &[Value::Number(n)]).unwrap();
+        total_spent += before - lua.tick_fuel_left();
+    }
+    let cumulative = lua.vm_ref().fuel_by_function();
+    assert_sorted(&cumulative);
+    assert_eq!(total_profile_fuel(&cumulative), total_spent);
+    assert!(fuel_of(&cumulative, "ephemeral", 1, 1) > 0);
+    assert!(fuel_of(&cumulative, "retained", 1, 1) > 0);
+
+    // Reset clears accumulated counts without breaking already-registered prototypes.
+    lua.vm().reset_fuel_profile();
+    assert!(lua.vm_ref().fuel_by_function().is_empty());
+
+    lua.begin_tick();
+    let before_after_reset = lua.tick_fuel_left();
+    let _ = lua.call(kept, &[Value::Number(15.0)]).unwrap();
+    let spent_after_reset = before_after_reset - lua.tick_fuel_left();
+    let after_reset = lua.vm_ref().fuel_by_function();
+    assert_sorted(&after_reset);
+    assert_eq!(total_profile_fuel(&after_reset), spent_after_reset);
+    assert_eq!(fuel_of(&after_reset, "ephemeral", 1, 1), 0);
+    assert_eq!(fuel_of(&after_reset, "retained", 1, 1), spent_after_reset);
+}
+
+#[test]
+fn deterministic_output_and_vm_isolation_across_hash_seeds() {
+    let script = br#"
+local function f_a(x) return x + 1 end
+local function f_b(x) return x + 1 end
+
+local t = {}
+for i = 1, 30 do
+    t["k" .. i] = i
+end
+local sum = 0
+for k, v in pairs(t) do
+    sum = sum + f_a(v) + f_b(v)
+end
+local co = coroutine.create(function(n)
+    coroutine.yield(n * 2)
+    return n * 3
+end)
+local _, y1 = coroutine.resume(co, sum)
+local _, y2 = coroutine.resume(co)
+local ok, err = pcall(function() error("det") end)
+assert(not ok and string.find(err, "det", 1, true))
+local dyn = assert(loadstring("local function g(z) return z + 5 end return g(10)", "=det_dyn"))
+return y1 + y2 + dyn()
+"#;
+
+    let seeds = [
+        Keys {
+            hash: [0, 0],
+            random: 0,
+        },
+        Keys {
+            hash: [1, 2],
+            random: 0,
+        },
+        Keys {
+            hash: [0xdead_beef_cafe_babe, 0x1234_5678_9abc_def0],
+            random: 0,
+        },
+        Keys {
+            hash: [u64::MAX, 0x5555_aaaa_3333_cccc],
+            random: 0,
+        },
+    ];
+
+    let mut baseline: Option<Vec<(String, u32, u32, u64)>> = None;
+    for keys in seeds {
+        let mut lua = Lua::new(ample_limits(), keys).unwrap();
+        let chunk = lua.load("det", script).unwrap();
+        lua.begin_tick();
+        let before = lua.tick_fuel_left();
+        let _ = lua.call(chunk, &[]).unwrap();
+        let spent = before - lua.tick_fuel_left();
+        let profile = lua.vm_ref().fuel_by_function();
+        assert_sorted(&profile);
+        assert_eq!(total_profile_fuel(&profile), spent);
+        // f_a (line 2) and f_b (line 3) have identical fuel; deterministic tie-break puts line 2 first.
+        let pos_a = profile
+            .iter()
+            .position(|(s, l, _, _)| s == "det" && *l == 2)
+            .unwrap();
+        let pos_b = profile
+            .iter()
+            .position(|(s, l, _, _)| s == "det" && *l == 3)
+            .unwrap();
+        assert_eq!(profile[pos_a].3, profile[pos_b].3);
+        assert!(pos_a < pos_b);
+
+        match &baseline {
+            None => baseline = Some(profile),
+            Some(expected) => assert_eq!(
+                &profile, expected,
+                "profile differed for hash keys {:?}",
+                keys.hash
+            ),
+        }
+    }
+
+    // Two VMs remain strictly isolated.
+    let mut vm_a = Lua::new(ample_limits(), seeds[0]).unwrap();
+    let mut vm_b = Lua::new(ample_limits(), seeds[1]).unwrap();
+    vm_a.exec("only_a", b"return 1 + 2").unwrap();
+    vm_b.exec("only_b", b"return 3 + 4").unwrap();
+    assert!(
+        vm_a.vm_ref()
+            .fuel_by_function()
+            .iter()
+            .all(|(s, _, _, _)| s == "only_a")
+    );
+    assert!(
+        vm_b.vm_ref()
+            .fuel_by_function()
+            .iter()
+            .all(|(s, _, _, _)| s == "only_b")
+    );
+}
+
+#[test]
+fn callable_tables_and_gc_finalizers_attribute_exact_fuel() {
+    let mut lua = Lua::new(ample_limits(), KEYS).unwrap();
+    let setup = lua
+        .load(
+            "meta_work",
+            br#"
+local ran = 0
+local function on_gc()
+    local s = 0
+    for i = 1, 20 do s = s + i end
+    ran = ran + s
+end
+
+do
+    local p = newproxy(true)
+    getmetatable(p).__gc = on_gc
+end
+collectgarbage()
+assert(ran == 210)
+
+local callable = setmetatable({ bias = 7 }, {
+    __call = function(self, x)
+        return self.bias + x * 2
+    end,
+})
+return callable
+"#,
+        )
+        .unwrap();
+    lua.begin_tick();
+    let before1 = lua.tick_fuel_left();
+    let callable = lua.call(setup, &[]).unwrap()[0];
+    let spent1 = before1 - lua.tick_fuel_left();
+
+    let before2 = lua.tick_fuel_left();
+    let out = lua.call(callable, &[Value::Number(10.0)]).unwrap();
+    let spent2 = before2 - lua.tick_fuel_left();
+    assert_eq!(out, vec![Value::Number(27.0)]);
+
+    let profile = lua.vm_ref().fuel_by_function();
+    assert_sorted(&profile);
+    assert_eq!(total_profile_fuel(&profile), spent1 + spent2);
+    assert!(fuel_of(&profile, "meta_work", 3, 7) > 0);
+    assert_eq!(fuel_of(&profile, "meta_work", 17, 19), spent2);
+}

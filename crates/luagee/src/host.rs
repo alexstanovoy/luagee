@@ -335,6 +335,34 @@ impl Vm {
         function: Value,
         args: &[Value],
     ) -> Result<usize, LuaError> {
+        #[cfg(feature = "profile")]
+        let profile_target = if self.unmetered_depth == 0 {
+            let before_fuel = self.heap.fuel.left;
+            let before_attr = self.fuel_profile.attributed;
+            let id = if self.frames.is_empty() {
+                self.lua_value_profile_id(function)
+            } else {
+                self.frame_profile_id(self.frames.len() - 1)
+            };
+            Some((id, before_fuel, before_attr))
+        } else {
+            None
+        };
+        let result = self.invoke_host_args_inner(slot, function, args);
+        #[cfg(feature = "profile")]
+        if let Some((id, before_fuel, before_attr)) = profile_target {
+            self.record_unattributed_id(id, before_fuel, before_attr);
+        }
+        result
+    }
+
+    #[inline(always)]
+    fn invoke_host_args_inner(
+        &mut self,
+        slot: usize,
+        function: Value,
+        args: &[Value],
+    ) -> Result<usize, LuaError> {
         self.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
         self.validate(function)?;
         for &value in args {
@@ -503,6 +531,26 @@ impl Vm {
     #[must_use]
     pub fn tick_fuel_left(&self) -> u64 {
         self.tick_fuel
+    }
+
+    /// Cumulative fuel attributed to each executed Lua function on this VM, as
+    /// `(source, line, last_line, fuel)`.
+    ///
+    /// `source` is the chunk's source name with any leading `@` stripped, `line` is the 1-based
+    /// definition line (`0` for top-level chunks), and `last_line` is the 1-based closing line (or
+    /// the chunk's last line). Entries survive prototype garbage collection, exclude functions with
+    /// zero attributed fuel, and are sorted deterministically by `fuel` descending with ties broken
+    /// by `(source, line, last_line)` ascending.
+    #[cfg(feature = "profile")]
+    #[must_use]
+    pub fn fuel_by_function(&self) -> Vec<(String, u32, u32, u64)> {
+        self.fuel_profile.snapshot()
+    }
+
+    /// Resets all accumulated per-function fuel counters on this VM to zero.
+    #[cfg(feature = "profile")]
+    pub fn reset_fuel_profile(&mut self) {
+        self.fuel_profile.reset();
     }
 
     /// Whether the interpreter was retired after an uncaught host panic.
@@ -1301,27 +1349,55 @@ impl Vm {
         args: &[Value],
     ) -> Result<ResumeOutcome, LuaError> {
         self.with_metered_lua_fuel(|vm| {
-            vm.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
-            vm.validate(Value::Thread(thread))?;
-            let func_slot = match func {
-                Some(f) => {
-                    vm.validate(f)?;
-                    Some(SlotVal::from_validated(f))
-                }
-                None => None,
+            #[cfg(feature = "profile")]
+            let profile_target = if vm.unmetered_depth == 0 {
+                let before_fuel = vm.heap.fuel.left;
+                let before_attr = vm.fuel_profile.attributed;
+                let id = if vm.frames.is_empty() {
+                    vm.thread_profile_id(thread, func)
+                } else {
+                    vm.frame_profile_id(vm.frames.len() - 1)
+                };
+                Some((id, before_fuel, before_attr))
+            } else {
+                None
             };
-            let mut arg_slots = Vec::with_capacity(args.len());
-            for &a in args {
-                vm.validate(a)?;
-                arg_slots.push(SlotVal::from_validated(a));
+            let result = vm.resume_thread_inner(thread, func, args);
+            #[cfg(feature = "profile")]
+            if let Some((id, before_fuel, before_attr)) = profile_target {
+                vm.record_unattributed_id(id, before_fuel, before_attr);
             }
-            vm.unwind_scope(|vm| {
-                let outcome = vm.resume_host(thread.to_local(), func_slot, arg_slots)?;
-                if let ResumeOutcome::Yielded(vals) | ResumeOutcome::Returned(vals) = &outcome {
-                    vm.charge_fuel(vals.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
-                }
-                Ok(outcome)
-            })
+            result
+        })
+    }
+
+    #[inline(always)]
+    fn resume_thread_inner(
+        &mut self,
+        thread: ThreadId,
+        func: Option<Value>,
+        args: &[Value],
+    ) -> Result<ResumeOutcome, LuaError> {
+        self.charge_fuel(1 + args.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+        self.validate(Value::Thread(thread))?;
+        let func_slot = match func {
+            Some(f) => {
+                self.validate(f)?;
+                Some(SlotVal::from_validated(f))
+            }
+            None => None,
+        };
+        let mut arg_slots = Vec::with_capacity(args.len());
+        for &a in args {
+            self.validate(a)?;
+            arg_slots.push(SlotVal::from_validated(a));
+        }
+        self.unwind_scope(|vm| {
+            let outcome = vm.resume_host(thread.to_local(), func_slot, arg_slots)?;
+            if let ResumeOutcome::Yielded(vals) | ResumeOutcome::Returned(vals) = &outcome {
+                vm.charge_fuel(vals.len() as u64 / crate::vm::VALUES_PER_FUEL as u64)?;
+            }
+            Ok(outcome)
         })
     }
 

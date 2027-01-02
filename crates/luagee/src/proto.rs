@@ -345,6 +345,9 @@ pub(crate) struct Proto {
     pub(crate) registers: u8,
     /// Stable slot index in `Vm::proto_pool` (`u32::MAX` when unregistered or evicted).
     pub(crate) pool_id: AtomicU32,
+    /// Stable slot index in `Vm::fuel_profile` (`u32::MAX` until first registered on a `Vm`).
+    #[cfg(feature = "profile")]
+    pub(crate) profile_id: AtomicU32,
     /// The chunk's name, as error positions print it.
     pub(crate) chunk: Arc<str>,
     /// The chunk's name as it was given (`@file`, `=name`, or the source itself): `debug.getinfo`'s `source`. The

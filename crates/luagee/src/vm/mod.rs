@@ -15,6 +15,8 @@ mod tests;
 #[cfg(test)]
 mod tests_gc;
 
+#[cfg(feature = "profile")]
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -550,6 +552,92 @@ impl RunCache {
     }
 }
 
+/// Per-VM cumulative fuel totals keyed by `(source, line, last_line)` and indexed by `Proto::profile_id`.
+#[cfg(feature = "profile")]
+pub(crate) struct FuelProfile {
+    entries: Vec<FuelEntry>,
+    index: BTreeMap<(String, u32, u32), u32>,
+    pub(crate) attributed: u64,
+}
+
+#[cfg(feature = "profile")]
+struct FuelEntry {
+    source: String,
+    line: u32,
+    last_line: u32,
+    fuel: u64,
+}
+
+#[cfg(feature = "profile")]
+impl FuelProfile {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: BTreeMap::new(),
+            attributed: 0,
+        }
+    }
+
+    pub(crate) fn intern(&mut self, source: String, line: u32, last_line: u32) -> u32 {
+        let key = (source, line, last_line);
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let Ok(id) = u32::try_from(self.entries.len()) else {
+            return u32::MAX;
+        };
+        if id == u32::MAX {
+            return u32::MAX;
+        }
+        self.entries.push(FuelEntry {
+            source: key.0.clone(),
+            line: key.1,
+            last_line: key.2,
+            fuel: 0,
+        });
+        self.index.insert(key, id);
+        id
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_id(&mut self, id: u32, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(id as usize) {
+            entry.fuel = entry.fuel.saturating_add(amount);
+            self.attributed = self.attributed.saturating_add(amount);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<(String, u32, u32, u64)> {
+        let mut out: Vec<(String, u32, u32, u64)> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.fuel > 0)
+            .map(|entry| {
+                (
+                    entry.source.clone(),
+                    entry.line,
+                    entry.last_line,
+                    entry.fuel,
+                )
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| {
+            b.3.cmp(&a.3)
+                .then_with(|| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)))
+        });
+        out
+    }
+
+    pub(crate) fn reset(&mut self) {
+        for entry in &mut self.entries {
+            entry.fuel = 0;
+        }
+    }
+}
+
 /// The interpreter's state; host functions get it to read their arguments and push their results.
 pub struct Vm {
     pub(crate) owner: u64,
@@ -668,6 +756,9 @@ pub struct Vm {
     pub(crate) ipairs_fn: Option<LocalHandle>,
     /// Mutation generation observed independently by each active interpreter loop.
     pub(crate) frame_cache_epoch: u64,
+    /// Per-function cumulative fuel accounting when built with `--features profile`.
+    #[cfg(feature = "profile")]
+    pub(crate) fuel_profile: FuelProfile,
 }
 
 /// Marks an interpreter unusable if Rust unwinding crosses an execution boundary, even when its caller catches it.
@@ -1269,6 +1360,8 @@ impl Vm {
             next_fn: None,
             ipairs_fn: None,
             frame_cache_epoch: 0,
+            #[cfg(feature = "profile")]
+            fuel_profile: FuelProfile::new(),
         }
     }
 
@@ -1323,6 +1416,8 @@ impl Vm {
 
     /// Registers a single compiled prototype in `self.proto_pool`, returning its stable slot ID.
     pub(crate) fn register_proto(&mut self, proto: &Arc<Proto>) -> u32 {
+        #[cfg(feature = "profile")]
+        let _ = self.profile_id_of(proto);
         let existing = proto.pool_id.load(Ordering::Relaxed);
         if existing != u32::MAX {
             return existing;
@@ -1459,7 +1554,172 @@ impl Vm {
     #[inline]
     pub fn charge_fuel(&mut self, amount: u64) -> Result<(), LuaError> {
         self.check_active()?;
-        self.heap.fuel.spend(amount).map_err(LuaError::Limit)
+        #[cfg(feature = "profile")]
+        let before = self.heap.fuel.left;
+        let result = self.heap.fuel.spend(amount).map_err(LuaError::Limit);
+        #[cfg(feature = "profile")]
+        if self.unmetered_depth == 0 {
+            let spent = before.saturating_sub(self.heap.fuel.left);
+            if spent > 0 {
+                self.record_active_frame_fuel(spent);
+            }
+        }
+        result
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn profile_id_of(&mut self, proto: &Proto) -> u32 {
+        let id = proto.profile_id.load(Ordering::Relaxed);
+        if id != u32::MAX {
+            return id;
+        }
+        self.register_profile_slot(proto)
+    }
+
+    #[cfg(feature = "profile")]
+    #[cold]
+    #[inline(never)]
+    fn register_profile_slot(&mut self, proto: &Proto) -> u32 {
+        let raw = self.heap.string(proto.source);
+        let bytes = raw.strip_prefix(b"@").unwrap_or(raw);
+        let source = String::from_utf8_lossy(bytes).into_owned();
+        let id = self.fuel_profile.intern(source, proto.line, proto.end_line);
+        proto.profile_id.store(id, Ordering::Relaxed);
+        id
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn frame_profile_id(&mut self, frame_index: usize) -> u32 {
+        let Some(frame) = self.frames.get(frame_index) else {
+            return u32::MAX;
+        };
+        let proto = match self.heap.functions.get(frame.function) {
+            crate::heap::Function::Lua { proto, .. } => {
+                let id = proto.profile_id.load(Ordering::Relaxed);
+                if id != u32::MAX {
+                    return id;
+                }
+                Arc::clone(proto)
+            }
+            crate::heap::Function::Native { .. } => return u32::MAX,
+        };
+        self.register_profile_slot(&proto)
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn lua_value_profile_id(&mut self, value: Value) -> u32 {
+        let mut cur = match value {
+            Value::Function(id) if self.heap.functions.try_get(id.0, self.heap.phase).is_some() => {
+                SlotVal::function(id.to_local())
+            }
+            Value::Table(id) if self.heap.tables.try_get(id.0, self.heap.phase).is_some() => {
+                SlotVal::table(id.to_local())
+            }
+            Value::Userdata(id) if self.heap.userdata.try_get(id.0, self.heap.phase).is_some() => {
+                SlotVal::userdata(id.to_local())
+            }
+            _ => return u32::MAX,
+        };
+        for _ in 0..100 {
+            if let Some(local_fn) = cur.as_function() {
+                let proto = match self.heap.functions.get(local_fn) {
+                    crate::heap::Function::Lua { proto, .. } => {
+                        let pid = proto.profile_id.load(Ordering::Relaxed);
+                        if pid != u32::MAX {
+                            return pid;
+                        }
+                        Arc::clone(proto)
+                    }
+                    crate::heap::Function::Native { .. } => return u32::MAX,
+                };
+                return self.register_profile_slot(&proto);
+            }
+            let handler = self.metamethod_tm(cur, Tm::Call);
+            if handler.is_nil() {
+                return u32::MAX;
+            }
+            cur = handler;
+        }
+        u32::MAX
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn thread_profile_id(&mut self, thread: ThreadId, func: Option<Value>) -> u32 {
+        let target_fn = {
+            let Some(state) = self.heap.threads.try_get(thread.0, self.heap.phase) else {
+                return u32::MAX;
+            };
+            match state.status {
+                ThreadStatus::Suspended => state.frames.last().map(|f| f.function),
+                ThreadStatus::Fresh => state.stack.first().copied().and_then(SlotVal::as_function),
+                _ => return u32::MAX,
+            }
+        };
+        if let Some(local_fn) = target_fn {
+            let proto = match self.heap.functions.get(local_fn) {
+                crate::heap::Function::Lua { proto, .. } => {
+                    let pid = proto.profile_id.load(Ordering::Relaxed);
+                    if pid != u32::MAX {
+                        return pid;
+                    }
+                    Arc::clone(proto)
+                }
+                crate::heap::Function::Native { .. } => return u32::MAX,
+            };
+            return self.register_profile_slot(&proto);
+        }
+        func.map_or(u32::MAX, |f| self.lua_value_profile_id(f))
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn record_proto_fuel(&mut self, proto: &Proto, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        let id = self.profile_id_of(proto);
+        self.fuel_profile.record_id(id, amount);
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn record_active_frame_fuel(&mut self, amount: u64) {
+        let Some(top) = self.frames.len().checked_sub(1) else {
+            return;
+        };
+        let id = self.frame_profile_id(top);
+        self.fuel_profile.record_id(id, amount);
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn record_unattributed(
+        &mut self,
+        proto: &Proto,
+        before_fuel: u64,
+        before_attr: u64,
+    ) {
+        let total_spent = before_fuel.saturating_sub(self.heap.fuel.left);
+        let already = self.fuel_profile.attributed.saturating_sub(before_attr);
+        let delta = total_spent.saturating_sub(already);
+        if delta > 0 {
+            self.record_proto_fuel(proto, delta);
+        }
+    }
+
+    #[cfg(feature = "profile")]
+    #[inline]
+    pub(crate) fn record_unattributed_id(&mut self, id: u32, before_fuel: u64, before_attr: u64) {
+        let total_spent = before_fuel.saturating_sub(self.heap.fuel.left);
+        let already = self.fuel_profile.attributed.saturating_sub(before_attr);
+        let delta = total_spent.saturating_sub(already);
+        if delta > 0 {
+            self.fuel_profile.record_id(id, delta);
+        }
     }
 
     pub(crate) fn unwind_scope<T>(
@@ -2490,7 +2750,14 @@ impl Vm {
                 Ok(found)
             }
             Err(crate::table::NextError::Unaffordable) => {
-                Err(LuaError::Limit(self.heap.fuel.exhaust()))
+                #[cfg(feature = "profile")]
+                let remaining = self.heap.fuel.left;
+                let limit = self.heap.fuel.exhaust();
+                #[cfg(feature = "profile")]
+                if self.unmetered_depth == 0 && remaining > 0 {
+                    self.record_active_frame_fuel(remaining);
+                }
+                Err(LuaError::Limit(limit))
             }
             Err(crate::table::NextError::InvalidKey) if error_on_invalid => {
                 self.charge_fuel(luagee_core::fuel::ERROR_COST)?;

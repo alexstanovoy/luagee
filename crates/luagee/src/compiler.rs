@@ -476,6 +476,8 @@ impl Backend for BytecodeBackend<'_> {
             vararg,
             registers: registers as u8,
             pool_id: AtomicU32::new(u32::MAX),
+            #[cfg(feature = "profile")]
+            profile_id: AtomicU32::new(u32::MAX),
             chunk: self.chunk.clone(),
             source: self.source,
             line,
