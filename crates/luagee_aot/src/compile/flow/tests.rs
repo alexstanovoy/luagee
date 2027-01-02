@@ -1,5 +1,6 @@
 //! What is found does not depend on what the analysis does to take less time and memory.
 
+use std::cell::Cell;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,10 @@ use super::*;
 pub(super) struct Trial {
     /// The functions, over all passes, that nothing changed for since their last walk.
     pub repeated: usize,
+    /// How many times `find_known` followed an interned set of objects.
+    pub known_sets: usize,
+    /// How many times `unset::Search` followed an interned set of tables.
+    pub unset_sets: Cell<usize>,
 }
 
 /// The Rust made of a program, or why there is none.
@@ -553,4 +558,69 @@ fn a_program_is_compiled_with_no_more_files_than_there_is_room_for_whatever_a_fo
     assert_eq!(compiled_of(100, 100), 102);
     assert_eq!(compiled_of(100_000, 40), GUESSES + 2);
     assert_eq!(compiled_of(100, GUESSED_TEXT / 10), 10 + 2);
+}
+
+#[test]
+fn two_thousand_functions_sharing_tables_follow_each_set_once() {
+    const FUNCS: usize = 2000;
+    const TABLES: usize = 12;
+    let mut lua = String::from(
+        "local base = { seed = 1 }\n\
+         local mt = { __index = base }\n\
+         shared = {}\n\
+         local obj\n",
+    );
+    for t in 0..TABLES {
+        writeln!(lua, "local t{t} = setmetatable({{ id = {t} }}, mt)").expect("text");
+        writeln!(lua, "if shared.pick == {t} then obj = t{t} end").expect("text");
+    }
+    lua.push_str("obj = obj or t0\n");
+    for f in 0..FUNCS {
+        writeln!(
+            lua,
+            "shared[{idx}] = function(x) local h = x.hook if h then return x end return obj end",
+            idx = f + 1
+        )
+        .expect("text");
+    }
+    lua.push_str(
+        "local acc = 0\n\
+         for i = 1, 2000 do\n\
+           local r = shared[i](obj)\n\
+           if r and r.id then acc = acc + r.id end\n\
+         end\n\
+         for k, v in pairs(obj) do if type(k) == 'string' then acc = acc + 1 end end\n\
+         print(acc)\n",
+    );
+    let program = (Path::new(""), lua.as_bytes());
+    let (walks, known_sets, unset_sets, funcs) = analysed(
+        program,
+        true,
+        |_| {},
+        |flow| {
+            assert!(flow.failures.is_empty(), "{:?}", flow.failures);
+            (
+                flow.walks,
+                flow.trial.known_sets,
+                flow.trial.unset_sets.get(),
+                flow.infos.iter().filter(|info| info.reached).count(),
+            )
+        },
+    );
+    assert!(
+        funcs >= FUNCS,
+        "expected >= {FUNCS} reached functions, got {funcs}"
+    );
+    assert!(
+        walks < FUNCS * 10,
+        "walks={walks} too high for {funcs} functions (known_sets={known_sets}, unset_sets={unset_sets})"
+    );
+    assert!(
+        known_sets < 600,
+        "find_known followed {known_sets} sets for {funcs} functions (walks={walks}, unset_sets={unset_sets})"
+    );
+    assert!(
+        unset_sets < 100,
+        "unset::Search followed {unset_sets} sets for {funcs} functions (walks={walks}, known_sets={known_sets})"
+    );
 }

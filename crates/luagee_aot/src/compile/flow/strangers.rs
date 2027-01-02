@@ -752,17 +752,41 @@ impl Flow<'_> {
             return false;
         };
         let mut known = strangers.known.clone();
-        let mut next: Vec<Obj> = strangers.handed.iter().flat_map(Set::iter).collect();
+        let mut next: Vec<Obj> = strangers
+            .handed
+            .iter()
+            .flat_map(|set| set.iter().take_while(|o| *o < BUILTIN))
+            .collect();
         next.extend((GLOBALS..lib::TABLES).map(|c| c as Obj));
         let none = &self.classes[0];
         let mut resumes = false;
+        // Most places hold one of a few large sets: follow each interned set once.
+        let mut sets: HashSet<u32> = HashSet::default();
+        let mut met: HashSet<Obj> = HashSet::default();
+        let wrap = builtin("", "wrap");
+        #[cfg(test)]
+        let mut followed = 0usize;
+        let mut follow = |ty: &Ty, next: &mut Vec<Obj>, met: &HashSet<Obj>, resumes: &mut bool| {
+            *resumes |= ty.own_thread;
+            if let Some(set) = &ty.objs
+                && sets.insert(set.id())
+            {
+                #[cfg(test)]
+                {
+                    followed += 1;
+                }
+                *resumes |= set.contains(wrap);
+                next.extend(
+                    set.iter()
+                        .take_while(|o| *o < BUILTIN)
+                        .filter(|o| !met.contains(o)),
+                );
+            }
+        };
         for loc in [self.thrown, self.into, self.out, none.meta, none.other] {
-            let ty = &self.locs[loc].ty;
-            resumes |= may_be_own_coroutine(ty);
-            next.extend(ty.each_object());
+            follow(&self.locs[loc].ty, &mut next, &met, &mut resumes);
         }
         next.extend(known.iter());
-        let mut met: BTreeSet<Obj> = BTreeSet::new();
         while let Some(o) = next.pop() {
             let o = match o {
                 BUILTIN.. => continue,
@@ -771,14 +795,18 @@ impl Flow<'_> {
             };
             if met.insert(o) {
                 for loc in self.leading_from(o) {
-                    let ty = &self.locs[loc].ty;
-                    resumes |= may_be_own_coroutine(ty);
-                    next.extend(ty.each_object());
+                    follow(&self.locs[loc].ty, &mut next, &met, &mut resumes);
                 }
             }
         }
-        met.retain(|o| *o >= FUNCTION || !self.is_strange(*o as ClassId));
-        known.append(&mut met);
+        #[cfg(test)]
+        {
+            self.trial.known_sets += followed;
+        }
+        known.extend(
+            met.into_iter()
+                .filter(|o| *o >= FUNCTION || !self.is_strange(*o as ClassId)),
+        );
         let Some(strangers) = &mut self.strangers else {
             return false;
         };

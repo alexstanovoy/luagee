@@ -10,8 +10,11 @@
 //! An operation that may find anything at all, since one of the tables may be anybody's, has nothing of the kind to lose.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use super::super::hir::{Block, Expr, FuncId, Kind, Name, Part, Stat, VarId};
+use super::super::map::{HashMap, HashSet};
+use super::super::set::Set;
 use super::super::ty::{BUILTIN, FUNCTION, NIL, NUM, Obj, STR, Ty};
 use super::strangers::Varying;
 use super::{ClassId, Flow, LocId};
@@ -56,6 +59,11 @@ struct Search<'a, 'f> {
     /// The places without a value that operations ask which find something elsewhere, or may find anything.
     relied_on: BTreeSet<LocId>,
     indifferent: BTreeSet<LocId>,
+    /// What [`Search::searched`] found, by the number of the set and whether the value may be a string.
+    searched: HashMap<(u32, bool), Rc<[ClassId]>>,
+    /// Interned sets already inspected by [`Search::looked_through`] and [`Search::listing`].
+    looked: HashSet<u32>,
+    listed: HashSet<u32>,
     /// The function whose code is looked at.
     f: FuncId,
 }
@@ -70,6 +78,9 @@ impl Flow<'_> {
             found,
             relied_on: BTreeSet::new(),
             indifferent: BTreeSet::new(),
+            searched: HashMap::default(),
+            looked: HashSet::default(),
+            listed: HashSet::default(),
             f: self.main,
         };
         for (f, func) in self.hir.funcs.iter().enumerate() {
@@ -207,22 +218,65 @@ impl Search<'_, '_> {
             _ if self.flow.holds_anything(given) => Finds::Anything,
             _ => Finds::Something,
         };
+        for &c in &*self.searched(object) {
+            self.asked_of(c, key, finds);
+        }
+    }
+
+    /// The tables among some values and what their metatables lead to, in the order they are asked. Most operations ask
+    /// one of a few large sets, so each interned set is followed once.
+    fn searched(&mut self, object: &Ty) -> Rc<[ClassId]> {
+        let asked = (object.objs.as_ref().map_or(0, Set::id), object.has(STR));
+        if let Some(tables) = self.searched.get(&asked) {
+            return tables.clone();
+        }
+        #[cfg(test)]
+        if object.objs.is_some() {
+            self.flow
+                .trial
+                .unset_sets
+                .set(self.flow.trial.unset_sets.get() + 1);
+        }
         let mut tables = self.tables(object);
+        let mut met: HashSet<ClassId> = tables.iter().copied().collect();
+        let mut seen_metas: HashSet<u32> = HashSet::default();
+        let mut seen_index: HashSet<(u32, bool)> = HashSet::default();
         let mut at = 0;
         while let Some(&c) = tables.get(at) {
             at += 1;
-            self.asked_of(c, key, finds);
-            for meta in self
-                .flow
-                .classes_of(&self.flow.locs[self.flow.classes[c].meta].ty)
-            {
+            let meta_ty = &self.flow.locs[self.flow.classes[c].meta].ty;
+            let Some(meta_set) = &meta_ty.objs else {
+                continue;
+            };
+            if !seen_metas.insert(meta_set.id()) {
+                continue;
+            }
+            #[cfg(test)]
+            self.flow
+                .trial
+                .unset_sets
+                .set(self.flow.trial.unset_sets.get() + 1);
+            for meta in self.flow.classes_of(meta_ty) {
                 if let Some(index) = self.flow.find_field(meta, b"__index") {
-                    let mut next = self.tables(&self.flow.locs[index].ty);
-                    next.retain(|c| !tables.contains(c));
-                    tables.append(&mut next);
+                    let index_ty = &self.flow.locs[index].ty;
+                    let key = (index_ty.objs.as_ref().map_or(0, Set::id), index_ty.has(STR));
+                    if key != (0, false) && seen_index.insert(key) {
+                        #[cfg(test)]
+                        if index_ty.objs.is_some() {
+                            self.flow
+                                .trial
+                                .unset_sets
+                                .set(self.flow.trial.unset_sets.get() + 1);
+                        }
+                        let next = self.tables(index_ty);
+                        tables.extend(next.into_iter().filter(|c| met.insert(*c)));
+                    }
                 }
             }
         }
+        let tables: Rc<[ClassId]> = tables.into();
+        self.searched.insert(asked, tables.clone());
+        tables
     }
 
     fn asked_of(&mut self, c: ClassId, key: &Ty, finds: Finds) {
@@ -270,11 +324,19 @@ impl Search<'_, '_> {
     /// The tables that a loop goes through, or a function of the library: there may be something in them if there is
     /// nothing in any.
     fn looked_through(&mut self, tables: &Ty) {
+        let Some(set) = &tables.objs else {
+            return;
+        };
+        if !self.looked.insert(set.id()) {
+            return;
+        }
         let flow = self.flow;
         let places = |c: &ClassId| {
             let class = &flow.classes[*c];
             [class.elem, class.other, class.all]
         };
+        #[cfg(test)]
+        flow.trial.unset_sets.set(flow.trial.unset_sets.get() + 1);
         let tables = flow.classes_of(tables);
         let mut all = tables.iter().flat_map(places);
         if all.all(|loc| is_nothing(&flow.locs[loc].ty)) {
@@ -295,6 +357,14 @@ impl Search<'_, '_> {
         };
         let state = state.unwrap_or_default();
         self.looked_through(&state);
+        let Some(set) = &state.objs else {
+            return;
+        };
+        if !self.listed.insert(set.id()) {
+            return;
+        }
+        #[cfg(test)]
+        flow.trial.unset_sets.set(flow.trial.unset_sets.get() + 1);
         for c in flow.classes_of(&state) {
             let class = &flow.classes[c];
             let mut fields = class.fields.iter().map(|(_, loc)| &flow.locs[*loc].ty);
