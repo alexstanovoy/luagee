@@ -5269,3 +5269,544 @@ fn hosted_open_adoption_bounds_prevent_stack_overflow_and_unpaid_refusal_work() 
         "host adoption bounds test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+const SELECTIVE_EVAL_SCRIPT: &str = r#"
+local base_proto = { inherited = 17, deep = 29 }
+function base_proto:scale(v)
+    return v * self.factor + self.inherited
+end
+
+local deep_proto = setmetatable({ mid = 13 }, { __index = base_proto })
+
+-- Hot-compiled helper calling cold functions and host callbacks.
+function HotEntry(x)
+    local a = ColdFields(x)
+    local b = ColdArithmeticAndCompare(x)
+    local c = ColdRecursionAndTail(x)
+    local d = ColdCoroutines(x)
+    return a + b + c + d
+end
+
+-- Cold-evaluated: field-slot hints across monomorphic, polymorphic, slotted, __index table,
+-- __index function, numeric/nil/NaN keys, tombstones, and observed missing reads.
+function ColdFields(seed)
+    local acc = 0
+    local objs = {
+        setmetatable({ factor = 2, extra = 1 }, { __index = base_proto }),
+        setmetatable({ extra = 3, factor = 4 }, { __index = base_proto }),
+        setmetatable({ z = 9, factor = 5, inherited = 23 }, { __index = deep_proto }),
+    }
+    for i = 1, 6 do
+        local obj = objs[((i + seed) % 3) + 1]
+        acc = acc + obj.factor + obj.inherited + obj:scale(i)
+        if obj.deep then
+            acc = acc + obj.deep
+        end
+        if obj.missing_field then
+            acc = acc + 1000
+        end
+    end
+    -- Tombstone + re-insertion on the same key must not be fooled by a stale slot hint.
+    local dyn = { alpha = 10, beta = 20 }
+    acc = acc + dyn.alpha + dyn.beta
+    dyn.alpha = nil
+    if dyn.alpha ~= nil then
+        acc = acc + 10000
+    end
+    dyn.gamma = 30
+    dyn.alpha = 40
+    acc = acc + dyn.alpha + dyn.gamma
+    -- Function __index metamethod & numeric / nil / NaN keys.
+    local fn_meta = setmetatable({ [1] = 11, [2] = 22 }, {
+        __index = function(_, k)
+            if k == "synth" then return 99 end
+            return nil
+        end,
+    })
+    acc = acc + fn_meta[1] + fn_meta[2] + fn_meta.synth
+    local nan = 0 / 0
+    if fn_meta[nil] ~= nil or fn_meta[nan] ~= nil then
+        acc = acc + 100000
+    end
+    -- Observed missing reads on Watched table: direct miss, __index table hit, __index table miss.
+    if Watched.hit then acc = acc + Watched.hit end
+    if Watched.miss_direct then acc = acc + 1 end
+    if Watched.from_proto then acc = acc + Watched.from_proto end
+    if Watched.miss_proto then acc = acc + 1 end
+    return acc
+end
+
+-- Cold-evaluated: direct numeric/nil fast paths and metamethod fallbacks for arithmetic & comparisons.
+function ColdArithmeticAndCompare(seed)
+    local a, b = seed + 3.5, 2.0
+    local acc = (a + b) - (a * b) + (a / b) + (a % b) + (b ^ 3)
+    local nan = 0 / 0
+    local flags = 0
+    if a == a then flags = flags + 1 end
+    if nan == nan then flags = flags + 100 end
+    if -0.0 == 0.0 then flags = flags + 2 end
+    if nil == nil then flags = flags + 4 end
+    if a == nil or nil == a then flags = flags + 200 end
+    if "hi" == "hi" then flags = flags + 8 end
+    if b < a and b <= a and a > b and a >= b then flags = flags + 16 end
+    if nan < a or nan <= a or a < nan or a <= nan then flags = flags + 400 end
+    if "abc" < "abd" and "abc" <= "abc" then flags = flags + 32 end
+    local mt = {
+        __add = function(x, y) return x.v + y.v + 1 end,
+        __eq = function(x, y) return x.v == y.v end,
+        __lt = function(x, y) return x.v < y.v end,
+        __le = function(x, y) return x.v <= y.v end,
+    }
+    local u1 = setmetatable({ v = 5 }, mt)
+    local u2 = setmetatable({ v = 5 }, mt)
+    local u3 = setmetatable({ v = 8 }, mt)
+    acc = acc + (u1 + u3)
+    if u1 == u2 then flags = flags + 64 end
+    if u1 < u3 and u1 <= u2 and u2 <= u3 then flags = flags + 128 end
+    return math.floor(acc) + flags
+end
+
+-- Cold-evaluated: recursion, mutual tail calls between cold & hot functions, and error recovery.
+function HotTailTarget(n, acc)
+    if n <= 0 then
+        return acc
+    end
+    return ColdTailStep(n - 1, acc + n)
+end
+
+function ColdTailStep(n, acc)
+    if n <= 0 then
+        return acc
+    end
+    return HotTailTarget(n - 1, acc + n * 2)
+end
+
+function ColdRecursionAndTail(seed)
+    local function rec(k)
+        if k <= 0 then return 1 end
+        return rec(k - 1) + k
+    end
+    local ok, err = pcall(function()
+        error("cold_boom_" .. tostring(seed))
+    end)
+    local bonus = (not ok and string.find(err, "cold_boom_", 1, true)) and 7 or 0
+    return rec(12) + ColdTailStep(10, seed) + bonus
+end
+
+-- Cold-evaluated: coroutine yield/resume across cold own units and host callback calls.
+function ColdCoroutines(seed)
+    local co = coroutine.create(function(start)
+        local x = HotBump(start)
+        local y = coroutine.yield(x + 1)
+        return HotBump(y) + x
+    end)
+    local ok1, v1 = coroutine.resume(co, seed)
+    local ok2, v2 = coroutine.resume(co, v1 + 5)
+    assert(ok1 and ok2)
+    return v2
+end
+
+function HotBump(n)
+    return HostAdd(n, 3)
+end
+
+function ColdPanicCaller(x)
+    return HostFlaky(x)
+end
+"#;
+
+const SELECTIVE_EVAL_RUNNER: &str = r##"
+#![forbid(unsafe_code)]
+
+mod selective_prog;
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+const SCRIPT: &str = include_str!("scripts/selective.lua");
+const HASH: [u64; 2] = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
+
+#[derive(Debug, PartialEq)]
+struct Snapshot {
+    results: Vec<f64>,
+    fuels: Vec<u64>,
+    misses: Vec<Vec<u8>>,
+    replaced_res: f64,
+    replaced_after: f64,
+}
+
+macro_rules! run_selective_suite {
+    ($engine:path, $make_lua:expr, $stress:expr) => {{
+        use $engine as engine;
+
+        let mut lua = ($make_lua)();
+        lua.set_gc_stress($stress);
+
+        let host_add = lua
+            .function(
+                "HostAdd",
+                Arc::new(|vm, args| {
+                    let a = vm.check_number(args, 0)?;
+                    let b = vm.check_number(args, 1)?;
+                    vm.results(&[engine::Value::Number(a + b)])
+                }),
+            )
+            .expect("HostAdd");
+        lua.set_global("HostAdd", host_add).expect("set HostAdd");
+
+        let host_flaky = lua
+            .function(
+                "HostFlaky",
+                Arc::new(|vm, args| {
+                    let x = vm.check_number(args, 0)?;
+                    vm.results(&[engine::Value::Number(x + 1.0)])
+                }),
+            )
+            .expect("HostFlaky");
+        lua.set_global("HostFlaky", host_flaky)
+            .expect("set HostFlaky");
+
+        // Watched table with a prototype for observed missing reads.
+        let misses: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let watched = {
+            let vm = &mut lua.vm();
+            let watched = vm.new_table().expect("watched");
+            let proto = vm.new_table().expect("proto");
+            let meta = vm.new_table().expect("meta");
+            vm.raw_set_field(watched, b"hit", engine::Value::Number(5.0))
+                .expect("hit");
+            vm.raw_set_field(proto, b"from_proto", engine::Value::Number(7.0))
+                .expect("from_proto");
+            vm.raw_set_field(meta, b"__index", engine::Value::Table(proto))
+                .expect("__index");
+            vm.set_metatable(watched, Some(meta)).expect("setmeta");
+            vm.pin(engine::Value::Table(watched)).expect("pin watched");
+            watched
+        };
+        lua.set_global("Watched", engine::Value::Table(watched))
+            .expect("set Watched");
+        let obs_misses = Arc::clone(&misses);
+        lua.vm()
+            .observe_missing_reads(
+                &[watched],
+                Some(Arc::new(move |_, key| {
+                    obs_misses.lock().expect("misses").push(key.to_vec());
+                })),
+            )
+            .expect("observe");
+
+        let chunk = lua.load("selective", SCRIPT.as_bytes()).expect("load");
+        lua.begin_tick();
+        lua.call(chunk, &[]).expect("init");
+
+        let entry = lua.global("HotEntry").expect("HotEntry");
+        let mut results = Vec::new();
+        let mut fuels = Vec::new();
+        for seed in 1..=4 {
+            lua.begin_tick();
+            let before = lua.tick_fuel_left();
+            let out = lua
+                .call(entry, &[engine::Value::Number(f64::from(seed))])
+                .expect("HotEntry");
+            fuels.push(before - lua.tick_fuel_left());
+            let engine::Value::Number(v) = out[0] else {
+                panic!("number expected");
+            };
+            results.push(v);
+        }
+
+        // Self-replacing host function called from both hot compiled code and cold evaluated code.
+        let collect = lua.global("collectgarbage").expect("collectgarbage");
+        lua.pin(collect).expect("pin collect");
+        let sentinel = Arc::new(());
+        let keep = Arc::clone(&sentinel);
+        let replacing_add = lua
+            .function(
+                "HostAdd",
+                Arc::new(move |vm, args| {
+                    let _ = &keep;
+                    let a = vm.check_number(args, 0)?;
+                    let b = vm.check_number(args, 1)?;
+                    let globals = vm.globals();
+                    vm.raw_set_field(globals, b"HostAdd", engine::Value::Nil)?;
+                    let mode = vm.new_string(b"collect")?;
+                    vm.call(collect, &[mode])?;
+                    let replacement = vm.new_function(
+                        "HostAdd2",
+                        Arc::new(|vm, args| {
+                            let a = vm.check_number(args, 0)?;
+                            let b = vm.check_number(args, 1)?;
+                            vm.results(&[engine::Value::Number(a + b + 100.0)])
+                        }),
+                    )?;
+                    vm.raw_set_field(globals, b"HostAdd", replacement)?;
+                    let out = vm.call(
+                        replacement,
+                        &[engine::Value::Number(a), engine::Value::Number(b)],
+                    )?;
+                    vm.results(&out)
+                }),
+            )
+            .expect("replacing HostAdd");
+        lua.set_global("HostAdd", replacing_add)
+            .expect("set replacing HostAdd");
+        let hot_bump = lua.global("HotBump").expect("HotBump");
+        lua.begin_tick();
+        let engine::Value::Number(replaced_res) =
+            lua.call(hot_bump, &[engine::Value::Number(4.0)]).expect("bump1")[0]
+        else {
+            panic!("number expected");
+        };
+        lua.collect().expect("collect");
+        assert_eq!(Arc::strong_count(&sentinel), 1, "old HostAdd dropped");
+        lua.begin_tick();
+        let engine::Value::Number(replaced_after) =
+            lua.call(hot_bump, &[engine::Value::Number(4.0)]).expect("bump2")[0]
+        else {
+            panic!("number expected");
+        };
+
+        let misses = misses.lock().expect("misses").clone();
+        Snapshot {
+            results,
+            fuels,
+            misses,
+            replaced_res,
+            replaced_after,
+        }
+    }};
+}
+
+fn main() {
+    let i_limits = luagee::Limits::DEFAULT
+        .with_call_depth(200)
+        .with_fuel_per_call(5_000_000)
+        .with_fuel_per_tick(20_000_000);
+    let a_limits = luagee_aot_rt::host::Limits::DEFAULT
+        .with_call_depth(200)
+        .with_fuel_per_call(5_000_000)
+        .with_fuel_per_tick(20_000_000);
+
+    let baseline = run_selective_suite!(
+        luagee,
+        || {
+            luagee::Lua::new(
+                i_limits,
+                luagee::Keys {
+                    hash: HASH,
+                    random: 0,
+                },
+            )
+            .expect("interp")
+        },
+        luagee::GcStress::Off
+    );
+    assert_eq!(baseline.replaced_res, 107.0);
+    assert_eq!(baseline.replaced_after, 107.0);
+    assert_eq!(
+        baseline.misses.len(),
+        8,
+        "2 misses per seed across 4 seeds"
+    );
+
+    let stack = luagee_aot_rt::host::stack_size(&a_limits);
+    for (i_stress, a_stress) in [
+        (luagee::GcStress::Off, luagee_aot_rt::host::GcStress::Off),
+        (
+            luagee::GcStress::Incremental,
+            luagee_aot_rt::host::GcStress::Incremental,
+        ),
+        (luagee::GcStress::Full, luagee_aot_rt::host::GcStress::Full),
+    ] {
+        let interp_snap = run_selective_suite!(
+            luagee,
+            || {
+                luagee::Lua::new(
+                    i_limits,
+                    luagee::Keys {
+                        hash: HASH,
+                        random: 0,
+                    },
+                )
+                .expect("interp")
+            },
+            i_stress
+        );
+        assert_eq!(interp_snap.results, baseline.results, "interp results ({i_stress:?})");
+        assert_eq!(interp_snap.misses, baseline.misses, "interp misses ({i_stress:?})");
+        assert_eq!(
+            (interp_snap.replaced_res, interp_snap.replaced_after),
+            (baseline.replaced_res, baseline.replaced_after),
+            "interp replacement ({i_stress:?})"
+        );
+        if i_stress != luagee::GcStress::Full {
+            assert_eq!(interp_snap.fuels, baseline.fuels, "interp fuels ({i_stress:?})");
+        }
+
+        let aot_snap = std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                run_selective_suite!(
+                    luagee_aot_rt::host,
+                    || {
+                        luagee_aot_rt::host::Lua::open(
+                            &selective_prog::PROGRAM,
+                            a_limits,
+                            luagee_aot_rt::host::Keys {
+                                hash: HASH,
+                                random: 0,
+                            },
+                        )
+                    },
+                    a_stress
+                )
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+        assert_eq!(
+            aot_snap, baseline,
+            "selective AOT diverged from interpreter under {a_stress:?}"
+        );
+    }
+
+    // AOT-only: verify cold own-unit lending self-heals after a caught host panic.
+    let panic_ok = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let mut lua = luagee_aot_rt::host::Lua::open(
+                &selective_prog::PROGRAM,
+                a_limits,
+                luagee_aot_rt::host::Keys {
+                    hash: HASH,
+                    random: 0,
+                },
+            );
+            let should_panic = Arc::new(AtomicBool::new(true));
+            let flag = Arc::clone(&should_panic);
+            let flaky = lua
+                .function(
+                    "HostFlaky",
+                    Arc::new(move |vm, args| {
+                        let x = vm.check_number(args, 0)?;
+                        assert!(!flag.swap(false, Ordering::Relaxed), "cold panic");
+                        vm.results(&[luagee_aot_rt::host::Value::Number(x + 2.0)])
+                    }),
+                )
+                .expect("flaky");
+            lua.set_global("HostFlaky", flaky).expect("set flaky");
+            let chunk = lua.load("selective", SCRIPT.as_bytes()).expect("load");
+            lua.begin_tick();
+            lua.call(chunk, &[]).expect("init");
+            let caller = lua.global("ColdPanicCaller").expect("ColdPanicCaller");
+            assert!(catch_unwind(AssertUnwindSafe(|| {
+                let _ = lua.call(caller, &[luagee_aot_rt::host::Value::Number(10.0)]);
+            }))
+            .is_err());
+            lua.begin_tick();
+            let res = lua
+                .call(caller, &[luagee_aot_rt::host::Value::Number(10.0)])
+                .expect("recovered");
+            assert_eq!(res, vec![luagee_aot_rt::host::Value::Number(12.0)]);
+            true
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+    assert!(panic_ok);
+    println!("SELECTIVE_EVAL_OK");
+}
+"##;
+
+#[test]
+fn hosted_selective_hot_evaluator_field_cache_lending_and_fuel_parity() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("aot")
+        .join("host_selective_eval");
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(folder.join("src/scripts")).expect("create selective_eval dir");
+    for (file, content) in [
+        ("src/scripts/selective.lua", SELECTIVE_EVAL_SCRIPT),
+        ("src/main.rs", SELECTIVE_EVAL_RUNNER),
+    ] {
+        let path = folder.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+            std::fs::write(&path, content).expect("write test source");
+        }
+    }
+
+    // Compile only the `Hot*` functions ahead of time; all `Cold*` functions run in the evaluator.
+    let hot_lines: std::collections::BTreeSet<(String, u32)> = SELECTIVE_EVAL_SCRIPT
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.trim_start().starts_with("function Hot"))
+        .map(|(idx, _)| ("@selective".to_owned(), (idx + 1) as u32))
+        .collect();
+    assert_eq!(hot_lines.len(), 3, "expected 3 Hot* functions");
+
+    let host = Host {
+        loads_more: true,
+        gives: [
+            ("HostAdd", Given::Function),
+            ("HostFlaky", Given::Function),
+            ("Watched", Given::Anything),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect(),
+        takes: vec![
+            "HotEntry".to_owned(),
+            "HotBump".to_owned(),
+            "ColdPanicCaller".to_owned(),
+        ],
+        ..Host::default()
+    };
+    let entries = [Entry {
+        source: Source {
+            name: b"@selective".to_vec(),
+            text: SELECTIVE_EVAL_SCRIPT.as_bytes().to_vec(),
+        },
+        own_globals: false,
+    }];
+    let options = Options {
+        fuel: true,
+        open: true,
+        hot: Some(hot_lines),
+        ..Options::default()
+    };
+    let compiled = compile_hosted(&host, None, &entries, &mut Folders::default(), &options)
+        .unwrap_or_else(|e| panic!("selective eval program failed to compile: {e:#?}"));
+    let prog_path = folder.join("src/selective_prog.rs");
+    if std::fs::read_to_string(&prog_path).ok().as_deref() != Some(compiled.text.as_str()) {
+        std::fs::write(&prog_path, &compiled.text).expect("write selective_prog");
+    }
+    let manifest = format!(
+        "[package]\nname = \"host-selective-eval\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         luagee = {{ path = {:?}, default-features = false }}\n\
+         luagee_aot_rt = {{ path = {:?}, default-features = false, features = [\"open\", \"fuel\", \"send\"] }}\n\n\
+         [profile.dev]\nopt-level = 1\ndebug = false\n",
+        own.join("../luagee"),
+        own.join("../luagee_aot_rt")
+    );
+    let manifest_path = folder.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        std::fs::write(&manifest_path, manifest).expect("write manifest");
+    }
+
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["run", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(folder.with_file_name("target_host_selective_eval"))
+        .output()
+        .expect("run selective eval binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("SELECTIVE_EVAL_OK"),
+        "selective eval test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

@@ -3730,4 +3730,544 @@ mod after_a_panic {
             assert_eq!(world.lua.call(twice, &[text]), Ok(vec![Value::Number(42.0)]));
         });
     }
+
+    /// A lent host function that panics mid-call must be returned cleanly by its drop guard, and one that
+    /// replaces itself, collects, installs a replacement in the freed slot, and then panics must leave the
+    /// replacement intact and drop its own closure.
+    #[test]
+    fn a_host_function_that_panics_returns_its_slot_or_preserves_its_replacement() {
+        for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+            with(|world| {
+                world.lua.set_gc_stress(stress);
+
+                // 1. Direct panic without replacement: the same host function must stay callable afterward.
+                let should_panic = Arc::new(AtomicBool::new(true));
+                let flag = should_panic.clone();
+                let flaky: HostFunction = Arc::new(move |vm, args| {
+                    let x = vm.check_number(args, 0)?;
+                    assert!(!flag.swap(false, Ordering::Relaxed), "intentional host panic");
+                    vm.results(&[Value::Number(x + 1.0)])
+                });
+                let flaky = world.lua.function("flaky", flaky).expect("a function");
+                world.lua.pin(flaky).expect("pinned");
+                assert!(unwinds(|| world.lua.call(flaky, &[Value::Number(9.0)])));
+                assert_eq!(
+                    world.lua.call(flaky, &[Value::Number(9.0)]),
+                    Ok(vec![Value::Number(10.0)])
+                );
+
+                // 2. Self-replacing host function: clears global & table ref, collects, installs a new host
+                //    function (reusing the slot), calls it, and then panics.
+                let holder = world.lua.vm().new_table().expect("holder");
+                world.lua.pin(Value::Table(holder)).expect("pin holder");
+                let collect = world.lua.global("collectgarbage").expect("collectgarbage");
+                world.lua.pin(collect).expect("pin collectgarbage");
+                let sentinel = Arc::new(());
+                let keep = sentinel.clone();
+                let replacer: HostFunction = Arc::new(move |vm, _| {
+                    let _ = &keep;
+                    let globals = vm.globals();
+                    vm.raw_set_field(globals, b"Mode", Value::Nil)?;
+                    vm.raw_set_field(holder, b"cb", Value::Nil)?;
+                    let mode = vm.new_string(b"collect")?;
+                    vm.call(collect, &[mode])?;
+                    let replacement: HostFunction = Arc::new(|vm, args| {
+                        let n = vm.check_number(args, 0)?;
+                        vm.results(&[Value::Number(n * 10.0 + 3.0)])
+                    });
+                    let next = vm.new_function("replacement", replacement)?;
+                    vm.raw_set_field(globals, b"Mode", next)?;
+                    vm.raw_set_field(holder, b"cb", next)?;
+                    let check = vm.call(next, &[Value::Number(4.0)])?;
+                    assert_eq!(check, vec![Value::Number(43.0)]);
+                    panic!("panic after self-replacement");
+                });
+                let replacer = world.lua.function("replacer", replacer).expect("replacer");
+                world.lua.set_global("Mode", replacer).expect("set Mode");
+                world.lua.vm().raw_set_field(holder, b"cb", replacer).expect("set holder.cb");
+                assert_eq!(Arc::strong_count(&sentinel), 2);
+                assert!(unwinds(|| world.lua.call(replacer, &[])));
+                // Ensure any residual stack reference is gone and verify the old closure is collected.
+                world.lua.collect().expect("collect after panic");
+                assert_eq!(Arc::strong_count(&sentinel), 1, "old replacer dropped ({stress:?})");
+                let replacement = world.lua.global("Mode").expect("replacement Mode");
+                assert_eq!(
+                    world.lua.call(replacement, &[Value::Number(7.0)]),
+                    Ok(vec![Value::Number(73.0)])
+                );
+            });
+        }
+    }
+
+    /// A dynamically loaded unit whose call unwinds via a caught host panic must remain cleanly callable.
+    #[cfg(feature = "open")]
+    #[test]
+    fn a_loaded_unit_recovers_after_a_caught_host_panic() {
+        for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+            with(|world| {
+                world.lua.set_gc_stress(stress);
+                let src = b"
+                    local function inner(flag, x)
+                        if flag then Fail() end
+                        return x + 5
+                    end
+                    return function(flag, x)
+                        return inner(flag, x)
+                    end
+                ";
+                let chunk = world.lua.load("panic_unit", src).expect("load");
+                let func = world.lua.call(chunk, &[]).expect("init")[0];
+                world.lua.pin(func).expect("pin");
+                assert!(unwinds(|| world.lua.call(func, &[Value::Boolean(true), Value::Number(1.0)])));
+                assert_eq!(
+                    world.lua.call(func, &[Value::Boolean(false), Value::Number(37.0)]),
+                    Ok(vec![Value::Number(42.0)])
+                );
+            });
+        }
+    }
+}
+
+/// Self-replacing host functions: unregistering global and table entries, collecting garbage,
+/// and reusing the freed host-function slot mid-call (both directly and recursively).
+#[test]
+fn a_host_function_that_replaces_itself_and_collects_mid_call_runs_cleanly() {
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        with(|world| {
+            world.lua.set_gc_stress(stress);
+            let holder = world.lua.vm().new_table().expect("holder");
+            world.lua.pin(Value::Table(holder)).expect("pin holder");
+            let collect = world.lua.global("collectgarbage").expect("collectgarbage");
+            world.lua.pin(collect).expect("pin collectgarbage");
+
+            // 1. Direct self-replacement + GC + slot reuse + immediate call to replacement.
+            let sentinel = Arc::new(());
+            let keep = sentinel.clone();
+            let direct: HostFunction = Arc::new(move |vm, args| {
+                let _ = &keep;
+                let n = vm.check_number(args, 0)?;
+                let globals = vm.globals();
+                vm.raw_set_field(globals, b"Mode", Value::Nil)?;
+                vm.raw_set_field(holder, b"cb", Value::Nil)?;
+                let mode = vm.new_string(b"collect")?;
+                vm.call(collect, &[mode])?;
+                let replacement: HostFunction = Arc::new(|vm, args| {
+                    let v = vm.check_number(args, 0)?;
+                    vm.results(&[Value::Number(v + 100.0)])
+                });
+                let next = vm.new_function("replacement", replacement)?;
+                vm.raw_set_field(globals, b"Mode", next)?;
+                vm.raw_set_field(holder, b"cb", next)?;
+                let inner = vm.call(next, &[Value::Number(n)])?;
+                let Value::Number(inner_n) = inner[0] else {
+                    panic!("number expected");
+                };
+                vm.results(&[Value::Number(inner_n + 1.0)])
+            });
+            let direct_val = world.lua.function("direct", direct).expect("direct");
+            world.lua.set_global("Mode", direct_val).expect("set Mode");
+            world.lua.vm().raw_set_field(holder, b"cb", direct_val).expect("set holder.cb");
+            assert_eq!(Arc::strong_count(&sentinel), 2);
+            assert_eq!(
+                world.lua.call(direct_val, &[Value::Number(5.0)]),
+                Ok(vec![Value::Number(106.0)])
+            );
+            world.lua.collect().expect("collect");
+            assert_eq!(Arc::strong_count(&sentinel), 1, "direct old closure dropped ({stress:?})");
+            let installed = world.lua.global("Mode").expect("Mode");
+            assert_eq!(
+                world.lua.call(installed, &[Value::Number(7.0)]),
+                Ok(vec![Value::Number(107.0)])
+            );
+
+            // 2. Recursive self-replacement (depth 3 -> 2 -> 1 -> 0): at depth 0 drops all refs,
+            //    collects, installs and calls replacement, then unwinds every recursive level.
+            let rec_sentinel = Arc::new(());
+            let rec_keep = rec_sentinel.clone();
+            let rec: HostFunction = Arc::new(move |vm, args| {
+                let _ = &rec_keep;
+                let depth = vm.check_integer(args, 0)?;
+                let globals = vm.globals();
+                if depth > 0 {
+                    let me = vm.raw_get_field(globals, b"Mode")?;
+                    let sub = vm.call(me, &[Value::Number((depth - 1) as f64)])?;
+                    let Value::Number(v) = sub[0] else {
+                        panic!("number expected");
+                    };
+                    // On unwind, Mode must already point to the replacement!
+                    let now = vm.raw_get_field(globals, b"Mode")?;
+                    let probe = vm.call(now, &[Value::Number(depth as f64)])?;
+                    let Value::Number(p) = probe[0] else {
+                        panic!("number expected");
+                    };
+                    return vm.results(&[Value::Number(v + p)]);
+                }
+                vm.raw_set_field(globals, b"Mode", Value::Nil)?;
+                vm.raw_set_field(holder, b"cb", Value::Nil)?;
+                let mode = vm.new_string(b"collect")?;
+                vm.call(collect, &[mode])?;
+                let replacement: HostFunction = Arc::new(|vm, args| {
+                    let v = vm.check_number(args, 0)?;
+                    vm.results(&[Value::Number(v * 10.0)])
+                });
+                let next = vm.new_function("rec_replacement", replacement)?;
+                vm.raw_set_field(globals, b"Mode", next)?;
+                vm.raw_set_field(holder, b"cb", next)?;
+                vm.call(next, &[Value::Number(2.0)]).and_then(|r| vm.results(&r))
+            });
+            let rec_val = world.lua.function("rec", rec).expect("rec");
+            world.lua.set_global("Mode", rec_val).expect("set Mode");
+            world.lua.vm().raw_set_field(holder, b"cb", rec_val).expect("set holder.cb");
+            assert_eq!(Arc::strong_count(&rec_sentinel), 2);
+            // depth 0 -> 20; depth 1 -> 20 + 10 = 30; depth 2 -> 30 + 20 = 50; depth 3 -> 50 + 30 = 80.
+            assert_eq!(
+                world.lua.call(rec_val, &[Value::Number(3.0)]),
+                Ok(vec![Value::Number(80.0)])
+            );
+            world.lua.collect().expect("collect");
+            assert_eq!(
+                Arc::strong_count(&rec_sentinel),
+                1,
+                "recursive old closure dropped ({stress:?})"
+            );
+            let installed = world.lua.global("Mode").expect("Mode");
+            assert_eq!(
+                world.lua.call(installed, &[Value::Number(9.0)]),
+                Ok(vec![Value::Number(90.0)])
+            );
+        });
+    }
+}
+
+/// Self-replacing host functions invoked through Lua tail calls, errors (`pcall`), coroutines, and fuel exhaustion.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_self_replacing_host_function_handles_tail_calls_errors_coroutines_and_fuel() {
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        with(|world| {
+            world.lua.set_gc_stress(stress);
+            let collect = world.lua.global("collectgarbage").expect("collectgarbage");
+            world.lua.pin(collect).expect("pin collectgarbage");
+            let yield_fn = world
+                .exec(("get_yield", "return coroutine.yield"), &[])
+                .expect("yield")[0];
+            world.lua.pin(yield_fn).expect("pin yield");
+
+            // Helper: install a self-replacing host function in global `Mode` that optionally raises,
+            // attempts a yield across the C boundary, or exhausts fuel after collecting itself.
+            let install = |world: &mut World, action: &'static str| -> Arc<()> {
+                let sentinel = Arc::new(());
+                let keep = sentinel.clone();
+                let func: HostFunction = Arc::new(move |vm, args| {
+                    let _ = &keep;
+                    let arg = vm.opt_integer(args, 0, 0)?;
+                    let globals = vm.globals();
+                    vm.raw_set_field(globals, b"Mode", Value::Nil)?;
+                    // Drop any table slot passed as arg 2 (index 1) too.
+                    if let Value::Table(tbl) = vm.arg(args, 1) {
+                        vm.raw_set_field(tbl, b"fn", Value::Nil)?;
+                    }
+                    let mode = vm.new_string(b"collect")?;
+                    vm.call(collect, &[mode])?;
+                    let replacement: HostFunction = Arc::new(|vm, args| {
+                        let x = vm.opt_integer(args, 0, 0)?;
+                        vm.results(&[Value::Number((x + 50) as f64)])
+                    });
+                    let next = vm.new_function("after_replace", replacement)?;
+                    vm.raw_set_field(globals, b"Mode", next)?;
+                    match action {
+                        "ok" => {
+                            let res = vm.call(next, &[Value::Number(arg as f64)])?;
+                            vm.results(&res)
+                        }
+                        "error" => Err(vm.error("replaced then errored")),
+                        "yield" => {
+                            let res = vm.call(yield_fn, &[Value::Number(arg as f64)]);
+                            assert!(res.is_err(), "yield across host boundary must error");
+                            let out = vm.call(next, &[Value::Number(arg as f64)])?;
+                            vm.results(&out)
+                        }
+                        "fuel" => {
+                            loop {
+                                vm.charge_fuel(1 << 20)?;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+                let func = world.lua.function("self_replacer", func).expect("func");
+                world.lua.set_global("Mode", func).expect("set Mode");
+                sentinel
+            };
+
+            // 1. Tail call drops Lua's frame slot BEFORE the host function collects itself.
+            let s1 = install(world, "ok");
+            let out = world
+                .exec(
+                    (
+                        "tail_replace",
+                        "local t = { fn = Mode }
+                         local function go() return t.fn(7, t) end
+                         local a = go()
+                         local b = Mode(8)
+                         return a, b",
+                    ),
+                    &[],
+                )
+                .expect("tail_replace");
+            assert_eq!(out, vec![Value::Number(57.0), Value::Number(58.0)]);
+            world.lua.collect().expect("collect");
+            assert_eq!(Arc::strong_count(&s1), 1, "tail-called replacer dropped ({stress:?})");
+
+            // 2. Error raised after self-replacement + GC + slot reuse, caught by pcall.
+            let s2 = install(world, "error");
+            let out = world
+                .exec(
+                    (
+                        "err_replace",
+                        "local t = { fn = Mode }
+                         local function go() return t.fn(3, t) end
+                         local ok, msg = pcall(go)
+                         return ok, msg, Mode(4)",
+                    ),
+                    &[],
+                )
+                .expect("err_replace");
+            assert_eq!(out[0], Value::Boolean(false));
+            assert!(world.text(out[1]).contains("replaced then errored"));
+            assert_eq!(out[2], Value::Number(54.0));
+            world.lua.collect().expect("collect");
+            assert_eq!(Arc::strong_count(&s2), 1, "erroring replacer dropped ({stress:?})");
+
+            // 3. Coroutine yield before & after self-replacement + attempted yield inside host fn.
+            let s3 = install(world, "yield");
+            let out = world
+                .exec(
+                    (
+                        "coro_replace",
+                        "local t = { fn = Mode }
+                         local co = coroutine.create(function()
+                             coroutine.yield('before')
+                             local r = t.fn(9, t)
+                             coroutine.yield(r)
+                             return Mode(10)
+                         end)
+                         local ok1, v1 = coroutine.resume(co)
+                         local ok2, v2 = coroutine.resume(co)
+                         local ok3, v3 = coroutine.resume(co)
+                         return ok1, v1, ok2, v2, ok3, v3",
+                    ),
+                    &[],
+                )
+                .expect("coro_replace");
+            assert_eq!(out[0], Value::Boolean(true));
+            assert_eq!(world.text(out[1]), "before");
+            assert_eq!(out[2], Value::Boolean(true));
+            assert_eq!(out[3], Value::Number(59.0));
+            assert_eq!(out[4], Value::Boolean(true));
+            assert_eq!(out[5], Value::Number(60.0));
+            world.lua.collect().expect("collect");
+            assert_eq!(Arc::strong_count(&s3), 1, "coroutine replacer dropped ({stress:?})");
+
+            // 4. Fuel exhaustion mid-call after self-replacement + GC + slot reuse.
+            #[cfg(feature = "counts")]
+            {
+                let s4 = install(world, "fuel");
+                let err = world.exec(
+                    (
+                        "fuel_replace",
+                        "local t = { fn = Mode }
+                         local function go() return t.fn(1, t) end
+                         return go()",
+                    ),
+                    &[],
+                );
+                assert_eq!(err, Err(Error::Limit(Limit::FuelPerCall)));
+                world.lua.collect().expect("collect");
+                assert_eq!(Arc::strong_count(&s4), 1, "fuel-exhausted replacer dropped ({stress:?})");
+                let next = world.lua.global("Mode").expect("replacement Mode");
+                assert_eq!(
+                    world.lua.call(next, &[Value::Number(12.0)]),
+                    Ok(vec![Value::Number(62.0)])
+                );
+            }
+        });
+    }
+}
+
+/// A dynamically loaded unit whose last Lua reference is dropped and collected mid-execution
+/// (direct, deeply recursive, tail-called into GC + slot reuse, `__tostring` tail call,
+/// coroutine yield/resume while dead-referenced, error unwinding, and fuel exhaustion).
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_loaded_unit_whose_last_reference_is_collected_mid_call_finishes_cleanly() {
+    for stress in [GcStress::Off, GcStress::Incremental, GcStress::Full] {
+        with(|world| {
+            world.lua.set_gc_stress(stress);
+            let out = world
+                .exec(
+                    (
+                        "dead_unit_lifetime",
+                        r#"
+                        -- 1. Direct self-drop + GC mid-call inside a multi-function loaded chunk.
+                        local direct_holder = {}
+                        direct_holder.fn = assert(loadstring([[
+                            local holder = ...
+                            local function inner(n)
+                                if n == 0 then
+                                    holder.fn = nil
+                                    collectgarbage('collect')
+                                    return 1
+                                end
+                                return inner(n - 1) + 1
+                            end
+                            return inner(40)
+                        ]]))
+                        local r1 = direct_holder.fn(direct_holder)
+
+                        -- 2. Tail call clears the loaded frame so GC sweeps the unit BEFORE the
+                        --    Activation exits, and a new loadstring reuses the freed userdata slot!
+                        local slot_replacement
+                        local function sweep_and_reuse(tag)
+                            collectgarbage('collect')
+                            collectgarbage('collect')
+                            slot_replacement = assert(loadstring("return function(x) return x * 3 + 7 end"))()
+                            return tag .. ':' .. tostring(slot_replacement(10))
+                        end
+                        _G.sweep_and_reuse = sweep_and_reuse
+                        local tail_box = {}
+                        tail_box.f = assert(loadstring([[
+                            local function finish(box)
+                                box.f = nil
+                                return sweep_and_reuse('tail')
+                            end
+                            return function(box)
+                                return finish(box)
+                            end
+                        ]]))()
+                        local r2 = tail_box.f(tail_box)
+                        local r2_after = slot_replacement(20)
+
+                        -- 3. __tostring metamethod tail call dropping the last reference to the loaded unit.
+                        local ts_replacement
+                        local ts_box = {}
+                        local ts_obj = setmetatable({}, {
+                            __tostring = function()
+                                ts_box.f = nil
+                                collectgarbage('collect')
+                                collectgarbage('collect')
+                                ts_replacement = assert(loadstring("return 'ts_new'"))
+                                return 'ts_val:' .. ts_replacement()
+                            end
+                        })
+                        ts_box.f = assert(loadstring([[
+                            local obj = ...
+                            return tostring(obj)
+                        ]]))
+                        local r3 = ts_box.f(ts_obj)
+                        local r3_after = ts_replacement()
+
+                        -- 4. Coroutine tail-calls into yield while the unit's last reference is dropped;
+                        --    caller sweeps the unit and loads a replacement before resuming the coroutine.
+                        local function yield_then_tag(v)
+                            coroutine.yield('paused:' .. v)
+                            return 'resumed:' .. v
+                        end
+                        _G.yield_then_tag = yield_then_tag
+                        local co_box = {}
+                        co_box.f = assert(loadstring([[
+                            local box = ...
+                            box.f = nil
+                            return yield_then_tag('dead_unit')
+                        ]]))
+                        local co = coroutine.create(function()
+                            return co_box.f(co_box)
+                        end)
+                        local ok1, y1 = coroutine.resume(co)
+                        collectgarbage('collect')
+                        collectgarbage('collect')
+                        local co_replacement = assert(loadstring("return 777"))
+                        local ok2, y2 = coroutine.resume(co)
+                        local r4_after = co_replacement()
+
+                        -- 5. Coroutine yields directly inside a loaded unit and is then abandoned (dropped).
+                        local abandoned = coroutine.create(assert(loadstring([[
+                            coroutine.yield('abandon_me')
+                            return 'never'
+                        ]])))
+                        local ok_ab, ab_v = coroutine.resume(abandoned)
+                        abandoned = nil
+                        collectgarbage('collect')
+
+                        -- 6. Error unwinding after tail-calling out of a dead-referenced loaded unit.
+                        local err_replacement
+                        local function sweep_and_fail()
+                            collectgarbage('collect')
+                            collectgarbage('collect')
+                            err_replacement = assert(loadstring("return 888"))
+                            error('boom_after_sweep')
+                        end
+                        _G.sweep_and_fail = sweep_and_fail
+                        local err_box = {}
+                        err_box.f = assert(loadstring([[
+                            local box = ...
+                            box.f = nil
+                            return sweep_and_fail()
+                        ]]))
+                        local ok_err, err_msg = pcall(err_box.f, err_box)
+                        local r6_after = err_replacement()
+
+                        return r1, r2, r2_after, r3, r3_after, ok1, y1, ok2, y2, r4_after, ok_ab, ab_v, ok_err, err_msg, r6_after
+                        "#,
+                    ),
+                    &[],
+                )
+                .expect("dead_unit_lifetime");
+            assert_eq!(out[0], Value::Number(41.0), "direct recursive ({stress:?})");
+            assert_eq!(world.text(out[1]), "tail:37");
+            assert_eq!(out[2], Value::Number(67.0));
+            assert_eq!(world.text(out[3]), "ts_val:ts_new");
+            assert_eq!(world.text(out[4]), "ts_new");
+            assert_eq!(out[5], Value::Boolean(true));
+            assert_eq!(world.text(out[6]), "paused:dead_unit");
+            assert_eq!(out[7], Value::Boolean(true));
+            assert_eq!(world.text(out[8]), "resumed:dead_unit");
+            assert_eq!(out[9], Value::Number(777.0));
+            assert_eq!(out[10], Value::Boolean(true));
+            assert_eq!(world.text(out[11]), "abandon_me");
+            assert_eq!(out[12], Value::Boolean(false));
+            assert!(world.text(out[13]).contains("boom_after_sweep"));
+            assert_eq!(out[14], Value::Number(888.0));
+
+            // 7. Fuel exhaustion after tail-calling out of a dead-referenced loaded unit.
+            #[cfg(feature = "counts")]
+            {
+                let res = world.exec(
+                    (
+                        "dead_unit_fuel",
+                        r#"
+                        local function sweep_and_burn()
+                            collectgarbage('collect')
+                            collectgarbage('collect')
+                            _G.fuel_repl = assert(loadstring("return 999"))
+                            Charge(1000000000)
+                        end
+                        _G.sweep_and_burn = sweep_and_burn
+                        local box = {}
+                        box.f = assert(loadstring([[
+                            local b = ...
+                            b.f = nil
+                            return sweep_and_burn()
+                        ]]))
+                        return box.f(box)
+                        "#,
+                    ),
+                    &[],
+                );
+                assert_eq!(res, Err(Error::Limit(Limit::FuelPerCall)));
+                let repl = world.lua.global("fuel_repl").expect("fuel_repl");
+                assert_eq!(world.lua.call(repl, &[]), Ok(vec![Value::Number(999.0)]));
+            }
+        });
+    }
 }
