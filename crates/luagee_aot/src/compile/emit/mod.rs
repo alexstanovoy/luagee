@@ -232,8 +232,6 @@ pub struct Emit<'a, 'f> {
     looks: Looks,
     /// Functions whose calls can be left out when nobody uses their results; and those that could, but for long texts.
     pure: [HashSet<FuncId>; 2],
-    /// Compiled functions that can never modify the host missing-read observer.
-    observer_safe: HashSet<FuncId>,
     /// Where the function being printed can be left for the evaluator, and what it holds for that.
     leaving: Exits,
     /// Compact static exit-frame tables shared across all deoptimization sites.
@@ -286,7 +284,6 @@ type Site = (usize, u32, usize, usize);
 pub fn program(flow: &Flow<'_>, plan: &Plan, options: &Options) -> Printed {
     let mut emit = Emit::new(flow, plan, options);
     emit.find_pure();
-    emit.find_observer_safe();
     for (f, info) in flow.infos.iter().enumerate() {
         if info.reached && info.callers.iter().any(|caller| !caller.direct) {
             emit.by_value.insert(f);
@@ -354,7 +351,6 @@ impl<'a, 'f> Emit<'a, 'f> {
             single: HashSet::default(),
             looks: Looks::default(),
             pure: Default::default(),
-            observer_safe: HashSet::default(),
             leaving: Exits::default(),
             exit_tables: ExitTables::default(),
             step: None,
@@ -2317,14 +2313,7 @@ impl Emit<'_, '_> {
                 .collect();
             let slots = || self.plan.globals.values().copied();
             let globals = slots().min().unwrap_or(0)..slots().max().map_or(0, |last| last + 1);
-            let mut loops = loops::Loops::new(
-                &name,
-                &text.head,
-                &statements,
-                text.throws,
-                globals,
-                &self.observer_safe,
-            );
+            let mut loops = loops::Loops::new(&name, &text.head, &statements, text.throws, globals);
             let statements: Vec<String> = statements
                 .iter()
                 .map(|statement| loops.rewrite(statement))

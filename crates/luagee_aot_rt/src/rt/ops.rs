@@ -414,18 +414,6 @@ impl Vm {
         Ok(num::parse(self.bytes(v, &mut [0; 8])))
     }
 
-    /// A number, or a string that reads as one.
-    pub fn coerce(&self, v: Value) -> Option<f64> {
-        if v.is_num() {
-            return Some(v.f());
-        }
-        if !v.is_str() {
-            return None;
-        }
-        self.spend(luagee_core::fuel::coerce_number(self.str_len(v)));
-        num::parse(self.bytes(v, &mut [0; 8]))
-    }
-
     #[inline(always)]
     pub fn arith(&mut self, op: Op, a: Value, b: Value, site: &Site) -> R<Value> {
         if a.is_num() && b.is_num() {

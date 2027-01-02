@@ -115,17 +115,6 @@ pub fn imod(a: i64, b: i64) -> i64 {
     if r != 0 && (r ^ b) < 0 { r + b } else { r }
 }
 
-/// `floor(a / b)` of integers (`b` is not zero).
-#[inline(always)]
-pub fn idiv(a: i64, b: i64) -> i64 {
-    let q = a.wrapping_div(b);
-    if a.wrapping_rem(b) != 0 && (a ^ b) < 0 {
-        q - 1
-    } else {
-        q
-    }
-}
-
 /// The bit operations' argument: the number modulo 2^32, as `bit.tobit` rounds it.
 #[inline(always)]
 pub fn bits(n: f64) -> i32 {

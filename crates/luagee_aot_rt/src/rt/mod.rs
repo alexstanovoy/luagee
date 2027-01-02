@@ -1665,12 +1665,6 @@ impl Vm {
         }
     }
 
-    /// Whether a missing-read observer is currently installed.
-    #[inline(always)]
-    pub fn is_observing_reads(&self) -> bool {
-        self.x.table_reads.is_some()
-    }
-
     /// Reports a missing string-key lookup on a single table (`rawget` or metatable-free table read).
     /// Fast path is a single predicted-not-taken null check when no observer is installed.
     #[inline(always)]
@@ -1678,13 +1672,6 @@ impl Vm {
         if self.x.table_reads.is_some() {
             self.observe_miss_raw_cold(table, key);
         }
-    }
-
-    /// Cold path of [`Self::observe_miss_raw`] when the caller has already verified an observer is installed.
-    #[cold]
-    #[inline(never)]
-    pub fn observe_miss_raw_active(&self, table: Value, key: Value) {
-        self.observe_miss_raw_cold(table, key);
     }
 
     #[cold]
@@ -1709,13 +1696,6 @@ impl Vm {
         if self.x.table_reads.is_some() {
             self.observe_miss_walk_cold(table, key);
         }
-    }
-
-    /// Cold path of [`Self::observe_miss_walk`] when the caller has already verified an observer is installed.
-    #[cold]
-    #[inline(never)]
-    pub fn observe_miss_walk_active(&self, table: Value, key: Value) {
-        self.observe_miss_walk_cold(table, key);
     }
 
     #[cold]

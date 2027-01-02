@@ -192,11 +192,6 @@ impl Value {
     }
 
     #[inline(always)]
-    pub fn as_num(self) -> Option<f64> {
-        self.is_num().then(|| self.f())
-    }
-
-    #[inline(always)]
     pub const fn truthy(self) -> bool {
         self.0.wrapping_sub(TAGGED) > 1
     }

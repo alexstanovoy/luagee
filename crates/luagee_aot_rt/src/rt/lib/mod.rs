@@ -521,14 +521,6 @@ impl Vm {
         Err(self.type_error(a, i, "string"))
     }
 
-    /// The bytes of an optional string argument.
-    pub fn opt_text(&mut self, a: Args, i: usize) -> R<Vec<u8>> {
-        match self.arg(a, i) {
-            NIL => Ok(Vec::new()),
-            _ => self.check_str(a, i).and_then(|s| self.text(s)),
-        }
-    }
-
     #[inline]
     pub fn check_table(&mut self, a: Args, i: usize) -> R<Value> {
         let v = self.arg(a, i);
