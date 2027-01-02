@@ -4125,8 +4125,8 @@ fn a_loaded_unit_whose_last_reference_is_collected_mid_call_finishes_cleanly() {
                         ]]))
                         local r1 = direct_holder.fn(direct_holder)
 
-                        -- 2. Tail call clears the loaded frame so GC sweeps the unit BEFORE the
-                        --    Activation exits, and a new loadstring reuses the freed userdata slot!
+                        -- 2. Tail call into another loaded function replaces the frame (`replace_with`),
+                        --    allowing GC to sweep the dead unit and a new loadstring to run cleanly.
                         local slot_replacement
                         local function sweep_and_reuse(tag)
                             collectgarbage('collect')
@@ -4270,4 +4270,159 @@ fn a_loaded_unit_whose_last_reference_is_collected_mid_call_finishes_cleanly() {
             }
         });
     }
+}
+
+/// Direct `return pcall(sweep)` holds the lent unit handle across `clear_frame` while GC sweeps the dead
+/// unit and a fresh `loadstring` reuses its userdata slot. Returning the stale handle must not pollute the
+/// replacement unit's spares (`Shared::ptr_eq` ABA guard).
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_stale_unit_handle_after_tail_pcall_sweep_does_not_corrupt_reused_slot() {
+    with(|world| {
+        world.lua.set_gc_stress(GcStress::Off);
+        let out = world
+            .exec(
+                (
+                    "aba_tail_pcall_direct",
+                    r#"
+                    local new
+                    function sweep()
+                        collectgarbage()
+                        collectgarbage()
+                        new = assert(loadstring('return 222'))
+                        return 111
+                    end
+                    local box = {}
+                    box.f = assert(loadstring('local b = ... b.f = nil return pcall(sweep)'))
+                    local ok, a = box.f(box)
+                    return ok, a, new(), new()
+                    "#,
+                ),
+                &[],
+            )
+            .expect("aba_tail_pcall_direct");
+        assert_eq!(
+            out,
+            vec![
+                Value::Boolean(true),
+                Value::Number(111.0),
+                Value::Number(222.0),
+                Value::Number(222.0),
+            ]
+        );
+    });
+}
+
+/// A coroutine suspended inside a `return pcall(...)` tail call holds the lent unit handle across
+/// `clear_frame`; sweeping and loading a replacement before resuming must not let the resumed return
+/// push the stale unit into the replacement's spares.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_stale_unit_handle_across_yield_sweep_does_not_corrupt_reused_slot() {
+    with(|world| {
+        world.lua.set_gc_stress(GcStress::Off);
+        let out = world
+            .exec(
+                (
+                    "aba_tail_pcall_yield",
+                    r#"
+                    function yielder()
+                        coroutine.yield('paused')
+                        return 111
+                    end
+                    local co = coroutine.create(function()
+                        local box = {}
+                        box.f = assert(loadstring('local b = ... b.f = nil return pcall(yielder)'))
+                        return box.f(box)
+                    end)
+                    local ok1, y1 = coroutine.resume(co)
+                    collectgarbage()
+                    collectgarbage()
+                    local new = assert(loadstring('return 222'))
+                    local ok2, pok, a = coroutine.resume(co)
+                    return ok1, y1, ok2, pok, a, new(), new()
+                    "#,
+                ),
+                &[],
+            )
+            .expect("aba_tail_pcall_yield");
+        assert_eq!(out[0], Value::Boolean(true));
+        assert_eq!(world.text(out[1]), "paused");
+        assert_eq!(out[2], Value::Boolean(true));
+        assert_eq!(out[3], Value::Boolean(true));
+        assert_eq!(out[4], Value::Number(111.0));
+        assert_eq!(out[5], Value::Number(222.0));
+        assert_eq!(out[6], Value::Number(222.0));
+    });
+}
+
+/// When the callee of `return pcall(...)` sweeps the dead unit, reuses its userdata slot, and raises an
+/// error, returning the stale unit handle must not corrupt the replacement unit's spares.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_stale_unit_handle_after_tail_pcall_error_sweep_does_not_corrupt_reused_slot() {
+    with(|world| {
+        world.lua.set_gc_stress(GcStress::Off);
+        let out = world
+            .exec(
+                (
+                    "aba_tail_pcall_error",
+                    r#"
+                    local new
+                    function sweep_and_err()
+                        collectgarbage()
+                        collectgarbage()
+                        new = assert(loadstring('return 222'))
+                        error('boom_aba')
+                    end
+                    local box = {}
+                    box.f = assert(loadstring('local b = ... b.f = nil return pcall(sweep_and_err)'))
+                    local ok, msg = box.f(box)
+                    return ok, msg, new(), new()
+                    "#,
+                ),
+                &[],
+            )
+            .expect("aba_tail_pcall_error");
+        assert_eq!(out[0], Value::Boolean(false));
+        assert!(world.text(out[1]).contains("boom_aba"));
+        assert_eq!(out[2], Value::Number(222.0));
+        assert_eq!(out[3], Value::Number(222.0));
+    });
+}
+
+/// When a resumable builtin tail-called from a loaded unit (`string.gsub`) sweeps the dead unit, reuses its
+/// userdata slot, and raises an uncaught error unwinding through `Activation::finish_all`, returning the
+/// stale unit handle on the error path must not corrupt the replacement unit's spares.
+#[cfg(any(feature = "interpreter", feature = "open"))]
+#[test]
+fn a_stale_unit_handle_after_error_unwind_sweep_does_not_corrupt_reused_slot() {
+    with(|world| {
+        world.lua.set_gc_stress(GcStress::Off);
+        let out = world
+            .exec(
+                (
+                    "aba_tail_error_unwind",
+                    r#"
+                    local new
+                    function sweep_and_err()
+                        collectgarbage()
+                        collectgarbage()
+                        new = assert(loadstring('return 222'))
+                        error('boom_unwind')
+                    end
+                    local box = {}
+                    box.f = assert(loadstring("local b = ... b.f = nil return string.gsub('x', 'x', sweep_and_err)"))
+                    local ok, msg = pcall(box.f, box)
+                    return ok, msg, new(), new()
+                    "#,
+                ),
+                &[],
+            )
+            .expect("aba_tail_error_unwind");
+        assert_eq!(out[0], Value::Boolean(false));
+        assert!(world.text(out[1]).contains("boom_unwind"));
+        assert_eq!(out[2], Value::Number(222.0));
+        assert_eq!(out[3], Value::Number(222.0));
+    });
 }
