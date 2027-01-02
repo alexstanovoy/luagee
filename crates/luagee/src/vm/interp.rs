@@ -1495,90 +1495,47 @@ impl Vm {
     // --- metamethod-aware operations -------------------------------------------------------------------------
 
     /// `object[key]`, with `__index`.
+    #[inline]
     pub(crate) fn index(&mut self, object: SlotVal, key: SlotVal) -> Result<SlotVal, LuaError> {
-        let mut object = object;
-        let mut watched = None;
-        for _ in 0..100 {
-            let handler = if let Some(t) = object.as_table() {
-                let value = self.heap.raw_get(t, key);
-                if !value.is_nil() {
-                    return Ok(value);
+        match self.resolve_index_step(object, key)? {
+            IndexStep::Value(value, watched) => {
+                if watched.is_some() {
+                    self.report_missing(watched, key);
                 }
-                if watched.is_none() {
-                    watched = self.missing_namespace(t);
-                }
-                match self.heap.table(t).metatable {
-                    Some(mt) => self.raw_get_tm(mt, crate::table::TM_INDEX, self.names.index),
-                    None => {
-                        self.report_missing(watched, key);
-                        return Ok(SlotVal::NIL);
-                    }
-                }
-            } else {
-                let handler = self.metamethod_tm(object, super::Tm::Index);
-                if handler.is_nil() {
-                    return Err(
-                        self.error(format!("attempt to index a {} value", object.type_name()))
-                    );
-                }
-                handler
-            };
-            if handler.is_nil() {
-                self.report_missing(watched, key);
-                return Ok(SlotVal::NIL);
-            } else if handler.is_function() {
+                Ok(value)
+            }
+            IndexStep::Call {
+                handler,
+                object,
+                missing,
+            } => {
                 let mut vm = self.oom_root_guard(&[key]);
                 let result = vm.call_metamethod(handler, &[object, key], "__index");
-                if !matches!(result, Ok(value) if !value.is_nil()) {
-                    vm.report_missing(watched, key);
+                if !matches!(result, Ok(value) if !value.is_nil())
+                    && let Some((table, key)) = missing
+                {
+                    vm.report_missing(Some(table), SlotVal::string(key));
                 }
-                return result;
-            } else {
-                object = handler;
+                result
             }
-            self.charge_fuel(1)?;
         }
-        Err(self.error("loop in gettable"))
     }
 
     /// `object[key] = value`, with `__newindex`.
+    #[inline]
     pub(crate) fn set_index(
         &mut self,
         object: SlotVal,
         key: SlotVal,
         value: SlotVal,
     ) -> Result<Option<usize>, LuaError> {
-        let mut object = object;
-        for _ in 0..100 {
-            let handler = if let Some(t) = object.as_table() {
-                let present = !self.heap.raw_get(t, key).is_nil();
-                let handler = match self.heap.table(t).metatable {
-                    Some(mt) if !present => {
-                        self.raw_get_tm(mt, crate::table::TM_NEWINDEX, self.names.newindex)
-                    }
-                    _ => SlotVal::NIL,
-                };
-                if handler.is_nil() {
-                    return self.raw_set_checked(t, key, value);
-                }
-                handler
-            } else {
-                let handler = self.metamethod_tm(object, super::Tm::NewIndex);
-                if handler.is_nil() {
-                    return Err(
-                        self.error(format!("attempt to index a {} value", object.type_name()))
-                    );
-                }
-                handler
-            };
-            if handler.is_function() {
+        match self.resolve_set_index_step(object, key, value)? {
+            SetIndexStep::Written(written) => Ok(written),
+            SetIndexStep::Call { handler, object } => {
                 self.call_metamethod(handler, &[object, key, value], "__newindex")?;
-                return Ok(None);
+                Ok(None)
             }
-            object = handler;
-            self.charge_fuel(1)?;
         }
-        Err(self.error("loop in settable"))
     }
 
     fn arith_tm(op: ArithOp) -> super::Tm {

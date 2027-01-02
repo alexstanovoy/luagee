@@ -1927,7 +1927,6 @@ impl Vm {
 
     /// Walks up to 100 chained `__index` tables synchronously; returns either a final value or a function `__index`
     /// handler to invoke.
-    #[cold]
     #[inline(never)]
     pub(super) fn resolve_index_step(
         &mut self,
@@ -1949,7 +1948,7 @@ impl Vm {
                     None => return Ok(IndexStep::Value(SlotVal::NIL, watched)),
                 }
             } else {
-                let handler = self.metamethod(object, self.names.index);
+                let handler = self.metamethod_tm(object, super::Tm::Index);
                 if handler.is_nil() {
                     return Err(
                         self.error(format!("attempt to index a {} value", object.type_name()))
@@ -1979,7 +1978,6 @@ impl Vm {
 
     /// Walks up to 100 chained `__newindex` tables synchronously; either completes the raw write directly or returns
     /// a function `__newindex` handler to invoke.
-    #[cold]
     #[inline(never)]
     pub(super) fn resolve_set_index_step(
         &mut self,
@@ -2002,7 +2000,7 @@ impl Vm {
                 }
                 handler
             } else {
-                let handler = self.metamethod(object, self.names.newindex);
+                let handler = self.metamethod_tm(object, super::Tm::NewIndex);
                 if handler.is_nil() {
                     return Err(
                         self.error(format!("attempt to index a {} value", object.type_name()))
