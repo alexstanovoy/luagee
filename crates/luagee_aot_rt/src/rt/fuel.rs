@@ -194,7 +194,6 @@ impl Vm {
     pub(super) fn grown(&mut self, bytes: isize) {
         self.allocated(bytes);
         self.part_with_spare();
-        let _ = self.x.spare.take_moved();
     }
 
     /// Counts bytes just allocated, or given back: they bring the next collection nearer (zero automatic-GC fuel).

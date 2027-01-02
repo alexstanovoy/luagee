@@ -49,8 +49,6 @@ const EMPTY: Entry = Entry {
 /// and clear new pages for the next table; a collection gives it what no table took since the one before.
 #[derive(Default)]
 pub struct Spare {
-    /// The entries moved since the last look, for the fuel they cost.
-    moved: usize,
     /// How many bytes more a table that grows may take.
     pub(super) room: isize,
     /// The bytes of all that is here.
@@ -65,10 +63,6 @@ pub struct Spare {
 const CLASSES: usize = 16;
 
 impl Spare {
-    pub fn take_moved(&mut self) -> usize {
-        std::mem::take(&mut self.moved)
-    }
-
     pub(super) fn bytes(&self) -> isize {
         self.bytes
     }
@@ -434,7 +428,6 @@ impl Table {
         self.flags &= !NUMBERED;
         let old = std::mem::replace(&mut self.hash, spare.hash(capacity));
         let old_len = std::mem::take(&mut self.hash_len) as usize;
-        spare.moved += old_len + front;
         if front > 0 {
             for i in 0..self.arr.len() {
                 if self.arr[i] != NIL {

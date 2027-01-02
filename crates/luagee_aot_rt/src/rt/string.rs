@@ -1,5 +1,5 @@
-//! Strings: up to five bytes inside the value, up to [`INTERNED`] interned, so equal ones have equal values, and
-//! longer ones by themselves, compared by their bytes.
+//! Strings: up to five bytes inside the value, up to [`INTERNED`] stored inline in [`Str`], and longer ones
+//! backed by a shared heap slice; all arena strings are interned so equal strings have equal values.
 
 use std::sync::Arc;
 
@@ -210,15 +210,6 @@ impl Vm {
             self.intern(bytes, false)
         } else {
             self.intern(bytes, true)
-        }
-    }
-
-    /// A string of the program's text: one that stands for its equals as a key, however long.
-    pub(super) fn constant(&mut self, text: &[u8]) -> Value {
-        if text.len() > INTERNED {
-            self.intern(text, true)
-        } else {
-            self.str(text)
         }
     }
 
@@ -487,7 +478,6 @@ impl Vm {
         }
         // Charge non-integer decimal formatting work in order, matching `VmBuf::extend_number`.
         let mut total_len = 0usize;
-        let mut has_non_int = false;
         let mut buf = [0; 24];
         for &part in parts {
             if part.is_num() {
@@ -495,7 +485,6 @@ impl Vm {
                 if let Some(digits) = super::num::number::format_int_bytes(n, &mut buf) {
                     total_len = total_len.saturating_add(digits.len());
                 } else {
-                    has_non_int = true;
                     let cost = super::num::number::default_format_fuel(n);
                     if cost > 0 {
                         self.pay(cost)?;
@@ -510,24 +499,6 @@ impl Vm {
         let copy_fuel = luagee_core::fuel::copy_bytes(total_len);
         if copy_fuel > 0 {
             self.pay(copy_fuel)?;
-        }
-        if total_len <= INTERNED && !has_non_int {
-            let mut buffer = [0u8; INTERNED];
-            let mut at = 0;
-            for &part in parts {
-                let (mut digits, mut scratch);
-                let bytes = if part.is_num() {
-                    digits = [0; 24];
-                    super::num::number::format_int_bytes(part.f(), &mut digits)
-                        .expect("checked integer above")
-                } else {
-                    scratch = [0; 8];
-                    self.bytes(part, &mut scratch)
-                };
-                buffer[at..at + bytes.len()].copy_from_slice(bytes);
-                at += bytes.len();
-            }
-            return Ok(self.str(&buffer[..at]));
         }
         if total_len <= INTERNED {
             let mut buffer = [0u8; INTERNED];

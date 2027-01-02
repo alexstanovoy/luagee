@@ -898,7 +898,7 @@ impl Vm {
             .into_iter()
             .chain((1..=program.strings).map(|i| program.texts.get(i)))
         {
-            let value = vm.constant(text);
+            let value = vm.str(text);
             debug_assert_eq!(value.at() + 1, vm.strs.len(), "a constant is listed once");
         }
         vm.x.constants = vm.strs.len();
